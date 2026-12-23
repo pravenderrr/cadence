@@ -1297,7 +1297,10 @@ fun SettingsScreen(
     onClearStreamCache: () -> Unit,
     onClearLyricsCache: () -> Unit,
     onClearCandidatePool: () -> Unit,
-    onClearHistorySelectively: () -> Unit
+    onClearHistorySelectively: () -> Unit,
+    migrationState: com.cadence.music.data.download.DownloadMigrationState = com.cadence.music.data.download.DownloadMigrationState(),
+    onMigrateDownloads: () -> Unit = {},
+    onSelectContentSource: (com.cadence.music.data.model.ContentSourceMode) -> Unit = {}
 ) {
     val extras = LocalCadenceColors.current
     var showClearHistoryConfirm by remember { mutableStateOf(false) }
@@ -1358,10 +1361,72 @@ fun SettingsScreen(
             }
         }
 
-        // PLAYBACK & AUDIO
+        // PLAYBACK & CONTENT
         item {
-            SettingsGroupHeader("PLAYBACK & AUDIO")
+            SettingsGroupHeader("PLAYBACK & CONTENT")
             Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = extras.elevatedSurface
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Content Source",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = prefs.contentSourceMode.description,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = extras.secondaryText
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        com.cadence.music.data.model.ContentSourceMode.entries.forEach { mode ->
+                            val selected = prefs.contentSourceMode == mode
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onSelectContentSource(mode) }
+                                    .testTag("settings_content_source_${mode.name.lowercase()}"),
+                                color = if (selected) extras.accent else MaterialTheme.colorScheme.surfaceContainerHighest
+                            ) {
+                                Box(
+                                    modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = if (mode == com.cadence.music.data.model.ContentSourceMode.OFFICIAL_MUSIC_ONLY) {
+                                            "Official Music"
+                                        } else {
+                                            "Music & Videos"
+                                        },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -1655,6 +1720,38 @@ fun SettingsScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                        }
+                    }
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = extras.hairline)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SettingActionRow(
+                            title = "Organize Existing Downloads",
+                            subtitle = if (migrationState.isRunning) {
+                                "Processing ${migrationState.processed}/${migrationState.total}: ${migrationState.currentTitle}"
+                            } else {
+                                "Move playlist/album songs into subfolders, fix .ext & backfill cover art"
+                            },
+                            actionLabel = if (migrationState.isRunning) "Working…" else "Organize",
+                            onClick = { if (!migrationState.isRunning) onMigrateDownloads() }
+                        )
+                        if (migrationState.isRunning && migrationState.total > 0) {
+                            LinearProgressIndicator(
+                                progress = {
+                                    (migrationState.processed.toFloat() / migrationState.total.toFloat())
+                                        .coerceIn(0f, 1f)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(999.dp)),
+                                color = extras.accent,
+                                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                            )
                         }
                     }
                 }

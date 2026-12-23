@@ -3,13 +3,13 @@ package com.cadence.music.ui.components
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -19,6 +19,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -56,6 +58,9 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Repeat
+import androidx.compose.material.icons.rounded.RepeatOne
+import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.ThumbDown
@@ -77,16 +82,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -97,11 +105,17 @@ import com.cadence.music.config.AppConfig
 import com.cadence.music.data.local.DownloadEntity
 import com.cadence.music.data.local.PlayHistoryEntity
 import com.cadence.music.data.model.DownloadStatus
+import com.cadence.music.data.model.RepeatMode as CadenceRepeatMode
 import com.cadence.music.data.model.SleepTimerState
 import com.cadence.music.data.model.Track
 import com.cadence.music.player.PlaybackUiState
+import com.cadence.music.ui.theme.MotionTokens
+import com.cadence.music.ui.theme.applePressScale
+import com.cadence.music.ui.theme.artworkBackdropBlur
+import com.cadence.music.ui.theme.rememberIsAppResumed
 import com.cadence.music.util.AudioFormatHelper
 import com.cadence.music.util.PaletteCache
+import kotlinx.coroutines.launch
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -205,77 +219,133 @@ fun NowPlayingSheet(
         }
     }
 
-    val animA by animateColorAsState(colorA, tween(900), label = "meshA")
-    val animB by animateColorAsState(colorB, tween(900), label = "meshB")
-    val animC by animateColorAsState(colorC, tween(900), label = "meshC")
+    val animA by animateColorAsState(colorA, tween(600), label = "meshA")
+    val animB by animateColorAsState(colorB, tween(600), label = "meshB")
+    val animC by animateColorAsState(colorC, tween(600), label = "meshC")
 
-    val driftTransition = rememberInfiniteTransition(label = "mesh_drift")
-    val phase by driftTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * Math.PI).toFloat(),
-        animationSpec = infiniteRepeatable(tween(18_000, easing = LinearEasing), RepeatMode.Restart),
-        label = "mesh_phase"
-    )
+    // Pause infinite mesh drift automatically when paused or backgrounded
+    val isResumed = rememberIsAppResumed()
+    val shouldDriftMesh = playback.isPlaying && isResumed
+    val phaseState = if (shouldDriftMesh) {
+        val driftTransition = rememberInfiniteTransition(label = "mesh_drift")
+        driftTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2f * Math.PI).toFloat(),
+            animationSpec = infiniteRepeatable(tween(18_000, easing = LinearEasing), RepeatMode.Restart),
+            label = "mesh_phase"
+        )
+    } else {
+        remember { mutableFloatStateOf(0f) }
+    }
 
-    // Scrubber state
+    // Drag-down-to-dismiss state (isolated to header & artwork surface, never fights Lyrics/Queue scroll)
+    val coroutineScope = rememberCoroutineScope()
+    val dismissOffsetY = remember { Animatable(0f) }
+
+    // Scrubber state — deferred to graphicsLayer via Animatable (zero relayout per tick)
     var isSeeking by remember { mutableStateOf(false) }
     var seekSliderValue by remember { mutableFloatStateOf(0f) }
+    val scrubberScaleAnim = remember { Animatable(1f) }
+    LaunchedEffect(isSeeking) {
+        scrubberScaleAnim.animateTo(
+            targetValue = if (isSeeking) 1.5f else 1f,
+            animationSpec = MotionTokens.AppleSpringSnappy
+        )
+    }
     val safeDuration = playback.durationMs.coerceAtLeast(1L)
     val currentSliderFraction = if (isSeeking) seekSliderValue else {
         (playback.positionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
     }
 
+    val favScaleAnim = remember { Animatable(1f) }
+    LaunchedEffect(isFavorite) {
+        if (isFavorite) {
+            favScaleAnim.animateTo(1.30f, MotionTokens.AppleSpringColorBouncy)
+            favScaleAnim.animateTo(1.0f, MotionTokens.AppleSpringSnappy)
+        } else {
+            favScaleAnim.snapTo(1f)
+        }
+    }
+
+    val artScaleAnim = remember { Animatable(if (playback.isPlaying) 1f else 0.88f) }
+    LaunchedEffect(playback.isPlaying) {
+        artScaleAnim.animateTo(
+            targetValue = if (playback.isPlaying) 1f else 0.88f,
+            animationSpec = MotionTokens.AppleSpringFluid
+        )
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .graphicsLayer {
+                translationY = dismissOffsetY.value.coerceAtLeast(0f)
+                alpha = (1f - (dismissOffsetY.value / 1400f)).coerceIn(0.65f, 1f)
+            }
             .background(Color(0xFF09090B))
     ) {
-        // Animated Mesh Gradient Background
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
-            drawRect(color = animC)
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(animA.copy(alpha = 0.92f), Color.Transparent),
-                    center = Offset(
-                        x = w * (0.28f + 0.16f * cos(phase)),
-                        y = h * (0.24f + 0.10f * sin(phase))
-                    ),
-                    radius = maxOf(w, h) * 0.72f
-                ),
-                radius = maxOf(w, h) * 0.72f,
-                center = Offset(
-                    x = w * (0.28f + 0.16f * cos(phase)),
-                    y = h * (0.24f + 0.10f * sin(phase))
-                )
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(animB.copy(alpha = 0.88f), Color.Transparent),
-                    center = Offset(
-                        x = w * (0.76f + 0.14f * sin(phase * 1.1f)),
-                        y = h * (0.62f + 0.12f * cos(phase * 0.9f))
-                    ),
-                    radius = maxOf(w, h) * 0.68f
-                ),
-                radius = maxOf(w, h) * 0.68f,
-                center = Offset(
-                    x = w * (0.76f + 0.14f * sin(phase * 1.1f)),
-                    y = h * (0.62f + 0.12f * cos(phase * 0.9f))
-                )
-            )
-            // Subtle readability scrim
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        Color.Black.copy(alpha = 0.12f),
-                        Color.Black.copy(alpha = 0.34f),
-                        Color.Black.copy(alpha = 0.56f)
+        // Dedicated low-res (128x128) blurred album artwork backdrop layer (NEVER blurs foreground text/icons!)
+        ArtworkImage(
+            url = track.artworkUrl,
+            contentDescription = null,
+            shape = RoundedCornerShape(0.dp),
+            iconSize = 0.dp,
+            targetSizePx = 128,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = 1.28f
+                    scaleY = 1.28f
+                    alpha = 0.46f
+                }
+                .artworkBackdropBlur(radiusDp = 44.dp)
+        )
+
+        // Pre-cached Palette Mesh Gradient (zero per-frame Brush allocations!)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawWithCache {
+                    val w = size.width
+                    val h = size.height
+                    val radiusA = maxOf(w, h) * 0.72f
+                    val radiusB = maxOf(w, h) * 0.68f
+                    val brushA = Brush.radialGradient(
+                        colors = listOf(animA.copy(alpha = 0.92f), Color.Transparent),
+                        center = Offset.Zero,
+                        radius = radiusA
                     )
-                )
-            )
-        }
+                    val brushB = Brush.radialGradient(
+                        colors = listOf(animB.copy(alpha = 0.88f), Color.Transparent),
+                        center = Offset.Zero,
+                        radius = radiusB
+                    )
+                    val scrimBrush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color.Black.copy(alpha = 0.12f),
+                            Color.Black.copy(alpha = 0.34f),
+                            Color.Black.copy(alpha = 0.56f)
+                        )
+                    )
+                    val baseFill = animC.copy(alpha = 0.60f)
+
+                    onDrawBehind {
+                        val phase = phaseState.value
+                        drawRect(color = baseFill)
+                        val ax = w * (0.28f + 0.16f * cos(phase))
+                        val ay = h * (0.24f + 0.10f * sin(phase))
+                        translate(left = ax, top = ay) {
+                            drawCircle(brush = brushA, radius = radiusA, center = Offset.Zero)
+                        }
+                        val bx = w * (0.76f + 0.14f * sin(phase * 1.1f))
+                        val by = h * (0.62f + 0.12f * cos(phase * 0.9f))
+                        translate(left = bx, top = by) {
+                            drawCircle(brush = brushB, radius = radiusB, center = Offset.Zero)
+                        }
+                        drawRect(brush = scrimBrush)
+                    }
+                }
+        )
 
         Column(
             modifier = Modifier
@@ -287,10 +357,35 @@ fun NowPlayingSheet(
                 .padding(bottom = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Top grabber / header
+            // Top grabber / header with drag-down-to-dismiss gesture
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures(
+                            onDragEnd = {
+                                if (dismissOffsetY.value > 220f) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onDismiss()
+                                } else {
+                                    coroutineScope.launch {
+                                        dismissOffsetY.animateTo(0f, MotionTokens.AppleSpringFluid)
+                                    }
+                                }
+                            },
+                            onDragCancel = {
+                                coroutineScope.launch {
+                                    dismissOffsetY.animateTo(0f, MotionTokens.AppleSpringFluid)
+                                }
+                            },
+                            onVerticalDrag = { _, dragAmount ->
+                                coroutineScope.launch {
+                                    val next = (dismissOffsetY.value + dragAmount).coerceAtLeast(0f)
+                                    dismissOffsetY.snapTo(next)
+                                }
+                            }
+                        )
+                    }
                     .padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -428,34 +523,76 @@ fun NowPlayingSheet(
                 ) { mode ->
                     when (mode) {
                         NowPlayingOverlayMode.ARTWORK -> {
-                            val artScale by animateFloatAsState(
-                                targetValue = if (playback.isPlaying) 1f else 0.85f,
-                                animationSpec = spring(dampingRatio = 0.72f, stiffness = 260f),
-                                label = "art_scale"
-                            )
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
+                                    .pointerInput(Unit) {
+                                        detectVerticalDragGestures(
+                                            onDragEnd = {
+                                                if (dismissOffsetY.value > 200f) {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    onDismiss()
+                                                } else {
+                                                    coroutineScope.launch {
+                                                        dismissOffsetY.animateTo(0f, MotionTokens.AppleSpringFluid)
+                                                    }
+                                                }
+                                            },
+                                            onDragCancel = {
+                                                coroutineScope.launch {
+                                                    dismissOffsetY.animateTo(0f, MotionTokens.AppleSpringFluid)
+                                                }
+                                            },
+                                            onVerticalDrag = { _, dragAmount ->
+                                                coroutineScope.launch {
+                                                    val next = (dismissOffsetY.value + dragAmount).coerceAtLeast(0f)
+                                                    dismissOffsetY.snapTo(next)
+                                                }
+                                            }
+                                        )
+                                    }
                                     .padding(horizontal = 30.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                ArtworkImage(
-                                    url = track.artworkUrl,
-                                    contentDescription = track.title,
-                                    shape = RoundedCornerShape(18.dp),
-                                    iconSize = 64.dp,
-                                    preferHighRes = true,
+                                // Lightweight pre-cached radial glow instead of heavy animated Modifier.shadow
+                                Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .aspectRatio(1f)
-                                        .scale(artScale)
-                                        .shadow(
-                                            elevation = if (playback.isPlaying) 28.dp else 10.dp,
-                                            shape = RoundedCornerShape(18.dp),
-                                            ambientColor = Color.Black,
-                                            spotColor = Color.Black
-                                        )
-                                )
+                                        .graphicsLayer {
+                                            val s = artScaleAnim.value
+                                            scaleX = s
+                                            scaleY = s
+                                        }
+                                        .drawWithCache {
+                                            val glowRadius = size.maxDimension * 0.62f
+                                            val glowBrush = Brush.radialGradient(
+                                                colors = listOf(
+                                                    animA.copy(alpha = 0.62f),
+                                                    animA.copy(alpha = 0.18f),
+                                                    Color.Transparent
+                                                ),
+                                                center = Offset(size.width / 2f, size.height * 0.56f),
+                                                radius = glowRadius
+                                            )
+                                            onDrawBehind {
+                                                drawCircle(
+                                                    brush = glowBrush,
+                                                    radius = glowRadius,
+                                                    center = Offset(size.width / 2f, size.height * 0.56f)
+                                                )
+                                            }
+                                        }
+                                ) {
+                                    ArtworkImage(
+                                        url = track.artworkUrl,
+                                        contentDescription = track.title,
+                                        shape = RoundedCornerShape(18.dp),
+                                        iconSize = 64.dp,
+                                        preferHighRes = true,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
                             }
                         }
 
@@ -472,8 +609,6 @@ fun NowPlayingSheet(
                             QueueOverlay(
                                 playback = playback,
                                 recentHistory = recentHistory,
-                                onToggleShuffle = onToggleShuffle,
-                                onCycleRepeat = onCycleRepeat,
                                 onToggleAutoplay = onToggleAutoplay,
                                 onJumpToIndex = onJumpToQueueIndex,
                                 onMoveItem = onMoveQueueItem,
@@ -558,7 +693,13 @@ fun NowPlayingSheet(
                                 imageVector = if (isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
                                 contentDescription = if (isFavorite) "Remove favorite" else "Favorite track",
                                 tint = if (isFavorite) Color(0xFFFF2D55) else Color.White,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .graphicsLayer {
+                                        val s = favScaleAnim.value
+                                        scaleX = s
+                                        scaleY = s
+                                    }
                             )
                         }
                     }
@@ -606,6 +747,7 @@ fun NowPlayingSheet(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .graphicsLayer { scaleY = scrubberScaleAnim.value }
                         .testTag("now_playing_scrubber")
                 )
                 Row(
@@ -663,28 +805,67 @@ fun NowPlayingSheet(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Primary Transport Controls
+            // Balanced 5-button Transport Row: [Shuffle]  [Previous]  [Play/Pause]  [Next]  [Repeat]
+            val shuffleInteraction = remember { MutableInteractionSource() }
+            val prevInteraction = remember { MutableInteractionSource() }
+            val playInteraction = remember { MutableInteractionSource() }
+            val nextInteraction = remember { MutableInteractionSource() }
+            val repeatInteraction = remember { MutableInteractionSource() }
+            val crimson = Color(0xFFFF2D55)
+            val isRepeatActive = playback.repeatMode != CadenceRepeatMode.OFF
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 32.dp),
+                    .padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
                 IconButton(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onToggleShuffle()
+                    },
+                    interactionSource = shuffleInteraction,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .applePressScale(shuffleInteraction, pressedScale = 0.88f)
+                        .testTag("now_playing_shuffle_button")
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (playback.shuffleEnabled) crimson.copy(alpha = 0.22f)
+                                else Color.Transparent
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shuffle,
+                            contentDescription = if (playback.shuffleEnabled) "Shuffle on" else "Shuffle off",
+                            tint = if (playback.shuffleEnabled) crimson else Color.White.copy(alpha = 0.56f),
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onPrevious()
                     },
+                    interactionSource = prevInteraction,
                     modifier = Modifier
-                        .size(64.dp)
+                        .size(58.dp)
+                        .applePressScale(prevInteraction, pressedScale = 0.88f)
                         .testTag("now_playing_prev_button")
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.FastRewind,
                         contentDescription = "Previous track",
                         tint = Color.White,
-                        modifier = Modifier.size(40.dp)
+                        modifier = Modifier.size(38.dp)
                     )
                 }
                 IconButton(
@@ -692,22 +873,24 @@ fun NowPlayingSheet(
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         onPlayPause()
                     },
+                    interactionSource = playInteraction,
                     modifier = Modifier
-                        .size(76.dp)
+                        .size(72.dp)
+                        .applePressScale(playInteraction, pressedScale = 0.88f)
                         .testTag("now_playing_play_pause_button")
                 ) {
                     if (playback.isExtracting || playback.isBuffering) {
                         CircularProgressIndicator(
                             color = Color.White,
                             strokeWidth = 3.dp,
-                            modifier = Modifier.size(42.dp)
+                            modifier = Modifier.size(40.dp)
                         )
                     } else {
                         Icon(
                             imageVector = if (playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = if (playback.isPlaying) "Pause" else "Play",
                             tint = Color.White,
-                            modifier = Modifier.size(56.dp)
+                            modifier = Modifier.size(54.dp)
                         )
                     }
                 }
@@ -716,16 +899,53 @@ fun NowPlayingSheet(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onNext()
                     },
+                    interactionSource = nextInteraction,
                     modifier = Modifier
-                        .size(64.dp)
+                        .size(58.dp)
+                        .applePressScale(nextInteraction, pressedScale = 0.88f)
                         .testTag("now_playing_next_button")
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.FastForward,
                         contentDescription = "Next track",
                         tint = Color.White,
-                        modifier = Modifier.size(40.dp)
+                        modifier = Modifier.size(38.dp)
                     )
+                }
+                IconButton(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onCycleRepeat()
+                    },
+                    interactionSource = repeatInteraction,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .applePressScale(repeatInteraction, pressedScale = 0.88f)
+                        .testTag("now_playing_repeat_button")
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (isRepeatActive) crimson.copy(alpha = 0.22f)
+                                else Color.Transparent
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (playback.repeatMode == CadenceRepeatMode.ONE) {
+                                Icons.Rounded.RepeatOne
+                            } else Icons.Rounded.Repeat,
+                            contentDescription = when (playback.repeatMode) {
+                                CadenceRepeatMode.OFF -> "Repeat off"
+                                CadenceRepeatMode.ALL -> "Repeat all"
+                                CadenceRepeatMode.ONE -> "Repeat one"
+                            },
+                            tint = if (isRepeatActive) crimson else Color.White.copy(alpha = 0.56f),
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                 }
             }
 

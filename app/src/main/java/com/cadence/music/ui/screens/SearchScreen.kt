@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.NorthWest
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -41,11 +43,17 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -66,6 +74,7 @@ import com.cadence.music.ui.components.ListShimmerSkeleton
 import com.cadence.music.ui.components.OfflineBanner
 import com.cadence.music.ui.components.SectionHeader
 import com.cadence.music.ui.components.TrackRowItem
+import com.cadence.music.ui.theme.CollapsingStickyHeader
 import com.cadence.music.ui.theme.LocalCadenceColors
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -106,11 +115,55 @@ fun SearchScreen(
     onDownloadTrack: (Track) -> Unit = {},
     onCancelDownload: (String) -> Unit = {},
     onRetryDownload: (String) -> Unit = {},
-    onDeleteDownload: (String) -> Unit = {}
+    onDeleteDownload: (String) -> Unit = {},
+    isLoadingMore: Boolean = false,
+    hasMore: Boolean = false,
+    onLoadMore: () -> Unit = {},
+    clearFocusTick: Int = 0,
+    isPlaying: Boolean = true,
+    contentSourceMode: com.cadence.music.data.model.ContentSourceMode = com.cadence.music.data.model.ContentSourceMode.OFFICIAL_MUSIC_ONLY
 ) {
     val extras = LocalCadenceColors.current
     val focusManager = LocalFocusManager.current
     val ptrState = rememberPullToRefreshState()
+    val listState = rememberLazyListState()
+    val collapseFraction by remember {
+        derivedStateOf {
+            when {
+                listState.firstVisibleItemIndex > 0 -> 1f
+                else -> (listState.firstVisibleItemScrollOffset / 100f).coerceIn(0f, 1f)
+            }
+        }
+    }
+    val visibleFilters = remember(contentSourceMode) {
+        if (contentSourceMode == com.cadence.music.data.model.ContentSourceMode.MUSIC_AND_VIDEOS) {
+            SearchFilter.entries
+        } else {
+            SearchFilter.entries.filter { it != SearchFilter.VIDEOS }
+        }
+    }
+
+    LaunchedEffect(clearFocusTick) {
+        if (clearFocusTick > 0) {
+            focusManager.clearFocus()
+            listState.scrollToItem(0)
+        }
+    }
+
+    // Smooth infinite pagination when approaching the bottom of Search results
+    LaunchedEffect(listState, hasSearched, isSearching, isLoadingMore, hasMore, filter, results) {
+        if (!hasSearched || isSearching || isLoadingMore || !hasMore) return@LaunchedEffect
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val total = info.totalItemsCount
+            lastVisible to total
+        }.collect { (lastVisible, total) ->
+            if (total > 0 && lastVisible >= total - 4) {
+                onLoadMore()
+            }
+        }
+    }
 
     PullToRefreshBox(
         isRefreshing = isRefreshing,
@@ -129,7 +182,9 @@ fun SearchScreen(
             )
         }
     ) {
+    Box(modifier = Modifier.fillMaxSize()) {
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
@@ -146,7 +201,12 @@ fun SearchScreen(
                     text = "Search",
                     style = MaterialTheme.typography.displaySmall,
                     color = MaterialTheme.colorScheme.onBackground,
-                    modifier = Modifier.padding(top = 4.dp)
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .graphicsLayer {
+                            alpha = (1f - collapseFraction * 1.15f).coerceIn(0f, 1f)
+                            translationY = -collapseFraction * 12f
+                        }
                 )
 
                 OutlinedTextField(
@@ -387,13 +447,13 @@ fun SearchScreen(
                 }
             }
         } else {
-            // Filter tabs
+            // Filter tabs (Videos chip appears strictly in Music & Videos mode)
             item {
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(SearchFilter.entries) { f ->
+                    items(visibleFilters) { f ->
                         val selected = f == filter
                         FilterChip(
                             selected = selected,
@@ -452,6 +512,8 @@ fun SearchScreen(
                 }
             } else {
                 val showSongs = filter == SearchFilter.ALL || filter == SearchFilter.SONGS
+                val showVideos = contentSourceMode == com.cadence.music.data.model.ContentSourceMode.MUSIC_AND_VIDEOS &&
+                    (filter == SearchFilter.ALL || filter == SearchFilter.VIDEOS)
                 val showArtists = filter == SearchFilter.ALL || filter == SearchFilter.ARTISTS
                 val showAlbums = filter == SearchFilter.ALL || filter == SearchFilter.ALBUMS
                 val showPlaylists = filter == SearchFilter.ALL || filter == SearchFilter.PLAYLISTS
@@ -461,9 +523,8 @@ fun SearchScreen(
                         Spacer(modifier = Modifier.height(8.dp))
                         SectionHeader(title = "Songs")
                     }
-                    val songSlice = if (filter == SearchFilter.ALL) results.songs.take(8) else results.songs
                     itemsIndexed(
-                        items = songSlice,
+                        items = results.songs,
                         key = { _, t -> "sr_${t.id}" },
                         contentType = { _, _ -> "track_row" }
                     ) { idx, track ->
@@ -482,7 +543,39 @@ fun SearchScreen(
                             onDownload = { onDownloadTrack(track) },
                             onCancelDownload = { onCancelDownload(track.id) },
                             onRetryDownload = { onRetryDownload(track.id) },
-                            onDeleteDownload = { onDeleteDownload(track.id) }
+                            onDeleteDownload = { onDeleteDownload(track.id) },
+                            isPlaying = isPlaying
+                        )
+                    }
+                }
+
+                if (showVideos && results.videos.isNotEmpty()) {
+                    item {
+                        Spacer(modifier = Modifier.height(16.dp))
+                        SectionHeader(title = "Videos")
+                    }
+                    itemsIndexed(
+                        items = results.videos,
+                        key = { _, t -> "sv_${t.id}" },
+                        contentType = { _, _ -> "track_row" }
+                    ) { idx, track ->
+                        TrackRowItem(
+                            track = track,
+                            isCurrent = track.id == currentTrackId,
+                            isFavorite = track.id in favoriteIds,
+                            onClick = { onPlayTracks(results.videos, idx, "search_videos") },
+                            onPlayNext = { onPlayNext(track) },
+                            onAddToQueue = { onAddToQueue(track) },
+                            onToggleFavorite = { onToggleFavorite(track) },
+                            onAddToPlaylist = { onAddToPlaylist(track) },
+                            onDislike = { onDislike(track) },
+                            onOpenArtist = { onOpenArtistByName(track.artist) },
+                            downloadState = downloadMap[track.id],
+                            onDownload = { onDownloadTrack(track) },
+                            onCancelDownload = { onCancelDownload(track.id) },
+                            onRetryDownload = { onRetryDownload(track.id) },
+                            onDeleteDownload = { onDeleteDownload(track.id) },
+                            isPlaying = isPlaying
                         )
                     }
                 }
@@ -546,8 +639,31 @@ fun SearchScreen(
                         PlaylistSearchRow(pl) { onOpenPlaylist(pl) }
                     }
                 }
+
+                if (isLoadingMore) {
+                    item(contentType = "search_loading_more") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 20.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(26.dp),
+                                strokeWidth = 2.5.dp,
+                                color = extras.accent
+                            )
+                        }
+                    }
+                }
             }
         }
+    }
+    CollapsingStickyHeader(
+        title = "Search",
+        collapseFraction = { collapseFraction },
+        modifier = Modifier.align(Alignment.TopCenter)
+    )
     }
     }
 }

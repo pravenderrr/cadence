@@ -1,0 +1,353 @@
+package com.cadence.music.ui.theme
+
+import android.os.Build
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+
+/**
+ * Central crisp Apple Music-inspired spring motion specifications and GPU-efficient
+ * frosted glass / backdrop primitives engineered for steady 60/120Hz frame pacing.
+ *
+ * CRITICAL RULES:
+ * 1. `RenderEffect` blur (`artworkBackdropBlur`) is ONLY applied to low-resolution
+ *    (e.g., 128x128) dedicated BACKGROUND artwork layers — NEVER to foreground chrome.
+ * 2. Animated reads happen strictly inside `graphicsLayer { }`, `offset { }`, or
+ *    `Canvas { }` / `drawWithCache { }` so animations bypass Composition completely.
+ */
+object MotionTokens {
+    val AppleSpringSnappy = spring<Float>(
+        dampingRatio = 0.72f,
+        stiffness = Spring.StiffnessMedium
+    )
+
+    val AppleSpringFluid = spring<Float>(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMediumLow
+    )
+
+    val AppleSpringGentle = spring<Float>(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMediumLow
+    )
+
+    val AppleSpringIntOffset = spring<IntOffset>(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMediumLow
+    )
+
+    val AppleSpringColorBouncy = spring<Float>(
+        dampingRatio = 0.58f,
+        stiffness = Spring.StiffnessMedium
+    )
+}
+
+/**
+ * Tracks whether the host Lifecycle is currently RESUMED so infinite animations
+ * (breathing mesh gradient, live equalizer bars) automatically pause in background.
+ */
+@Composable
+fun rememberIsAppResumed(): Boolean {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            isResumed = when (event) {
+                Lifecycle.Event.ON_RESUME -> true
+                Lifecycle.Event.ON_PAUSE,
+                Lifecycle.Event.ON_STOP,
+                Lifecycle.Event.ON_DESTROY -> false
+                else -> lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    return isResumed
+}
+
+/**
+ * Zero-recomposition tactile spring press-scale.
+ * Holds an `Animatable` inside the modifier and reads `.value` strictly inside
+ * `graphicsLayer { }`, never triggering recomposition of card or button subtrees.
+ */
+fun Modifier.applePressScale(
+    interactionSource: MutableInteractionSource,
+    pressedScale: Float = 0.96f
+): Modifier = composed {
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val scaleAnim = remember { Animatable(1f) }
+    LaunchedEffect(isPressed, pressedScale) {
+        scaleAnim.animateTo(
+            targetValue = if (isPressed) pressedScale else 1f,
+            animationSpec = MotionTokens.AppleSpringSnappy
+        )
+    }
+    this.graphicsLayer {
+        val s = scaleAnim.value
+        scaleX = s
+        scaleY = s
+    }
+}
+
+/**
+ * Apply GPU-accelerated `RenderEffect` blur (Android 12+) strictly to a
+ * dedicated low-res (128x128) BACKGROUND artwork layer beneath crisp text and icons.
+ */
+fun Modifier.artworkBackdropBlur(radiusDp: Dp = 42.dp): Modifier =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        this.graphicsLayer {
+            val radiusPx = radiusDp.toPx().coerceAtLeast(1f)
+            renderEffect = android.graphics.RenderEffect.createBlurEffect(
+                radiusPx,
+                radiusPx,
+                android.graphics.Shader.TileMode.CLAMP
+            ).asComposeRenderEffect()
+        }
+    } else {
+        this
+    }
+
+/**
+ * Frosted glass styling for floating chrome WITHOUT blurring foreground text/icons.
+ * Uses layered translucent scrims + crisp `0.5.dp` inner glass hairline border.
+ */
+fun Modifier.glassChromeSurface(
+    shape: Shape = RoundedCornerShape(16.dp),
+    topColor: Color,
+    bottomColor: Color,
+    borderColor: Color
+): Modifier = this
+    .clip(shape)
+    .background(Brush.verticalGradient(listOf(topColor, bottomColor)))
+    .border(width = 0.5.dp, color = borderColor, shape = shape)
+
+/**
+ * Compact sticky frosted header bar that smoothly fades in as a `34.sp` large title
+ * scrolls out of view. Reads [collapseFraction] lazily inside `graphicsLayer { }`
+ * so scrolling never forces recomposition of the parent list screen.
+ */
+@Composable
+fun CollapsingStickyHeader(
+    title: String,
+    collapseFraction: () -> Float,
+    modifier: Modifier = Modifier,
+    trailingContent: @Composable (() -> Unit)? = null
+) {
+    val extras = LocalCadenceColors.current
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                alpha = collapseFraction().coerceIn(0f, 1f)
+            }
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        extras.glassSurface.copy(alpha = 0.96f),
+                        extras.glassSurface.copy(alpha = 0.90f)
+                    )
+                )
+            )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .padding(horizontal = 20.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = (-0.2).sp
+                ),
+                color = MaterialTheme.colorScheme.onBackground,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .graphicsLayer {
+                        val a = collapseFraction().coerceIn(0f, 1f)
+                        translationY = (1f - a) * 10f
+                    }
+            )
+            if (trailingContent != null) {
+                Box(modifier = Modifier.align(Alignment.CenterEnd)) {
+                    trailingContent()
+                }
+            }
+        }
+        HorizontalDivider(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .graphicsLayer {
+                    alpha = collapseFraction().coerceIn(0f, 1f)
+                },
+            thickness = 0.5.dp,
+            color = extras.hairline
+        )
+    }
+}
+
+/**
+ * Convenience overload for static/non-lambda callers.
+ */
+@Composable
+fun CollapsingStickyHeader(
+    title: String,
+    collapseFraction: Float,
+    modifier: Modifier = Modifier,
+    trailingContent: @Composable (() -> Unit)? = null
+) {
+    CollapsingStickyHeader(
+        title = title,
+        collapseFraction = { collapseFraction },
+        modifier = modifier,
+        trailingContent = trailingContent
+    )
+}
+
+/**
+ * Animated 3-bar Apple Music-style live equalizer overlay for currently playing artwork.
+ * Automatically stops ticking its `InfiniteTransition` when playback is paused OR the
+ * app is backgrounded, and reads animated values strictly inside the `Canvas` draw phase.
+ */
+@Composable
+fun LiveEqualizerBars(
+    isPlaying: Boolean,
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    val isResumed = rememberIsAppResumed()
+    val shouldAnimate = isPlaying && isResumed
+
+    if (!shouldAnimate) {
+        Canvas(modifier = modifier) {
+            val barCount = 3
+            val gap = size.width * 0.16f
+            val barWidth = (size.width - gap * (barCount - 1)) / barCount
+            val radius = CornerRadius(barWidth / 2f, barWidth / 2f)
+            val rest = floatArrayOf(0.28f, 0.44f, 0.28f)
+            for (index in 0 until barCount) {
+                val h = (size.height * rest[index]).coerceAtLeast(barWidth)
+                drawRoundRect(
+                    color = color,
+                    topLeft = Offset(index * (barWidth + gap), size.height - h),
+                    size = Size(barWidth, h),
+                    cornerRadius = radius
+                )
+            }
+        }
+        return
+    }
+
+    val transition = rememberInfiniteTransition(label = "eq_bars")
+    val p1State = transition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 0.98f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 480, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "eq_1"
+    )
+    val p2State = transition.animateFloat(
+        initialValue = 0.85f,
+        targetValue = 0.22f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 610, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "eq_2"
+    )
+    val p3State = transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 0.92f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 540, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "eq_3"
+    )
+
+    Canvas(modifier = modifier) {
+        val barCount = 3
+        val gap = size.width * 0.16f
+        val barWidth = (size.width - gap * (barCount - 1)) / barCount
+        val radius = CornerRadius(barWidth / 2f, barWidth / 2f)
+        // Read animation State values strictly in the draw phase — zero recomposition!
+        val f0 = p1State.value
+        val f1 = p2State.value
+        val f2 = p3State.value
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(0f, size.height - (size.height * f0).coerceAtLeast(barWidth)),
+            size = Size(barWidth, (size.height * f0).coerceAtLeast(barWidth)),
+            cornerRadius = radius
+        )
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(barWidth + gap, size.height - (size.height * f1).coerceAtLeast(barWidth)),
+            size = Size(barWidth, (size.height * f1).coerceAtLeast(barWidth)),
+            cornerRadius = radius
+        )
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(2 * (barWidth + gap), size.height - (size.height * f2).coerceAtLeast(barWidth)),
+            size = Size(barWidth, (size.height * f2).coerceAtLeast(barWidth)),
+            cornerRadius = radius
+        )
+    }
+}

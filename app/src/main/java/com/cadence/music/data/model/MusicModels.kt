@@ -178,9 +178,26 @@ sealed interface LyricsResult {
     data class Unavailable(val reason: String = "Lyrics aren't available for this song yet.") : LyricsResult
 }
 
+enum class ContentSourceMode(val label: String, val description: String) {
+    OFFICIAL_MUSIC_ONLY(
+        "Official Music Only",
+        "Studio audio & Topic releases; skips music videos, skits, and intros"
+    ),
+    MUSIC_AND_VIDEOS(
+        "Music & Videos",
+        "Allows official audio, music videos, live performances, and covers"
+    );
+
+    companion object {
+        fun fromKey(key: String?): ContentSourceMode =
+            entries.firstOrNull { it.name == key } ?: OFFICIAL_MUSIC_ONLY
+    }
+}
+
 enum class SearchFilter(val label: String) {
     ALL("Top Results"),
     SONGS("Songs"),
+    VIDEOS("Videos"),
     ALBUMS("Albums"),
     ARTISTS("Artists"),
     PLAYLISTS("Playlists")
@@ -221,12 +238,13 @@ enum class TimeOfDayBucket {
 @Immutable
 data class SearchResultsState(
     val songs: List<Track> = emptyList(),
+    val videos: List<Track> = emptyList(),
     val albums: List<PlaylistSummary> = emptyList(),
     val artists: List<ArtistSummary> = emptyList(),
     val playlists: List<PlaylistSummary> = emptyList()
 ) {
     val isEmpty: Boolean
-        get() = songs.isEmpty() && albums.isEmpty() && artists.isEmpty() && playlists.isEmpty()
+        get() = songs.isEmpty() && videos.isEmpty() && albums.isEmpty() && artists.isEmpty() && playlists.isEmpty()
 }
 
 @Immutable

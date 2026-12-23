@@ -85,30 +85,23 @@ fun RadioScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item(contentType = "radio_header") {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (onBack != null) {
-                        IconButton(
-                            onClick = onBack,
-                            modifier = Modifier.testTag("radio_back_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "Back",
-                                tint = extras.accent
-                            )
-                        }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (onBack != null) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.testTag("radio_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back",
+                            tint = extras.accent
+                        )
                     }
-                    Text(
-                        text = "Radio",
-                        style = MaterialTheme.typography.displaySmall,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
                 }
                 Text(
-                    text = "Endless genre & vibe stations built from live related tracks.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = extras.secondaryText
+                    text = "Radio",
+                    style = MaterialTheme.typography.displaySmall,
+                    color = MaterialTheme.colorScheme.onBackground
                 )
             }
         }
@@ -129,37 +122,21 @@ fun RadioScreen(
                         .clickable { onPlayStation(featured) }
                         .padding(20.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.align(Alignment.TopStart),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Radio,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = "LIVE STATION",
-                            color = Color.White.copy(alpha = 0.9f),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    Column(modifier = Modifier.align(Alignment.BottomStart)) {
-                        Text(
-                            text = featured.title,
-                            color = Color.White,
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                        Text(
-                            text = featured.subtitle,
-                            color = Color.White.copy(alpha = 0.82f),
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Rounded.Radio,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .size(20.dp)
+                    )
+                    Text(
+                        text = featured.title,
+                        color = Color.White,
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.align(Alignment.BottomStart)
+                    )
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
@@ -208,20 +185,13 @@ fun RadioScreen(
                                 .align(Alignment.TopEnd)
                                 .size(22.dp)
                         )
-                        Column(modifier = Modifier.align(Alignment.BottomStart)) {
-                            Text(
-                                text = station.title,
-                                color = Color.White,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = "Endless Mix",
-                                color = Color.White.copy(alpha = 0.78f),
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
+                        Text(
+                            text = station.title,
+                            color = Color.White,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.align(Alignment.BottomStart)
+                        )
                     }
                 }
                 if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))

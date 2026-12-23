@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.cadence.music.config.AppConfig
 import com.cadence.music.data.model.AudioQualityPreset
+import com.cadence.music.data.model.ContentSourceMode
 import com.cadence.music.util.LocalAudioStorage
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -21,6 +22,7 @@ private val Context.cadenceDataStore: DataStore<Preferences> by preferencesDataS
 data class UserPreferences(
     val isDarkMode: Boolean = true,
     val autoplayEnabled: Boolean = true,
+    val contentSourceMode: ContentSourceMode = ContentSourceMode.fromKey(AppConfig.DEFAULT_CONTENT_SOURCE_KEY),
     val streamingQuality: AudioQualityPreset = AudioQualityPreset.fromKey(AppConfig.DEFAULT_STREAMING_QUALITY_KEY),
     val downloadQuality: AudioQualityPreset = AudioQualityPreset.fromKey(AppConfig.DEFAULT_DOWNLOAD_QUALITY_KEY),
     val wifiOnlyDownloads: Boolean = AppConfig.DEFAULT_WIFI_ONLY_DOWNLOADS,
@@ -42,6 +44,7 @@ class PreferencesManager(private val context: Context) {
     private object Keys {
         val DARK_MODE = booleanPreferencesKey("is_dark_mode")
         val AUTOPLAY = booleanPreferencesKey("autoplay_enabled")
+        val CONTENT_SOURCE = stringPreferencesKey("content_source_mode")
         val STREAMING_QUALITY = stringPreferencesKey("streaming_quality")
         val DOWNLOAD_QUALITY = stringPreferencesKey("download_quality")
         val WIFI_ONLY_DOWNLOADS = booleanPreferencesKey("wifi_only_downloads")
@@ -65,9 +68,13 @@ class PreferencesManager(private val context: Context) {
         val downloadPreset = AudioQualityPreset.fromKey(
             prefs[Keys.DOWNLOAD_QUALITY] ?: AppConfig.DEFAULT_DOWNLOAD_QUALITY_KEY
         )
+        val contentSource = ContentSourceMode.fromKey(
+            prefs[Keys.CONTENT_SOURCE] ?: AppConfig.DEFAULT_CONTENT_SOURCE_KEY
+        )
         UserPreferences(
             isDarkMode = prefs[Keys.DARK_MODE] ?: true,
             autoplayEnabled = prefs[Keys.AUTOPLAY] ?: true,
+            contentSourceMode = contentSource,
             streamingQuality = streamPreset,
             downloadQuality = downloadPreset,
             wifiOnlyDownloads = prefs[Keys.WIFI_ONLY_DOWNLOADS] ?: AppConfig.DEFAULT_WIFI_ONLY_DOWNLOADS,
@@ -93,6 +100,10 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun setAutoplayEnabled(enabled: Boolean) {
         context.cadenceDataStore.edit { it[Keys.AUTOPLAY] = enabled }
+    }
+
+    suspend fun setContentSourceMode(mode: ContentSourceMode) {
+        context.cadenceDataStore.edit { it[Keys.CONTENT_SOURCE] = mode.name }
     }
 
     suspend fun setStreamingQuality(preset: AudioQualityPreset) {

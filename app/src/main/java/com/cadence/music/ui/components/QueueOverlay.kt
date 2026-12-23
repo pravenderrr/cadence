@@ -24,9 +24,6 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Repeat
-import androidx.compose.material.icons.rounded.RepeatOne
-import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -52,7 +49,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.cadence.music.data.local.PlayHistoryEntity
 import com.cadence.music.data.model.PlaybackScope
-import com.cadence.music.data.model.RepeatMode
 import com.cadence.music.data.model.Track
 import com.cadence.music.player.PlaybackUiState
 
@@ -60,8 +56,6 @@ import com.cadence.music.player.PlaybackUiState
 fun QueueOverlay(
     playback: PlaybackUiState,
     recentHistory: List<PlayHistoryEntity>,
-    onToggleShuffle: () -> Unit,
-    onCycleRepeat: () -> Unit,
     onToggleAutoplay: () -> Unit,
     onJumpToIndex: (Int) -> Unit,
     onMoveItem: (Int, Int) -> Unit,
@@ -78,58 +72,18 @@ fun QueueOverlay(
             .fillMaxSize()
             .padding(horizontal = 20.dp)
     ) {
-        // Control chips: Shuffle, Repeat, Autoplay Infinity
+        // Clean Queue header: Playing Next / History switcher + Autoplay / Scope indicator (Shuffle & Repeat live in Now Playing)
+        val isScoped = playback.isScopedPlayback
+        val scopedLabel = when (playback.playbackScope) {
+            PlaybackScope.ALBUM -> "Album Only"
+            PlaybackScope.PLAYLIST -> "Playlist Only"
+            else -> "Autoplay"
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            QueueModeToggleChip(
-                selected = playback.shuffleEnabled,
-                label = "Shuffle",
-                icon = Icons.Rounded.Shuffle,
-                onClick = onToggleShuffle,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("queue_shuffle_chip")
-            )
-            QueueModeToggleChip(
-                selected = playback.repeatMode != RepeatMode.OFF,
-                label = when (playback.repeatMode) {
-                    RepeatMode.OFF -> "Repeat"
-                    RepeatMode.ALL -> "Repeat All"
-                    RepeatMode.ONE -> "Repeat 1"
-                },
-                icon = if (playback.repeatMode == RepeatMode.ONE) {
-                    Icons.Rounded.RepeatOne
-                } else Icons.Rounded.Repeat,
-                onClick = onCycleRepeat,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("queue_repeat_chip")
-            )
-            val isScoped = playback.isScopedPlayback
-            val scopedLabel = when (playback.playbackScope) {
-                PlaybackScope.ALBUM -> "Album Only"
-                PlaybackScope.PLAYLIST -> "Playlist Only"
-                else -> "Autoplay"
-            }
-            QueueModeToggleChip(
-                selected = if (isScoped) false else playback.autoplayEnabled,
-                label = scopedLabel,
-                icon = if (isScoped) Icons.Rounded.Lock else Icons.Rounded.AllInclusive,
-                enabled = !isScoped,
-                onClick = onToggleAutoplay,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("queue_autoplay_chip")
-            )
-        }
-
-        Spacer(modifier = Modifier.height(14.dp))
-
-        // Tab switcher: Up Next / History
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
                 selected = selectedTab == 0,
                 onClick = { selectedTab = 0 },
@@ -162,6 +116,15 @@ fun QueueOverlay(
                     containerColor = Color.White.copy(alpha = 0.08f)
                 ),
                 border = null
+            )
+            Spacer(modifier = Modifier.weight(1f))
+            QueueModeToggleChip(
+                selected = if (isScoped) false else playback.autoplayEnabled,
+                label = scopedLabel,
+                icon = if (isScoped) Icons.Rounded.Lock else Icons.Rounded.AllInclusive,
+                enabled = !isScoped,
+                onClick = onToggleAutoplay,
+                modifier = Modifier.testTag("queue_autoplay_chip")
             )
         }
 

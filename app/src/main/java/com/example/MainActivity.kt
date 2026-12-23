@@ -10,20 +10,25 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -42,6 +47,7 @@ import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
@@ -57,6 +63,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -82,6 +90,8 @@ import com.cadence.music.ui.screens.SearchScreen
 import com.cadence.music.ui.screens.SettingsScreen
 import com.cadence.music.ui.theme.CadenceTheme
 import com.cadence.music.ui.theme.LocalCadenceColors
+import com.cadence.music.ui.theme.MotionTokens
+import com.cadence.music.ui.theme.applePressScale
 import com.cadence.music.ui.viewmodel.CadenceTab
 import com.cadence.music.ui.viewmodel.LibraryFilter
 import com.cadence.music.ui.viewmodel.MainViewModel
@@ -176,6 +186,9 @@ private fun CadenceRoot(viewModel: MainViewModel) {
     val searchFilter by viewModel.searchFilter.collectAsStateWithLifecycle()
     val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
     val isSearching by viewModel.isSearching.collectAsStateWithLifecycle()
+    val isLoadingMoreSearch by viewModel.isLoadingMoreSearch.collectAsStateWithLifecycle()
+    val hasMoreSearch by viewModel.hasMoreSearch.collectAsStateWithLifecycle()
+    val searchFocusClearTick by viewModel.searchFocusClearTick.collectAsStateWithLifecycle()
     val hasSearched by viewModel.hasSearched.collectAsStateWithLifecycle()
     val searchError by viewModel.searchError.collectAsStateWithLifecycle()
 
@@ -191,6 +204,7 @@ private fun CadenceRoot(viewModel: MainViewModel) {
     val downloads by viewModel.downloads.collectAsStateWithLifecycle()
     val downloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
     val totalDownloadBytes by viewModel.totalDownloadBytes.collectAsStateWithLifecycle()
+    val downloadMigrationState by viewModel.downloadMigrationState.collectAsStateWithLifecycle()
     val recentSearches by viewModel.recentSearches.collectAsStateWithLifecycle()
 
     val isRefreshingHome by viewModel.isRefreshingHome.collectAsStateWithLifecycle()
@@ -225,7 +239,9 @@ private fun CadenceRoot(viewModel: MainViewModel) {
         }
     }
 
-    val bottomContentPadding = if (playback.currentTrack != null) 168.dp else 96.dp
+    val navBarBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val bottomContentPadding = navBarBottomPadding + 62.dp +
+        (if (playback.currentTrack != null) 74.dp else 0.dp) + 32.dp
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -248,7 +264,14 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                 )
             }
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when (activeTab) {
+            AnimatedContent(
+                targetState = activeTab,
+                transitionSpec = {
+                    fadeIn(tween(150)) togetherWith fadeOut(tween(110))
+                },
+                label = "main_tab_transition"
+            ) { tab ->
+            when (tab) {
                 CadenceTab.HOME -> HomeScreen(
                     feed = homeFeed,
                     isLoading = isLoadingHome,
@@ -277,7 +300,8 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     onDownloadTrack = { t -> viewModel.downloadTrack(t) },
                     onCancelDownload = viewModel::cancelDownload,
                     onRetryDownload = viewModel::retryDownload,
-                    onDeleteDownload = viewModel::deleteDownload
+                    onDeleteDownload = viewModel::deleteDownload,
+                    isPlaying = playback.isPlaying
                 )
 
                 CadenceTab.NEW -> NewScreen(
@@ -304,7 +328,8 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     onDownloadTrack = { t -> viewModel.downloadTrack(t) },
                     onCancelDownload = viewModel::cancelDownload,
                     onRetryDownload = viewModel::retryDownload,
-                    onDeleteDownload = viewModel::deleteDownload
+                    onDeleteDownload = viewModel::deleteDownload,
+                    isPlaying = playback.isPlaying
                 )
 
                 CadenceTab.RADIO -> RadioScreen(
@@ -363,7 +388,8 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     onDeleteDownload = viewModel::deleteDownload,
                     onDeleteCollectionDownloads = viewModel::deleteCollectionDownloads,
                     onDeleteAllDownloads = viewModel::deleteAllDownloads,
-                    onOpenDownloadedCollection = viewModel::openDownloadedCollection
+                    onOpenDownloadedCollection = viewModel::openDownloadedCollection,
+                    onOpenSettings = viewModel::openSettings
                 )
 
                 CadenceTab.SEARCH -> SearchScreen(
@@ -403,8 +429,15 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     onDownloadTrack = { t -> viewModel.downloadTrack(t) },
                     onCancelDownload = viewModel::cancelDownload,
                     onRetryDownload = viewModel::retryDownload,
-                    onDeleteDownload = viewModel::deleteDownload
+                    onDeleteDownload = viewModel::deleteDownload,
+                    isLoadingMore = isLoadingMoreSearch,
+                    hasMore = hasMoreSearch,
+                    onLoadMore = viewModel::loadMoreSearchResults,
+                    clearFocusTick = searchFocusClearTick,
+                    isPlaying = playback.isPlaying,
+                    contentSourceMode = prefs.contentSourceMode
                 )
+            }
             }
             }
         }
@@ -523,7 +556,10 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                 onClearStreamCache = viewModel::clearStreamCache,
                 onClearLyricsCache = viewModel::clearLyricsCache,
                 onClearCandidatePool = viewModel::clearCandidatePool,
-                onClearHistorySelectively = viewModel::clearHistorySelectively
+                onClearHistorySelectively = viewModel::clearHistorySelectively,
+                migrationState = downloadMigrationState,
+                onMigrateDownloads = viewModel::migrateExistingDownloads,
+                onSelectContentSource = viewModel::setContentSourceMode
             )
         }
 
@@ -574,12 +610,12 @@ private fun CadenceRoot(viewModel: MainViewModel) {
             visible = showNowPlaying && playback.currentTrack != null,
             enter = slideInVertically(
                 initialOffsetY = { it },
-                animationSpec = spring(dampingRatio = 0.86f, stiffness = 260f)
-            ) + fadeIn(),
+                animationSpec = MotionTokens.AppleSpringIntOffset
+            ) + fadeIn(tween(160)),
             exit = slideOutVertically(
                 targetOffsetY = { it },
-                animationSpec = spring(dampingRatio = 0.9f, stiffness = 300f)
-            ) + fadeOut()
+                animationSpec = MotionTokens.AppleSpringIntOffset
+            ) + fadeOut(tween(140))
         ) {
             NowPlayingSheet(
                 playback = playback,
@@ -643,55 +679,78 @@ private fun TranslucentBottomNavBar(
         CadenceTab.SEARCH,   // Search placed where Radio used to be
         CadenceTab.LIBRARY
     )
+    // Layered translucent frosted scrim + 0.5dp top inner hairline (ZERO foreground blur so text/icons stay razor sharp)
     Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(width = 0.5.dp, color = extras.hairline),
-        color = extras.glassSurface
+        modifier = Modifier.fillMaxWidth(),
+        color = Color.Transparent
     ) {
-        Row(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .height(62.dp)
-                .padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceAround
+                .background(
+                    Brush.verticalGradient(
+                        colors = if (extras.isDark) {
+                            listOf(Color(0xDC101012), Color(0xF508080A))
+                        } else {
+                            listOf(Color(0xE0F9F9FC), Color(0xF5FFFFFF))
+                        }
+                    )
+                )
         ) {
-            navTabs.forEach { tab ->
-                val selected = tab == activeTab
-                val icon: ImageVector = when (tab) {
-                    CadenceTab.HOME -> if (selected) Icons.Rounded.Home else Icons.Outlined.Home
-                    CadenceTab.NEW -> if (selected) Icons.Rounded.GridView else Icons.Outlined.GridView
-                    CadenceTab.SEARCH -> if (selected) Icons.Rounded.Search else Icons.Outlined.Search
-                    CadenceTab.LIBRARY -> if (selected) Icons.Rounded.LibraryMusic else Icons.Outlined.LibraryMusic
-                    CadenceTab.RADIO -> Icons.Rounded.Home
-                }
-                val tint = if (selected) extras.accent else extras.secondaryText
+            HorizontalDivider(
+                modifier = Modifier.align(Alignment.TopCenter),
+                thickness = 0.5.dp,
+                color = extras.hairline
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .height(62.dp)
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceAround
+            ) {
+                navTabs.forEach { tab ->
+                    val selected = tab == activeTab
+                    val icon: ImageVector = when (tab) {
+                        CadenceTab.HOME -> if (selected) Icons.Rounded.Home else Icons.Outlined.Home
+                        CadenceTab.NEW -> if (selected) Icons.Rounded.GridView else Icons.Outlined.GridView
+                        CadenceTab.SEARCH -> if (selected) Icons.Rounded.Search else Icons.Outlined.Search
+                        CadenceTab.LIBRARY -> if (selected) Icons.Rounded.LibraryMusic else Icons.Outlined.LibraryMusic
+                        CadenceTab.RADIO -> Icons.Rounded.Home
+                    }
+                    val tint = if (selected) extras.accent else extras.secondaryText
+                    val interaction = remember { MutableInteractionSource() }
 
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(54.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { onSelectTab(tab) }
-                        .testTag("nav_tab_${tab.name.lowercase()}"),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = tab.label,
-                        tint = tint,
-                        modifier = Modifier.size(24.dp)
-                    )
-                    Text(
-                        text = tab.label,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = tint,
-                        maxLines = 1
-                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(54.dp)
+                            .applePressScale(interaction, pressedScale = 0.90f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(
+                                interactionSource = interaction,
+                                indication = null
+                            ) { onSelectTab(tab) }
+                            .testTag("nav_tab_${tab.name.lowercase()}"),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = tab.label,
+                            tint = tint,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Text(
+                            text = tab.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = tint,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }

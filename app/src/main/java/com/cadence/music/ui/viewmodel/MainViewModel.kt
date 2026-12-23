@@ -18,6 +18,7 @@ import com.cadence.music.data.local.UserPreferences
 import com.cadence.music.data.model.ArtistDetailState
 import com.cadence.music.data.model.ArtistSummary
 import com.cadence.music.data.model.AudioQualityPreset
+import com.cadence.music.data.model.ContentSourceMode
 import com.cadence.music.data.model.DownloadStatus
 import com.cadence.music.data.model.HomeFeed
 import com.cadence.music.data.model.MoodGenre
@@ -127,6 +128,8 @@ class MainViewModel(
     val totalDownloadBytes: StateFlow<Long> = dao.observeTotalDownloadBytes()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0L)
 
+    val downloadMigrationState = downloadManager.migrationState
+
     // Search History
     val recentSearches: StateFlow<List<SearchHistoryEntity>> =
         dao.observeRecentSearches(AppConfig.MAX_SEARCH_HISTORY)
@@ -217,6 +220,12 @@ class MainViewModel(
     val searchResults: StateFlow<SearchResultsState> = _searchResults.asStateFlow()
     private val _isSearching = MutableStateFlow(false)
     val isSearching: StateFlow<Boolean> = _isSearching.asStateFlow()
+    private val _isLoadingMoreSearch = MutableStateFlow(false)
+    val isLoadingMoreSearch: StateFlow<Boolean> = _isLoadingMoreSearch.asStateFlow()
+    private val _hasMoreSearch = MutableStateFlow(false)
+    val hasMoreSearch: StateFlow<Boolean> = _hasMoreSearch.asStateFlow()
+    private val _searchFocusClearTick = MutableStateFlow(0)
+    val searchFocusClearTick: StateFlow<Int> = _searchFocusClearTick.asStateFlow()
     private val _searchError = MutableStateFlow<String?>(null)
     val searchError: StateFlow<String?> = _searchError.asStateFlow()
     private val _hasSearched = MutableStateFlow(false)
@@ -259,6 +268,7 @@ class MainViewModel(
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
     private var searchJob: Job? = null
+    private var loadMoreSearchJob: Job? = null
     private var addMusicSearchJob: Job? = null
     private var playlistSuggestionsJob: Job? = null
     private var rawHomeDiscovery: List<Track> = emptyList()
@@ -295,17 +305,31 @@ class MainViewModel(
         viewModelScope.launch {
             downloadManager.validateDownloadsOnDisk()
         }
+        viewModelScope.launch {
+            userPrefs.map { it.contentSourceMode }.distinctUntilChanged().collect { mode ->
+                musicRepo.contentSourceMode = mode
+                if (mode == ContentSourceMode.OFFICIAL_MUSIC_ONLY && _searchFilter.value == SearchFilter.VIDEOS) {
+                    _searchFilter.value = SearchFilter.ALL
+                }
+            }
+        }
         loadHomeFeed()
         loadNewFeed()
     }
 
     fun selectTab(tab: CadenceTab, resetLibraryRoot: Boolean = true) {
+        val wasAlreadySearch = _activeTab.value == CadenceTab.SEARCH
         // Pop all nested overlays when selecting or reselecting any bottom tab (including Radio)
         closeArtist()
         closePlaylist()
         closeSettings()
         if (tab == CadenceTab.LIBRARY && resetLibraryRoot) {
             _libraryFilter.value = LibraryFilter.NONE
+        }
+        if (tab == CadenceTab.SEARCH && wasAlreadySearch) {
+            clearSearch()
+            _searchFilter.value = SearchFilter.ALL
+            _searchFocusClearTick.update { it + 1 }
         }
         _activeTab.value = tab
     }
@@ -350,6 +374,25 @@ class MainViewModel(
             prefsManager.setStreamingQuality(preset)
             musicRepo.clearStreamCache()
             showToast("Streaming quality: ${preset.label}")
+        }
+    }
+
+    fun setContentSourceMode(mode: ContentSourceMode) {
+        viewModelScope.launch {
+            prefsManager.setContentSourceMode(mode)
+            musicRepo.contentSourceMode = mode
+            musicRepo.clearDiscoveryCaches()
+            rawHomeDiscovery = emptyList()
+            if (mode == ContentSourceMode.OFFICIAL_MUSIC_ONLY && _searchFilter.value == SearchFilter.VIDEOS) {
+                _searchFilter.value = SearchFilter.ALL
+            }
+            showToast("Content source: ${mode.label}")
+            loadHomeFeed()
+            loadNewFeed()
+            val q = _searchQuery.value.trim()
+            if (_hasSearched.value && q.isNotEmpty()) {
+                executeSearch(q)
+            }
         }
     }
 
@@ -463,6 +506,10 @@ class MainViewModel(
         showToast("Deleted all offline downloads")
     }
 
+    fun migrateExistingDownloads() {
+        downloadManager.migrateExistingDownloads()
+    }
+
     // ── Pull-to-Refresh Handlers ──
     fun refreshHome() {
         viewModelScope.launch {
@@ -503,7 +550,10 @@ class MainViewModel(
         if (q.isEmpty()) return
         viewModelScope.launch {
             _isRefreshingSearch.value = true
-            musicRepo.searchAll(q).onSuccess { _searchResults.value = it }
+            musicRepo.searchAll(q).onSuccess {
+                _searchResults.value = it
+                _hasMoreSearch.value = musicRepo.hasMoreSearch(q, _searchFilter.value)
+            }
             _isRefreshingSearch.value = false
         }
     }
@@ -603,7 +653,8 @@ class MainViewModel(
         _isLoadingHome.value = true
         _homeError.value = null
 
-            val prefs = prefsManager.preferences.first()
+        val prefs = prefsManager.preferences.first()
+        musicRepo.contentSourceMode = prefs.contentSourceMode
             val localHistory = dao.getRecentHistory(20).map { it.toTrack() }.distinctBy { it.id }
             val listenAgain = recommender.getListenAgain(12)
             val forgotten = recommender.getForgottenFavorites(12)
@@ -706,9 +757,9 @@ class MainViewModel(
         _newError.value = null
         musicRepo.fetchNewReleasesAndCharts().onSuccess { (latest, charts) ->
             _newFeed.value = NewFeed(
-                featuredBanners = latest.take(5),
-                latestSongs = latest.drop(2).take(15),
-                topCharts = charts.take(20),
+                featuredBanners = latest.take(6),
+                latestSongs = latest.drop(2),
+                topCharts = charts,
                 moodsAndGenres = musicRepo.getDefaultMoodsAndGenres()
             )
             _newError.value = null
@@ -767,6 +818,8 @@ class MainViewModel(
 
     fun setSearchFilter(filter: SearchFilter) {
         _searchFilter.value = filter
+        val q = _searchQuery.value.trim()
+        _hasMoreSearch.value = q.isNotEmpty() && musicRepo.hasMoreSearch(q, filter)
     }
 
     fun executeSearch(queryOverride: String? = null) {
@@ -775,6 +828,8 @@ class MainViewModel(
         if (queryOverride != null) _searchQuery.value = queryOverride
         _searchSuggestions.value = emptyList()
         searchJob?.cancel()
+        loadMoreSearchJob?.cancel()
+        _isLoadingMoreSearch.value = false
         searchJob = viewModelScope.launch {
             dao.upsertSearchHistory(SearchHistoryEntity(query = q, searchedAt = System.currentTimeMillis()))
             _isSearching.value = true
@@ -782,17 +837,52 @@ class MainViewModel(
             _searchError.value = null
             musicRepo.searchAll(q).onSuccess { results ->
                 _searchResults.value = results
+                _hasMoreSearch.value = musicRepo.hasMoreSearch(q, _searchFilter.value)
             }.onFailure { err ->
                 _searchError.value = err.localizedMessage ?: "Search failed. Check your connection."
+                _hasMoreSearch.value = false
             }
             _isSearching.value = false
         }
     }
 
+    fun loadMoreSearchResults() {
+        val q = _searchQuery.value.trim()
+        val filter = _searchFilter.value
+        if (q.isEmpty() || _isSearching.value || _isLoadingMoreSearch.value) return
+        if (!musicRepo.hasMoreSearch(q, filter)) {
+            _hasMoreSearch.value = false
+            return
+        }
+        loadMoreSearchJob?.cancel()
+        loadMoreSearchJob = viewModelScope.launch {
+            _isLoadingMoreSearch.value = true
+            musicRepo.loadMoreSearch(q, filter).onSuccess { page ->
+                _searchResults.update { cur ->
+                    cur.copy(
+                        songs = (cur.songs + page.songs).distinctBy { it.id },
+                        videos = (cur.videos + page.videos).distinctBy { it.id },
+                        albums = (cur.albums + page.albums).distinctBy { it.url },
+                        artists = (cur.artists + page.artists).distinctBy { it.channelUrl.ifBlank { it.name } },
+                        playlists = (cur.playlists + page.playlists).distinctBy { it.url }
+                    )
+                }
+                _hasMoreSearch.value = musicRepo.hasMoreSearch(q, filter)
+            }.onFailure {
+                _hasMoreSearch.value = false
+            }
+            _isLoadingMoreSearch.value = false
+        }
+    }
+
     fun clearSearch() {
+        searchJob?.cancel()
+        loadMoreSearchJob?.cancel()
         _searchQuery.value = ""
         _searchSuggestions.value = emptyList()
         _searchResults.value = SearchResultsState()
+        _isLoadingMoreSearch.value = false
+        _hasMoreSearch.value = false
         _hasSearched.value = false
         _searchError.value = null
     }

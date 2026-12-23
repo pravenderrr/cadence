@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -25,11 +26,15 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -43,6 +48,7 @@ import com.cadence.music.ui.components.ListShimmerSkeleton
 import com.cadence.music.ui.components.OfflineBanner
 import com.cadence.music.ui.components.SectionHeader
 import com.cadence.music.ui.components.TrackRowItem
+import com.cadence.music.ui.theme.CollapsingStickyHeader
 import com.cadence.music.ui.theme.LocalCadenceColors
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -70,10 +76,20 @@ fun NewScreen(
     onDownloadTrack: (Track) -> Unit = {},
     onCancelDownload: (String) -> Unit = {},
     onRetryDownload: (String) -> Unit = {},
-    onDeleteDownload: (String) -> Unit = {}
+    onDeleteDownload: (String) -> Unit = {},
+    isPlaying: Boolean = true
 ) {
     val extras = LocalCadenceColors.current
     val ptrState = rememberPullToRefreshState()
+    val listState = rememberLazyListState()
+    val collapseFraction by remember {
+        derivedStateOf {
+            when {
+                listState.firstVisibleItemIndex > 0 -> 1f
+                else -> (listState.firstVisibleItemScrollOffset / 110f).coerceIn(0f, 1f)
+            }
+        }
+    }
 
     PullToRefreshBox(
         isRefreshing = isRefreshing,
@@ -92,7 +108,9 @@ fun NewScreen(
             )
         }
     ) {
+    Box(modifier = Modifier.fillMaxSize()) {
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
@@ -104,7 +122,12 @@ fun NewScreen(
                 text = "New",
                 style = MaterialTheme.typography.displaySmall,
                 color = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+                modifier = Modifier
+                    .padding(horizontal = 20.dp, vertical = 4.dp)
+                    .graphicsLayer {
+                        alpha = (1f - collapseFraction * 1.15f).coerceIn(0f, 1f)
+                        translationY = -collapseFraction * 12f
+                    }
             )
         }
 
@@ -128,15 +151,6 @@ fun NewScreen(
                                     .width(300.dp)
                                     .clickable { onPlayTracks(feed.featuredBanners, idx, "new_featured") }
                             ) {
-                                Text(
-                                    text = "FEATURED RELEASE",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = extras.accent,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(start = 2.dp, bottom = 2.dp)
-                                )
                                 Text(
                                     text = track.title,
                                     style = MaterialTheme.typography.titleMedium,
@@ -199,7 +213,8 @@ fun NewScreen(
                                             onDownload = { onDownloadTrack(track) },
                                             onCancelDownload = { onCancelDownload(track.id) },
                                             onRetryDownload = { onRetryDownload(track.id) },
-                                            onDeleteDownload = { onDeleteDownload(track.id) }
+                                            onDeleteDownload = { onDeleteDownload(track.id) },
+                                            isPlaying = isPlaying
                                         )
                                     }
                                 }
@@ -283,11 +298,18 @@ fun NewScreen(
                         onDownload = { onDownloadTrack(track) },
                         onCancelDownload = { onCancelDownload(track.id) },
                         onRetryDownload = { onRetryDownload(track.id) },
-                        onDeleteDownload = { onDeleteDownload(track.id) }
+                        onDeleteDownload = { onDeleteDownload(track.id) },
+                        isPlaying = isPlaying
                     )
                 }
             }
         }
+    }
+    CollapsingStickyHeader(
+        title = "New",
+        collapseFraction = { collapseFraction },
+        modifier = Modifier.align(Alignment.TopCenter)
+    )
     }
     }
 }

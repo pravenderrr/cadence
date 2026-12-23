@@ -1,5 +1,6 @@
 package com.cadence.music.ui.components
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -8,6 +9,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -72,8 +74,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -81,13 +87,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
 import com.cadence.music.data.local.DownloadEntity
 import com.cadence.music.data.local.PlaylistEntity
 import com.cadence.music.data.model.DownloadStatus
 import com.cadence.music.data.model.PlaylistWallTheme
 import com.cadence.music.data.model.Track
+import com.cadence.music.ui.theme.LiveEqualizerBars
 import com.cadence.music.ui.theme.LocalCadenceColors
+import com.cadence.music.ui.theme.MotionTokens
+import com.cadence.music.ui.theme.applePressScale
+import com.cadence.music.ui.theme.rememberIsAppResumed
 import com.cadence.music.util.ArtworkUrlHelper
+import java.io.File
 
 @Composable
 fun ArtworkImage(
@@ -96,15 +108,41 @@ fun ArtworkImage(
     modifier: Modifier = Modifier,
     shape: Shape = RoundedCornerShape(10.dp),
     iconSize: Dp = 24.dp,
-    preferHighRes: Boolean = false
+    preferHighRes: Boolean = false,
+    targetSizePx: Int? = null
 ) {
     val extras = LocalCadenceColors.current
-    val candidates = remember(url, preferHighRes) {
-        if (preferHighRes) ArtworkUrlHelper.candidates(url)
-        else if (url.isNotBlank()) listOf(url) else emptyList()
+    val context = LocalContext.current
+    val isLocalPath = remember(url) {
+        url.startsWith("/") || url.startsWith("file://", ignoreCase = true)
+    }
+    val candidates = remember(url, preferHighRes, isLocalPath) {
+        when {
+            url.isBlank() -> emptyList()
+            isLocalPath -> listOf(url)
+            preferHighRes -> ArtworkUrlHelper.candidates(url)
+            else -> listOf(url)
+        }
     }
     var attemptIndex by remember(url, preferHighRes) { mutableIntStateOf(0) }
     val activeUrl = candidates.getOrNull(attemptIndex).orEmpty()
+    val model: Any? = remember(activeUrl, isLocalPath, targetSizePx) {
+        val rawData: Any? = when {
+            activeUrl.isBlank() -> null
+            activeUrl.startsWith("/") -> File(activeUrl)
+            activeUrl.startsWith("file://", ignoreCase = true) ->
+                File(activeUrl.removePrefix("file://").removePrefix("FILE://"))
+            else -> activeUrl
+        }
+        if (rawData != null && targetSizePx != null && targetSizePx > 0) {
+            ImageRequest.Builder(context)
+                .data(rawData)
+                .size(targetSizePx, targetSizePx)
+                .build()
+        } else {
+            rawData
+        }
+    }
 
     Box(
         modifier = modifier
@@ -118,9 +156,9 @@ fun ArtworkImage(
             tint = extras.tertiaryText,
             modifier = Modifier.size(iconSize)
         )
-        if (activeUrl.isNotBlank()) {
+        if (model != null) {
             AsyncImage(
-                model = activeUrl,
+                model = model,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
                 onError = {
@@ -226,9 +264,14 @@ fun ShimmerBox(
     shape: Shape = RoundedCornerShape(10.dp)
 ) {
     val extras = LocalCadenceColors.current
+    val isResumed = rememberIsAppResumed()
+    if (!isResumed) {
+        Box(modifier = modifier.clip(shape).background(extras.shimmerBase))
+        return
+    }
     val transition = rememberInfiniteTransition(label = "shimmer")
-    val shift by transition.animateFloat(
-        initialValue = -300f,
+    val shiftState = transition.animateFloat(
+        initialValue = -350f,
         targetValue = 900f,
         animationSpec = infiniteRepeatable(
             animation = tween(durationMillis = 1200, easing = LinearEasing),
@@ -236,12 +279,26 @@ fun ShimmerBox(
         ),
         label = "shimmer_shift"
     )
-    val brush = Brush.linearGradient(
-        colors = listOf(extras.shimmerBase, extras.shimmerHighlight, extras.shimmerBase),
-        start = Offset(shift, 0f),
-        end = Offset(shift + 350f, 150f)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .drawWithCache {
+                val base = extras.shimmerBase
+                val highlight = extras.shimmerHighlight
+                val bandWidth = 350f
+                val brush = Brush.linearGradient(
+                    colors = listOf(base, highlight, base),
+                    start = Offset.Zero,
+                    end = Offset(bandWidth, 150f)
+                )
+                onDrawBehind {
+                    drawRect(color = base)
+                    translate(left = shiftState.value) {
+                        drawRect(brush = brush, size = size.copy(width = bandWidth))
+                    }
+                }
+            }
     )
-    Box(modifier = modifier.clip(shape).background(brush))
 }
 
 @Composable
@@ -480,18 +537,34 @@ fun TrackRowItem(
     onDownload: (() -> Unit)? = null,
     onCancelDownload: (() -> Unit)? = null,
     onRetryDownload: (() -> Unit)? = null,
-    onDeleteDownload: (() -> Unit)? = null
+    onDeleteDownload: (() -> Unit)? = null,
+    isPlaying: Boolean = true
 ) {
     val extras = LocalCadenceColors.current
     val haptics = LocalHapticFeedback.current
     var menuExpanded by remember { mutableStateOf(false) }
+    val rowInteraction = remember { MutableInteractionSource() }
     val dlStatus = downloadState?.let { DownloadStatus.fromName(it.status) }
+    var favBurst by remember(isFavorite) { mutableStateOf(isFavorite) }
+    val favScaleAnim = remember { Animatable(1f) }
+    LaunchedEffect(isFavorite) {
+        if (isFavorite) {
+            favScaleAnim.animateTo(1.26f, MotionTokens.AppleSpringColorBouncy)
+            favScaleAnim.animateTo(1.0f, MotionTokens.AppleSpringSnappy)
+        } else {
+            favScaleAnim.snapTo(1f)
+        }
+    }
 
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable {
+                .applePressScale(rowInteraction, pressedScale = 0.985f)
+                .clickable(
+                    interactionSource = rowInteraction,
+                    indication = androidx.compose.material3.ripple()
+                ) {
                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onClick()
                 }
@@ -519,14 +592,13 @@ fun TrackRowItem(
                         modifier = Modifier
                             .size(48.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(Color.Black.copy(alpha = 0.50f)),
+                            .background(Color.Black.copy(alpha = 0.52f)),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.GraphicEq,
-                            contentDescription = "Now playing",
-                            tint = extras.accent,
-                            modifier = Modifier.size(20.dp)
+                        LiveEqualizerBars(
+                            isPlaying = isPlaying,
+                            color = extras.accent,
+                            modifier = Modifier.size(width = 18.dp, height = 16.dp)
                         )
                     }
                 }
@@ -606,7 +678,13 @@ fun TrackRowItem(
                     imageVector = if (isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
                     contentDescription = if (isFavorite) "Remove ${track.title} from favorites" else "Favorite ${track.title}",
                     tint = if (isFavorite) extras.accent else extras.secondaryText,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier
+                        .size(20.dp)
+                        .graphicsLayer {
+                            val s = favScaleAnim.value
+                            scaleX = s
+                            scaleY = s
+                        }
                 )
             }
             Box {

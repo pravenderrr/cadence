@@ -2,7 +2,6 @@ package com.cadence.music.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -35,15 +34,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cadence.music.data.model.LyricsResult
+import com.cadence.music.ui.theme.MotionTokens
 
 @Composable
 fun LyricsOverlay(
@@ -85,18 +87,20 @@ fun LyricsOverlay(
                     }
                 }
 
+                // Smoothly center active lyric line inside the viewport
                 LaunchedEffect(activeIndex) {
                     if (activeIndex in lyrics.lines.indices) {
-                        val target = (activeIndex - 2).coerceAtLeast(0)
-                        listState.animateScrollToItem(target)
+                        val viewportHeight = listState.layoutInfo.viewportSize.height
+                        val offset = if (viewportHeight > 0) -(viewportHeight / 3) else 0
+                        listState.animateScrollToItem(index = activeIndex, scrollOffset = offset)
                     }
                 }
 
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 24.dp, vertical = 48.dp),
-                    verticalArrangement = Arrangement.spacedBy(18.dp)
+                    contentPadding = PaddingValues(horizontal = 24.dp, vertical = 96.dp),
+                    verticalArrangement = Arrangement.spacedBy(20.dp)
                 ) {
                     itemsIndexed(
                         items = lyrics.lines,
@@ -108,8 +112,8 @@ fun LyricsOverlay(
                         val targetAlpha = when {
                             isActive -> 1f
                             distance == 1 -> 0.56f
-                            distance == 2 -> 0.36f
-                            else -> 0.22f
+                            distance == 2 -> 0.34f
+                            else -> 0.19f
                         }
                         val alpha by animateFloatAsState(
                             targetValue = targetAlpha,
@@ -117,8 +121,8 @@ fun LyricsOverlay(
                             label = "lyric_alpha"
                         )
                         val scale by animateFloatAsState(
-                            targetValue = if (isActive) 1.03f else 0.98f,
-                            animationSpec = spring(dampingRatio = 0.8f, stiffness = 300f),
+                            targetValue = if (isActive) 1.05f else 0.96f,
+                            animationSpec = MotionTokens.AppleSpringFluid,
                             label = "lyric_scale"
                         )
                         val color by animateColorAsState(
@@ -129,21 +133,34 @@ fun LyricsOverlay(
 
                         Text(
                             text = line.text,
-                            color = color,
-                            fontSize = 24.sp,
-                            lineHeight = 32.sp,
-                            fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Bold,
+                            style = TextStyle(
+                                color = color,
+                                fontSize = 25.sp,
+                                lineHeight = 33.sp,
+                                fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Bold,
+                                shadow = if (isActive) {
+                                    Shadow(
+                                        color = Color.White.copy(alpha = 0.38f),
+                                        offset = Offset.Zero,
+                                        blurRadius = 18f
+                                    )
+                                } else null
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .graphicsLayer {
+                                    this.alpha = alpha
+                                    scaleX = scale
+                                    scaleY = scale
+                                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0.5f)
+                                }
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable { onSeek(line.timeMs) }
                                 .padding(vertical = 4.dp, horizontal = 4.dp)
-                                .scale(scale)
-                                .alpha(alpha)
                         )
                     }
                     item {
-                        Spacer(modifier = Modifier.height(16.dp))
+                        Spacer(modifier = Modifier.height(24.dp))
                         Text(
                             text = "Synced lyrics via ${lyrics.source}",
                             color = Color.White.copy(alpha = 0.45f),

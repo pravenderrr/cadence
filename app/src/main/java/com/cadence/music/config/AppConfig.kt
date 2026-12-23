@@ -43,6 +43,41 @@ object AppConfig {
     val CROSSFADE_OPTIONS_SECONDS = listOf(0, 2, 4, 6)
     val SLEEP_TIMER_OPTIONS_MINUTES = listOf(15, 30, 45, 60)
 
+    // ── Content Source Filtering (Official Music Only vs. Music & Videos) ──
+    const val DEFAULT_CONTENT_SOURCE_KEY = "OFFICIAL_MUSIC_ONLY"
+    const val MAX_AUTOPLAY_DURATION_SECONDS = 600L // 10 min cap in Official Music Only Autoplay/Radio
+    val NON_MUSIC_BLOCKED_KEYWORDS = listOf(
+        "full album",
+        "nonstop",
+        "non-stop",
+        "jukebox",
+        "podcast",
+        "episode ",
+        "reaction",
+        "trailer",
+        "teaser",
+        "behind the scenes",
+        "making of",
+        "interview",
+        "short film",
+        "dialogue",
+        "scene",
+        "status video",
+        "mashup"
+    )
+    val MUSIC_VIDEO_BLOCKED_KEYWORDS = listOf(
+        "official video",
+        "official music video",
+        "full video",
+        "music video",
+        "(mv)",
+        "[mv]",
+        "m/v",
+        "video song",
+        "lyrical video",
+        "full video song"
+    )
+
     // ── Localization defaults for NewPipeExtractor ──
     const val DEFAULT_COUNTRY_CODE = "IN"
     const val DEFAULT_LANGUAGE_CODE = "en"

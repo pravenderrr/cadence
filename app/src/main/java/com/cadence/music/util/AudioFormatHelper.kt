@@ -95,6 +95,21 @@ object AudioFormatHelper {
         }
     }
 
+    /**
+     * Produces a safe directory name for playlist/album subfolders across SAF and POSIX filesystems.
+     */
+    fun sanitizeFolderName(rawTitle: String, fallback: String = "Collection"): String {
+        val cleaned = rawTitle
+            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .trimEnd('.', ' ')
+            .take(64)
+        return cleaned.ifBlank {
+            fallback.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "Collection" }
+        }
+    }
+
     fun mimeTypeForPath(path: String): String {
         val cleanPath = path.substringBefore('?').substringBefore('#')
         val ext = cleanPath.substringAfterLast('.', "").lowercase(Locale.ROOT)

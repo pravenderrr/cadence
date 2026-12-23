@@ -2,6 +2,7 @@ package com.cadence.music.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -36,11 +38,15 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -56,7 +62,9 @@ import com.cadence.music.ui.components.HomeShimmerSkeleton
 import com.cadence.music.ui.components.OfflineBanner
 import com.cadence.music.ui.components.SectionHeader
 import com.cadence.music.ui.components.TrackRowItem
+import com.cadence.music.ui.theme.CollapsingStickyHeader
 import com.cadence.music.ui.theme.LocalCadenceColors
+import com.cadence.music.ui.theme.applePressScale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -87,10 +95,20 @@ fun HomeScreen(
     onDownloadTrack: (Track) -> Unit = {},
     onCancelDownload: (String) -> Unit = {},
     onRetryDownload: (String) -> Unit = {},
-    onDeleteDownload: (String) -> Unit = {}
+    onDeleteDownload: (String) -> Unit = {},
+    isPlaying: Boolean = true
 ) {
     val extras = LocalCadenceColors.current
     val ptrState = rememberPullToRefreshState()
+    val listState = rememberLazyListState()
+    val collapseFraction by remember {
+        derivedStateOf {
+            when {
+                listState.firstVisibleItemIndex > 0 -> 1f
+                else -> (listState.firstVisibleItemScrollOffset / 110f).coerceIn(0f, 1f)
+            }
+        }
+    }
 
     PullToRefreshBox(
         isRefreshing = isRefreshing,
@@ -109,7 +127,9 @@ fun HomeScreen(
             )
         }
     ) {
+    Box(modifier = Modifier.fillMaxSize()) {
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
@@ -117,11 +137,15 @@ fun HomeScreen(
         verticalArrangement = Arrangement.spacedBy(26.dp)
     ) {
         // Apple Music large header row with theme toggle & settings avatar
-        item {
+        item(contentType = "home_large_header") {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 4.dp),
+                    .padding(horizontal = 20.dp, vertical = 4.dp)
+                    .graphicsLayer {
+                        alpha = (1f - collapseFraction * 1.15f).coerceIn(0f, 1f)
+                        translationY = -collapseFraction * 12f
+                    },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -186,11 +210,11 @@ fun HomeScreen(
         if (isLoading && feed.topPicks.isEmpty() && feed.recentlyPlayed.isEmpty()) {
             item(contentType = "home_loading") { HomeShimmerSkeleton() }
         } else {
-            // Vertical editorial Top Picks for You
+            // Vertical editorial Top Picks
             if (feed.topPicks.isNotEmpty()) {
                 item(contentType = "shelf_top_picks") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        SectionHeader(title = "Top Picks for You")
+                        SectionHeader(title = "Top Picks")
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
@@ -202,7 +226,6 @@ fun HomeScreen(
                             ) { idx, track ->
                                 TopPickCard(
                                     track = track,
-                                    eyebrow = if (idx == 0) "PICKED FOR YOU" else "HEAVY ROTATION",
                                     onClick = { onPlayTracks(feed.topPicks, idx, "home_top_picks") }
                                 )
                             }
@@ -267,7 +290,8 @@ fun HomeScreen(
                                             onDownload = { onDownloadTrack(track) },
                                             onCancelDownload = { onCancelDownload(track.id) },
                                             onRetryDownload = { onRetryDownload(track.id) },
-                                            onDeleteDownload = { onDeleteDownload(track.id) }
+                                            onDeleteDownload = { onDeleteDownload(track.id) },
+                                            isPlaying = isPlaying
                                         )
                                     }
                                 }
@@ -319,11 +343,11 @@ fun HomeScreen(
                 }
             }
 
-            // Made for You mixes
+            // Mixes
             if (feed.madeForYou.isNotEmpty()) {
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        SectionHeader(title = "Made for You")
+                        SectionHeader(title = "Mixes")
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
@@ -350,13 +374,6 @@ fun HomeScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    Text(
-                                        text = mix.subtitle,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = extras.secondaryText,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
                                 }
                             }
                         }
@@ -364,11 +381,11 @@ fun HomeScreen(
                 }
             }
 
-            // Stations for You
+            // Stations
             if (feed.stations.isNotEmpty()) {
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        SectionHeader(title = "Stations for You")
+                        SectionHeader(title = "Stations")
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -418,30 +435,32 @@ fun HomeScreen(
             }
         }
     }
+    CollapsingStickyHeader(
+        title = "Home",
+        collapseFraction = { collapseFraction },
+        modifier = Modifier.align(Alignment.TopCenter)
+    )
+    }
     }
 }
 
 @Composable
 private fun TopPickCard(
     track: Track,
-    eyebrow: String,
     onClick: () -> Unit
 ) {
     val extras = LocalCadenceColors.current
+    val interaction = remember { MutableInteractionSource() }
     Column(
         modifier = Modifier
             .width(236.dp)
-            .clickable(onClick = onClick)
+            .applePressScale(interaction, pressedScale = 0.96f)
+            .clickable(
+                interactionSource = interaction,
+                indication = androidx.compose.material3.ripple(),
+                onClick = onClick
+            )
     ) {
-        Text(
-            text = eyebrow,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = extras.secondaryText,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(start = 2.dp, bottom = 6.dp)
-        )
         Box(
             modifier = Modifier
                 .width(236.dp)
@@ -513,10 +532,16 @@ private fun SquareTrackCard(
     onClick: () -> Unit
 ) {
     val extras = LocalCadenceColors.current
+    val interaction = remember { MutableInteractionSource() }
     Column(
         modifier = Modifier
             .width(152.dp)
-            .clickable(onClick = onClick)
+            .applePressScale(interaction, pressedScale = 0.96f)
+            .clickable(
+                interactionSource = interaction,
+                indication = androidx.compose.material3.ripple(),
+                onClick = onClick
+            )
     ) {
         ArtworkImage(
             url = track.artworkUrl,

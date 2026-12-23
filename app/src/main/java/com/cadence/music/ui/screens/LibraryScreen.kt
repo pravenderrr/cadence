@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.AlertDialog
@@ -57,6 +59,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,6 +68,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -88,6 +92,7 @@ import com.cadence.music.ui.components.PlaylistCollageArtwork
 import com.cadence.music.ui.components.RenamePlaylistDialog
 import com.cadence.music.ui.components.SectionHeader
 import com.cadence.music.ui.components.TrackRowItem
+import com.cadence.music.ui.theme.CollapsingStickyHeader
 import com.cadence.music.ui.theme.LocalCadenceColors
 import com.cadence.music.ui.viewmodel.LibraryFilter
 import com.cadence.music.util.AudioFormatHelper
@@ -143,7 +148,8 @@ fun LibraryScreen(
     onDeleteDownload: (String) -> Unit = {},
     onDeleteCollectionDownloads: (String) -> Unit = {},
     onDeleteAllDownloads: () -> Unit = {},
-    onOpenDownloadedCollection: (collectionId: String, title: String) -> Unit = { _, _ -> }
+    onOpenDownloadedCollection: (collectionId: String, title: String) -> Unit = { _, _ -> },
+    onOpenSettings: () -> Unit = {}
 ) {
     val extras = LocalCadenceColors.current
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -153,6 +159,15 @@ fun LibraryScreen(
     var playlistToDelete by remember { mutableStateOf<PlaylistEntity?>(null) }
     var showSortMenu by remember { mutableStateOf(false) }
     val ptrState = rememberPullToRefreshState()
+    val listState = rememberLazyListState()
+    val collapseFraction by remember {
+        derivedStateOf {
+            when {
+                listState.firstVisibleItemIndex > 0 -> 1f
+                else -> (listState.firstVisibleItemScrollOffset / 110f).coerceIn(0f, 1f)
+            }
+        }
+    }
 
     if (filter != LibraryFilter.NONE) {
         BackHandler { onSelectFilter(LibraryFilter.NONE) }
@@ -257,6 +272,7 @@ fun LibraryScreen(
         }
     ) {
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
@@ -266,7 +282,11 @@ fun LibraryScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = if (filter == LibraryFilter.NONE) 20.dp else 8.dp, vertical = 4.dp),
+                    .padding(horizontal = if (filter == LibraryFilter.NONE) 20.dp else 8.dp, vertical = 4.dp)
+                    .graphicsLayer {
+                        alpha = (1f - collapseFraction * 1.15f).coerceIn(0f, 1f)
+                        translationY = -collapseFraction * 12f
+                    },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -320,15 +340,41 @@ fun LibraryScreen(
                         }
                     }
                     else -> {
-                        IconButton(
-                            onClick = { showCreateDialog = true },
-                            modifier = Modifier.testTag("library_create_playlist_button")
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Add,
-                                contentDescription = "Create playlist",
-                                tint = extras.accent
-                            )
+                            IconButton(
+                                onClick = { showCreateDialog = true },
+                                modifier = Modifier.testTag("library_create_playlist_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = "Create playlist",
+                                    tint = extras.accent
+                                )
+                            }
+                            if (filter == LibraryFilter.NONE) {
+                                IconButton(
+                                    onClick = onOpenSettings,
+                                    modifier = Modifier.testTag("library_settings_button")
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .background(extras.elevatedSurface),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Settings,
+                                            contentDescription = "Open settings",
+                                            tint = extras.accent,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

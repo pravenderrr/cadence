@@ -3,13 +3,16 @@ package com.cadence.music.data.network
 import com.cadence.music.config.AppConfig
 import com.cadence.music.data.model.ArtistDetailState
 import com.cadence.music.data.model.ArtistSummary
+import com.cadence.music.data.model.ContentSourceMode
 import com.cadence.music.data.model.ExtractedStream
 import com.cadence.music.data.model.MoodGenre
 import com.cadence.music.data.model.PlaylistSummary
 import com.cadence.music.data.model.RadioMixResult
 import com.cadence.music.data.model.RadioStation
+import com.cadence.music.data.model.SearchFilter
 import com.cadence.music.data.model.SearchResultsState
 import com.cadence.music.data.model.Track
+import com.cadence.music.util.MusicContentFilter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -28,6 +31,7 @@ import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem
 import org.schabi.newpipe.extractor.search.SearchInfo
+import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
@@ -48,10 +52,20 @@ class NewPipeMusicRepository(
     private val streamCache = ConcurrentHashMap<String, ExtractedStream>()
     private val mixCache = ConcurrentHashMap<String, RadioMixResult>()
     private val mixCursors = ConcurrentHashMap<String, MixCursor>()
+    private val searchCursors = ConcurrentHashMap<SearchFilter, SearchCursor>()
     private val videoIdPattern = Pattern.compile("(?:v=|youtu\\.be/|shorts/)([A-Za-z0-9_-]{11})")
+    @Volatile
+    var contentSourceMode: ContentSourceMode = ContentSourceMode.fromKey(AppConfig.DEFAULT_CONTENT_SOURCE_KEY)
 
     private data class MixCursor(
         val playlistUrl: String,
+        val nextPage: Page?
+    )
+
+    private data class SearchCursor(
+        val query: String,
+        val effectiveQuery: String,
+        val contentFilter: List<String>,
         val nextPage: Page?
     )
 
@@ -88,86 +102,362 @@ class NewPipeMusicRepository(
         }.getOrDefault(emptyList())
     }
 
-    suspend fun searchSongs(query: String): Result<List<Track>> = withContext(Dispatchers.IO) {
+    suspend fun searchSongs(
+        query: String,
+        mode: ContentSourceMode = contentSourceMode
+    ): Result<List<Track>> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanQuery = query.trim()
             if (cleanQuery.isEmpty()) return@runCatching emptyList()
 
             val musicResults = runCatching {
-                val qh = service.searchQHFactory.fromQuery(cleanQuery, listOf("music_songs"), "")
+                val qh = service.searchQHFactory.fromQuery(
+                    cleanQuery,
+                    listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS),
+                    ""
+                )
                 SearchInfo.getInfo(service, qh).relatedItems
                     .filterIsInstance<StreamInfoItem>()
-                    .filter { !it.isShortFormContent && it.duration > 20L }
+                    .filter {
+                        MusicContentFilter.isAllowedStreamItem(
+                            item = it,
+                            mode = mode,
+                            fromMusicSongsEndpoint = true
+                        )
+                    }
                     .map { it.toTrack() }
             }.getOrDefault(emptyList())
 
             if (musicResults.isNotEmpty()) {
-                musicResults.distinctBy { it.id }
+                MusicContentFilter.filterAndRankTracks(musicResults, mode)
             } else {
-                val qh = service.searchQHFactory.fromQuery("$cleanQuery official audio", listOf("videos"), "")
-                SearchInfo.getInfo(service, qh).relatedItems
+                val qh = service.searchQHFactory.fromQuery(
+                    "$cleanQuery official audio",
+                    listOf(YoutubeSearchQueryHandlerFactory.VIDEOS),
+                    ""
+                )
+                val fallback = SearchInfo.getInfo(service, qh).relatedItems
                     .filterIsInstance<StreamInfoItem>()
-                    .filter { !it.isShortFormContent && it.duration in 30L..900L }
+                    .filter {
+                        MusicContentFilter.isAllowedStreamItem(
+                            item = it,
+                            mode = mode,
+                            fromMusicSongsEndpoint = false
+                        )
+                    }
                     .map { it.toTrack() }
-                    .distinctBy { it.id }
+                MusicContentFilter.filterAndRankTracks(fallback, mode)
             }
         }
     }
 
-    suspend fun searchAll(query: String): Result<SearchResultsState> = withContext(Dispatchers.IO) {
+    /**
+     * Silent official studio audio fallback query used by Autoplay/Radio when
+     * `Official Music Only` encounters only video-style related items.
+     */
+    suspend fun resolveOfficialAudioFallback(seedTrack: Track): List<Track> =
+        withContext(Dispatchers.IO) {
+            val cleanQuery = MusicContentFilter.buildCleanAudioQuery(seedTrack.title, seedTrack.artist)
+            if (cleanQuery.isBlank()) return@withContext emptyList()
+            runCatching {
+                val qh = service.searchQHFactory.fromQuery(
+                    cleanQuery,
+                    listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS),
+                    ""
+                )
+                SearchInfo.getInfo(service, qh).relatedItems
+                    .filterIsInstance<StreamInfoItem>()
+                    .filter {
+                        MusicContentFilter.isAllowedStreamItem(
+                            item = it,
+                            mode = ContentSourceMode.OFFICIAL_MUSIC_ONLY,
+                            enforceAutoplayDurationCap = true,
+                            fromMusicSongsEndpoint = true
+                        )
+                    }
+                    .map { it.toTrack() }
+                    .filter { it.id != seedTrack.id }
+                    .distinctBy { it.id }
+            }.getOrDefault(emptyList())
+        }
+
+    fun hasMoreSearch(query: String, filter: SearchFilter): Boolean {
+        val clean = query.trim()
+        if (clean.isEmpty()) return false
+        val effectiveFilter = if (filter == SearchFilter.ALL) SearchFilter.SONGS else filter
+        val cursor = searchCursors[effectiveFilter] ?: return false
+        return cursor.query.equals(clean, ignoreCase = true) && Page.isValid(cursor.nextPage)
+    }
+
+    suspend fun searchAll(
+        query: String,
+        mode: ContentSourceMode = contentSourceMode
+    ): Result<SearchResultsState> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanQuery = query.trim()
+            searchCursors.clear()
             if (cleanQuery.isEmpty()) return@runCatching SearchResultsState()
 
-            val songs = searchSongs(cleanQuery).getOrDefault(emptyList())
+            val songRes = runCatching {
+                val qh = service.searchQHFactory.fromQuery(
+                    cleanQuery,
+                    listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS),
+                    ""
+                )
+                val info = SearchInfo.getInfo(service, qh)
+                val items = info.relatedItems
+                    .filterIsInstance<StreamInfoItem>()
+                    .filter {
+                        MusicContentFilter.isAllowedStreamItem(
+                            item = it,
+                            mode = mode,
+                            fromMusicSongsEndpoint = true
+                        )
+                    }
+                    .map { it.toTrack() }
+                    .distinctBy { it.id }
+                if (items.isNotEmpty()) {
+                    searchCursors[SearchFilter.SONGS] = SearchCursor(
+                        query = cleanQuery,
+                        effectiveQuery = cleanQuery,
+                        contentFilter = listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS),
+                        nextPage = info.nextPage
+                    )
+                }
+                items
+            }.getOrDefault(emptyList())
+
+            val songs = if (songRes.isNotEmpty()) {
+                songRes
+            } else {
+                runCatching {
+                    val fallbackQ = "$cleanQuery official audio"
+                    val qh = service.searchQHFactory.fromQuery(
+                        fallbackQ,
+                        listOf(YoutubeSearchQueryHandlerFactory.VIDEOS),
+                        ""
+                    )
+                    val info = SearchInfo.getInfo(service, qh)
+                    val items = info.relatedItems
+                        .filterIsInstance<StreamInfoItem>()
+                        .filter {
+                            MusicContentFilter.isAllowedStreamItem(
+                                item = it,
+                                mode = mode,
+                                fromMusicSongsEndpoint = false
+                            )
+                        }
+                        .map { it.toTrack() }
+                        .distinctBy { it.id }
+                    if (items.isNotEmpty()) {
+                        searchCursors[SearchFilter.SONGS] = SearchCursor(
+                            query = cleanQuery,
+                            effectiveQuery = fallbackQ,
+                            contentFilter = listOf(YoutubeSearchQueryHandlerFactory.VIDEOS),
+                            nextPage = info.nextPage
+                        )
+                    }
+                    items
+                }.getOrDefault(emptyList())
+            }
+
+            // Strictly skip music video queries when Official Music Only is active
+            val videos = if (mode == ContentSourceMode.MUSIC_AND_VIDEOS) {
+                runCatching {
+                    val qh = service.searchQHFactory.fromQuery(
+                        cleanQuery,
+                        listOf(YoutubeSearchQueryHandlerFactory.MUSIC_VIDEOS),
+                        ""
+                    )
+                    val info = SearchInfo.getInfo(service, qh)
+                    val items = info.relatedItems
+                        .filterIsInstance<StreamInfoItem>()
+                        .filter {
+                            MusicContentFilter.isAllowedStreamItem(
+                                item = it,
+                                mode = ContentSourceMode.MUSIC_AND_VIDEOS
+                            )
+                        }
+                        .map { it.toTrack() }
+                        .distinctBy { it.id }
+                    if (items.isNotEmpty()) {
+                        searchCursors[SearchFilter.VIDEOS] = SearchCursor(
+                            query = cleanQuery,
+                            effectiveQuery = cleanQuery,
+                            contentFilter = listOf(YoutubeSearchQueryHandlerFactory.MUSIC_VIDEOS),
+                            nextPage = info.nextPage
+                        )
+                    }
+                    items
+                }.getOrDefault(emptyList())
+            } else emptyList()
 
             val albums = runCatching {
-                val qh = service.searchQHFactory.fromQuery(cleanQuery, listOf("music_albums"), "")
-                SearchInfo.getInfo(service, qh).relatedItems
+                val qh = service.searchQHFactory.fromQuery(
+                    cleanQuery,
+                    listOf(YoutubeSearchQueryHandlerFactory.MUSIC_ALBUMS),
+                    ""
+                )
+                val info = SearchInfo.getInfo(service, qh)
+                searchCursors[SearchFilter.ALBUMS] = SearchCursor(
+                    query = cleanQuery,
+                    effectiveQuery = cleanQuery,
+                    contentFilter = listOf(YoutubeSearchQueryHandlerFactory.MUSIC_ALBUMS),
+                    nextPage = info.nextPage
+                )
+                info.relatedItems
                     .filterIsInstance<PlaylistInfoItem>()
                     .map { it.toPlaylistSummary("Album") }
-                    .take(12)
+                    .distinctBy { it.url }
             }.getOrDefault(emptyList())
 
             val artists = runCatching {
-                val qh = service.searchQHFactory.fromQuery(cleanQuery, listOf("music_artists"), "")
-                SearchInfo.getInfo(service, qh).relatedItems
+                val qh = service.searchQHFactory.fromQuery(
+                    cleanQuery,
+                    listOf(YoutubeSearchQueryHandlerFactory.MUSIC_ARTISTS),
+                    ""
+                )
+                val info = SearchInfo.getInfo(service, qh)
+                searchCursors[SearchFilter.ARTISTS] = SearchCursor(
+                    query = cleanQuery,
+                    effectiveQuery = cleanQuery,
+                    contentFilter = listOf(YoutubeSearchQueryHandlerFactory.MUSIC_ARTISTS),
+                    nextPage = info.nextPage
+                )
+                info.relatedItems
                     .filterIsInstance<ChannelInfoItem>()
                     .map { it.toArtistSummary() }
-                    .take(10)
+                    .distinctBy { it.channelUrl.ifBlank { it.name } }
             }.getOrDefault(emptyList())
 
             val playlists = runCatching {
-                val qh = service.searchQHFactory.fromQuery(cleanQuery, listOf("playlists"), "")
-                SearchInfo.getInfo(service, qh).relatedItems
+                val qh = service.searchQHFactory.fromQuery(
+                    cleanQuery,
+                    listOf(YoutubeSearchQueryHandlerFactory.MUSIC_PLAYLISTS),
+                    ""
+                )
+                val info = SearchInfo.getInfo(service, qh)
+                searchCursors[SearchFilter.PLAYLISTS] = SearchCursor(
+                    query = cleanQuery,
+                    effectiveQuery = cleanQuery,
+                    contentFilter = listOf(YoutubeSearchQueryHandlerFactory.MUSIC_PLAYLISTS),
+                    nextPage = info.nextPage
+                )
+                info.relatedItems
                     .filterIsInstance<PlaylistInfoItem>()
                     .map { it.toPlaylistSummary("Playlist") }
-                    .take(12)
+                    .distinctBy { it.url }
             }.getOrDefault(emptyList())
 
-            if (songs.isEmpty() && albums.isEmpty() && artists.isEmpty() && playlists.isEmpty()) {
-                // Retry general search to distinguish empty results from network error
-                val check = service.searchQHFactory.fromQuery(cleanQuery, emptyList(), "")
-                val items = SearchInfo.getInfo(service, check).relatedItems
+            if (songs.isEmpty() && videos.isEmpty() && albums.isEmpty() && artists.isEmpty() && playlists.isEmpty()) {
+                val fallbackFilter = if (mode == ContentSourceMode.OFFICIAL_MUSIC_ONLY) {
+                    listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS)
+                } else {
+                    emptyList()
+                }
+                val check = service.searchQHFactory.fromQuery(cleanQuery, fallbackFilter, "")
+                val info = SearchInfo.getInfo(service, check)
+                searchCursors[SearchFilter.SONGS] = SearchCursor(
+                    query = cleanQuery,
+                    effectiveQuery = cleanQuery,
+                    contentFilter = fallbackFilter,
+                    nextPage = info.nextPage
+                )
+                val items = info.relatedItems
                 return@runCatching SearchResultsState(
                     songs = items.filterIsInstance<StreamInfoItem>()
-                        .filter { !it.isShortFormContent && it.duration > 20L }
-                        .map { it.toTrack() },
+                        .filter {
+                            MusicContentFilter.isAllowedStreamItem(
+                                item = it,
+                                mode = mode,
+                                fromMusicSongsEndpoint = mode == ContentSourceMode.OFFICIAL_MUSIC_ONLY
+                            )
+                        }
+                        .map { it.toTrack() }
+                        .distinctBy { it.id },
                     albums = items.filterIsInstance<PlaylistInfoItem>()
-                        .map { it.toPlaylistSummary("Album") },
+                        .map { it.toPlaylistSummary("Album") }
+                        .distinctBy { it.url },
                     artists = items.filterIsInstance<ChannelInfoItem>()
                         .map { it.toArtistSummary() }
+                        .distinctBy { it.channelUrl.ifBlank { it.name } }
                 )
             }
 
             SearchResultsState(
                 songs = songs,
+                videos = videos,
                 albums = albums,
                 artists = artists,
                 playlists = playlists
             )
         }
     }
+
+    /**
+     * Loads the next continuation page from NewPipeExtractor for the active search filter.
+     * Returns only the newly fetched page items; caller appends with deduplication.
+     */
+    suspend fun loadMoreSearch(
+        query: String,
+        filter: SearchFilter,
+        mode: ContentSourceMode = contentSourceMode
+    ): Result<SearchResultsState> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val clean = query.trim()
+                val effectiveFilter = if (filter == SearchFilter.ALL) SearchFilter.SONGS else filter
+                val cursor = searchCursors[effectiveFilter]
+                    ?: return@runCatching SearchResultsState()
+                if (!cursor.query.equals(clean, ignoreCase = true) || !Page.isValid(cursor.nextPage)) {
+                    return@runCatching SearchResultsState()
+                }
+                val qh = service.searchQHFactory.fromQuery(cursor.effectiveQuery, cursor.contentFilter, "")
+                val more = SearchInfo.getMoreItems(service, qh, cursor.nextPage)
+                searchCursors[effectiveFilter] = cursor.copy(nextPage = more.nextPage)
+
+                when (effectiveFilter) {
+                    SearchFilter.SONGS, SearchFilter.ALL -> SearchResultsState(
+                        songs = more.items.filterIsInstance<StreamInfoItem>()
+                            .filter {
+                                MusicContentFilter.isAllowedStreamItem(
+                                    item = it,
+                                    mode = mode,
+                                    fromMusicSongsEndpoint = YoutubeSearchQueryHandlerFactory.MUSIC_SONGS in cursor.contentFilter
+                                )
+                            }
+                            .map { it.toTrack() }
+                            .distinctBy { it.id }
+                    )
+                    SearchFilter.VIDEOS -> SearchResultsState(
+                        videos = more.items.filterIsInstance<StreamInfoItem>()
+                            .filter {
+                                MusicContentFilter.isAllowedStreamItem(
+                                    item = it,
+                                    mode = ContentSourceMode.MUSIC_AND_VIDEOS
+                                )
+                            }
+                            .map { it.toTrack() }
+                            .distinctBy { it.id }
+                    )
+                    SearchFilter.ALBUMS -> SearchResultsState(
+                        albums = more.items.filterIsInstance<PlaylistInfoItem>()
+                            .map { it.toPlaylistSummary("Album") }
+                            .distinctBy { it.url }
+                    )
+                    SearchFilter.ARTISTS -> SearchResultsState(
+                        artists = more.items.filterIsInstance<ChannelInfoItem>()
+                            .map { it.toArtistSummary() }
+                            .distinctBy { it.channelUrl.ifBlank { it.name } }
+                    )
+                    SearchFilter.PLAYLISTS -> SearchResultsState(
+                        playlists = more.items.filterIsInstance<PlaylistInfoItem>()
+                            .map { it.toPlaylistSummary("Playlist") }
+                            .distinctBy { it.url }
+                    )
+                }
+            }
+        }
 
     suspend fun extractStream(
         track: Track,
@@ -360,14 +650,16 @@ class NewPipeMusicRepository(
             }
         }
 
-    private fun isMusicCandidate(item: StreamInfoItem): Boolean {
-        if (item.isShortFormContent) return false
-        if (item.duration !in 30L..720L) return false
-        val titleLower = item.name.orEmpty().lowercase()
-        val blockedKeywords = listOf("full album", "nonstop", "non-stop", "jukebox", "podcast", "episode ", "reaction", "trailer", "teaser", "behind the scenes", "making of", "interview")
-        if (blockedKeywords.any { titleLower.contains(it) }) return false
-        return true
-    }
+    private fun isMusicCandidate(
+        item: StreamInfoItem,
+        mode: ContentSourceMode = contentSourceMode,
+        enforceAutoplayDurationCap: Boolean = true
+    ): Boolean = MusicContentFilter.isAllowedStreamItem(
+        item = item,
+        mode = mode,
+        enforceAutoplayDurationCap = enforceAutoplayDurationCap,
+        fromMusicSongsEndpoint = false
+    )
 
     suspend fun fetchPlaylistTracks(summary: PlaylistSummary): Result<List<Track>> =
         withContext(Dispatchers.IO) {

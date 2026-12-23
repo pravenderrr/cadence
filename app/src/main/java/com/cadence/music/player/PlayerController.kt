@@ -18,6 +18,7 @@ import androidx.media3.session.SessionToken
 import com.cadence.music.config.AppConfig
 import com.cadence.music.data.local.CadenceDao
 import com.cadence.music.data.local.PreferencesManager
+import com.cadence.music.data.model.ContentSourceMode
 import com.cadence.music.data.model.LyricsResult
 import com.cadence.music.data.model.PlaybackScope
 import com.cadence.music.data.model.RepeatMode
@@ -28,6 +29,7 @@ import com.cadence.music.data.network.NewPipeMusicRepository
 import com.cadence.music.data.recommender.RecommendationEngine
 import com.cadence.music.util.AudioFormatHelper
 import com.cadence.music.util.LocalAudioStorage
+import com.cadence.music.util.MusicContentFilter
 import com.cadence.music.util.NetworkMonitor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -149,6 +151,7 @@ class PlayerController(
         scope.launch {
             preferencesManager.preferences.collect { prefs ->
                 crossfadeSeconds = prefs.crossfadeSeconds
+                musicRepository.contentSourceMode = prefs.contentSourceMode
                 _state.update { it.copy(autoplayEnabled = prefs.autoplayEnabled) }
             }
         }
@@ -496,6 +499,9 @@ class PlayerController(
                 val localMediaUri = LocalAudioStorage.toMediaUri(localDownload.localAudioPath)
                 val localMimeType = LocalAudioStorage.mimeTypeFor(context, localDownload.localAudioPath)
                 val localArt = localDownload.localArtworkPath.takeIf { it.isNotBlank() && File(it).exists() }
+                val artworkBytes = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    localArt?.let { LocalAudioStorage.loadNotificationArtworkBytes(it) }
+                }
                 val resolvedArtUri = localArt?.let { Uri.fromFile(File(it)) }
                     ?: track.artworkUrl.takeIf { it.isNotBlank() }?.let(Uri::parse)
                 val badge = AudioFormatHelper.formatExistingLabel(localDownload.formatLabel)
@@ -519,18 +525,20 @@ class PlayerController(
                     )
                 }
 
+                val metaBuilder = MediaMetadata.Builder()
+                    .setTitle(updatedTrack.title)
+                    .setArtist(updatedTrack.artist)
+                    .setAlbumTitle(updatedTrack.album.ifBlank { AppConfig.APP_NAME })
+                    .setArtworkUri(resolvedArtUri)
+                if (artworkBytes != null && artworkBytes.isNotEmpty()) {
+                    metaBuilder.setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                }
+
                 val mediaItem = MediaItem.Builder()
                     .setMediaId(updatedTrack.id)
                     .setUri(localMediaUri)
                     .setMimeType(localMimeType)
-                    .setMediaMetadata(
-                        MediaMetadata.Builder()
-                            .setTitle(updatedTrack.title)
-                            .setArtist(updatedTrack.artist)
-                            .setAlbumTitle(updatedTrack.album.ifBlank { AppConfig.APP_NAME })
-                            .setArtworkUri(resolvedArtUri)
-                            .build()
-                    )
+                    .setMediaMetadata(metaBuilder.build())
                     .build()
 
                 applyMediaItemToController(mediaItem, startPositionMs, withCrossfade)
@@ -733,18 +741,31 @@ class PlayerController(
 
         val seedTrack = snapshot.currentTrack ?: currentQueue.lastOrNull() ?: return false
         val seedId = activeMixSeedId ?: seedTrack.id
+        val mode = prefs.contentSourceMode
+        musicRepository.contentSourceMode = mode
+
         if (activeMixTracks.isEmpty()) {
             val fetched = musicRepository.fetchRadioMix(seedTrack).getOrNull()
             if (fetched != null && fetched.tracks.isNotEmpty()) {
                 activeMixSeedId = fetched.seedTrackId
                 activeMixTracks.clear()
-                activeMixTracks.addAll(fetched.tracks)
+                activeMixTracks.addAll(
+                    MusicContentFilter.filterAndRankTracks(
+                        fetched.tracks,
+                        mode = mode,
+                        enforceAutoplayDurationCap = true
+                    )
+                )
                 activeMixHasMore = fetched.hasMore
             }
         }
 
         var picked = recommendationEngine.filterLiveMixTracks(
-            mixTracks = activeMixTracks,
+            mixTracks = MusicContentFilter.filterAndRankTracks(
+                activeMixTracks,
+                mode = mode,
+                enforceAutoplayDurationCap = true
+            ),
             excludeIds = excludeIds,
             cooldownHours = prefs.cooldownHours,
             limit = AppConfig.AUTOPLAY_BATCH_SIZE
@@ -754,10 +775,15 @@ class PlayerController(
             val more = musicRepository.fetchMoreRadioMix(seedId).getOrNull()
             if (more != null) {
                 activeMixHasMore = more.hasMore
-                if (more.tracks.isNotEmpty()) {
-                    activeMixTracks.addAll(more.tracks)
+                val filteredMore = MusicContentFilter.filterAndRankTracks(
+                    more.tracks,
+                    mode = mode,
+                    enforceAutoplayDurationCap = true
+                )
+                if (filteredMore.isNotEmpty()) {
+                    activeMixTracks.addAll(filteredMore)
                     picked = recommendationEngine.filterLiveMixTracks(
-                        mixTracks = more.tracks,
+                        mixTracks = filteredMore,
                         excludeIds = excludeIds,
                         cooldownHours = prefs.cooldownHours,
                         limit = AppConfig.AUTOPLAY_BATCH_SIZE
@@ -770,13 +796,18 @@ class PlayerController(
             val tailTrack = currentQueue.lastOrNull()
             if (tailTrack != null && tailTrack.id != seedId) {
                 val chained = musicRepository.fetchRadioMix(tailTrack, forceRefresh = true).getOrNull()
-                if (chained != null && chained.tracks.isNotEmpty()) {
+                val filteredChained = MusicContentFilter.filterAndRankTracks(
+                    chained?.tracks.orEmpty(),
+                    mode = mode,
+                    enforceAutoplayDurationCap = true
+                )
+                if (chained != null && filteredChained.isNotEmpty()) {
                     activeMixSeedId = chained.seedTrackId
                     activeMixTracks.clear()
-                    activeMixTracks.addAll(chained.tracks)
+                    activeMixTracks.addAll(filteredChained)
                     activeMixHasMore = chained.hasMore
                     picked = recommendationEngine.filterLiveMixTracks(
-                        mixTracks = chained.tracks,
+                        mixTracks = filteredChained,
                         excludeIds = excludeIds,
                         cooldownHours = prefs.cooldownHours,
                         limit = AppConfig.AUTOPLAY_BATCH_SIZE
@@ -787,11 +818,28 @@ class PlayerController(
 
         if (picked.isEmpty() && activeMixFallbackRelated.isNotEmpty()) {
             picked = recommendationEngine.filterLiveMixTracks(
-                mixTracks = activeMixFallbackRelated,
+                mixTracks = MusicContentFilter.filterAndRankTracks(
+                    activeMixFallbackRelated,
+                    mode = mode,
+                    enforceAutoplayDurationCap = true
+                ),
                 excludeIds = excludeIds,
                 cooldownHours = prefs.cooldownHours,
                 limit = AppConfig.AUTOPLAY_BATCH_SIZE
             )
+        }
+
+        // Balanced Official Music Only fallback: silently re-query `music_songs` using "$cleanTitle $artist"
+        if (picked.isEmpty() && mode == ContentSourceMode.OFFICIAL_MUSIC_ONLY) {
+            val audioFallback = musicRepository.resolveOfficialAudioFallback(seedTrack)
+            if (audioFallback.isNotEmpty()) {
+                picked = recommendationEngine.filterLiveMixTracks(
+                    mixTracks = audioFallback,
+                    excludeIds = excludeIds,
+                    cooldownHours = prefs.cooldownHours,
+                    limit = AppConfig.AUTOPLAY_BATCH_SIZE
+                )
+            }
         }
 
         if (picked.isEmpty()) return false
