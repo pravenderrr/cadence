@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.cadence.music.config.AppConfig
 import com.cadence.music.data.model.AudioQualityPreset
+import com.cadence.music.util.LocalAudioStorage
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -31,7 +32,9 @@ data class UserPreferences(
     val crossfadeSeconds: Int = AppConfig.DEFAULT_CROSSFADE_SECONDS,
     val showQualityBadge: Boolean = true,
     val autoFetchLyrics: Boolean = true,
-    val cooldownHours: Int = 3
+    val cooldownHours: Int = 3,
+    val downloadTreeUri: String = "",
+    val downloadLocationLabel: String = LocalAudioStorage.DEFAULT_LOCATION_LABEL
 )
 
 class PreferencesManager(private val context: Context) {
@@ -51,6 +54,8 @@ class PreferencesManager(private val context: Context) {
         val SHOW_QUALITY_BADGE = booleanPreferencesKey("show_quality_badge")
         val AUTO_FETCH_LYRICS = booleanPreferencesKey("auto_fetch_lyrics")
         val COOLDOWN_HOURS = intPreferencesKey("cooldown_hours")
+        val DOWNLOAD_TREE_URI = stringPreferencesKey("download_tree_uri")
+        val DOWNLOAD_LOCATION_LABEL = stringPreferencesKey("download_location_label")
     }
 
     val preferences: Flow<UserPreferences> = context.cadenceDataStore.data.map { prefs ->
@@ -74,7 +79,11 @@ class PreferencesManager(private val context: Context) {
             crossfadeSeconds = prefs[Keys.CROSSFADE_SECONDS] ?: AppConfig.DEFAULT_CROSSFADE_SECONDS,
             showQualityBadge = prefs[Keys.SHOW_QUALITY_BADGE] ?: true,
             autoFetchLyrics = prefs[Keys.AUTO_FETCH_LYRICS] ?: true,
-            cooldownHours = prefs[Keys.COOLDOWN_HOURS] ?: 3
+            cooldownHours = prefs[Keys.COOLDOWN_HOURS] ?: 3,
+            downloadTreeUri = prefs[Keys.DOWNLOAD_TREE_URI].orEmpty(),
+            downloadLocationLabel = prefs[Keys.DOWNLOAD_LOCATION_LABEL]
+                ?.takeIf { it.isNotBlank() }
+                ?: LocalAudioStorage.DEFAULT_LOCATION_LABEL
         )
     }
 
@@ -136,5 +145,19 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun setCooldownHours(hours: Int) {
         context.cadenceDataStore.edit { it[Keys.COOLDOWN_HOURS] = hours }
+    }
+
+    suspend fun setDownloadLocation(treeUri: String, label: String) {
+        context.cadenceDataStore.edit {
+            it[Keys.DOWNLOAD_TREE_URI] = treeUri
+            it[Keys.DOWNLOAD_LOCATION_LABEL] = label.ifBlank { LocalAudioStorage.DEFAULT_LOCATION_LABEL }
+        }
+    }
+
+    suspend fun clearDownloadLocation() {
+        context.cadenceDataStore.edit {
+            it.remove(Keys.DOWNLOAD_TREE_URI)
+            it.remove(Keys.DOWNLOAD_LOCATION_LABEL)
+        }
     }
 }

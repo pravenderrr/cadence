@@ -32,6 +32,8 @@ import com.cadence.music.data.model.SearchFilter
 import com.cadence.music.data.model.SearchResultsState
 import com.cadence.music.data.model.Track
 import com.cadence.music.player.PlaybackUiState
+import com.cadence.music.util.AudioFormatHelper
+import com.cadence.music.util.LocalAudioStorage
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -297,7 +299,14 @@ class MainViewModel(
         loadNewFeed()
     }
 
-    fun selectTab(tab: CadenceTab) {
+    fun selectTab(tab: CadenceTab, resetLibraryRoot: Boolean = true) {
+        // Pop all nested overlays when selecting or reselecting any bottom tab (including Radio)
+        closeArtist()
+        closePlaylist()
+        closeSettings()
+        if (tab == CadenceTab.LIBRARY && resetLibraryRoot) {
+            _libraryFilter.value = LibraryFilter.NONE
+        }
         _activeTab.value = tab
     }
 
@@ -355,6 +364,24 @@ class MainViewModel(
         viewModelScope.launch {
             prefsManager.setWifiOnlyDownloads(enabled)
             showToast(if (enabled) "Downloads limited to Wi-Fi" else "Downloads allowed on Wi-Fi & mobile data")
+        }
+    }
+
+    fun setDownloadLocation(treeUri: String, label: String) {
+        viewModelScope.launch {
+            prefsManager.setDownloadLocation(treeUri, label)
+            // Retain any previous folder's permission if existing DownloadEntity rows still point to it.
+            downloadManager.pruneUnusedPermissions()
+            showToast("Download location: $label")
+        }
+    }
+
+    fun resetDownloadLocation() {
+        viewModelScope.launch {
+            prefsManager.clearDownloadLocation()
+            // Only release old persistable URI permission when zero downloads depend on it.
+            downloadManager.pruneUnusedPermissions()
+            showToast("Download location reset to ${LocalAudioStorage.DEFAULT_LOCATION_LABEL}")
         }
     }
 
@@ -424,6 +451,10 @@ class MainViewModel(
 
     fun deleteCollectionDownloads(collectionId: String) {
         downloadManager.deleteCollectionDownloads(collectionId)
+        val openDetail = _playlistDetail.value
+        if (openDetail != null && openDetail.summary.url == "local://offline_collection/$collectionId") {
+            closePlaylist()
+        }
         showToast("Removed collection downloads")
     }
 
@@ -791,6 +822,20 @@ class MainViewModel(
         _artistDetail.value = null
     }
 
+    fun openDownloadedCollection(collectionId: String, title: String) {
+        val isAlbum = collectionId.startsWith("album_") ||
+            savedAlbumUrls.value.any { "album_${it.hashCode()}" == collectionId }
+        val summary = PlaylistSummary(
+            id = collectionId,
+            title = title.ifBlank { if (isAlbum) "Downloaded Album" else "Downloaded Playlist" },
+            subtitle = if (isAlbum) "Downloaded album · Offline" else "Downloaded playlist · Offline",
+            artworkUrl = "",
+            url = "local://offline_collection/$collectionId",
+            isAlbum = isAlbum
+        )
+        openPlaylist(summary)
+    }
+
     fun openPlaylist(summary: PlaylistSummary) {
         _playlistDetail.value = PlaylistDetailState(summary = summary, isLoading = true)
         _playlistSuggestions.value = emptyList()
@@ -801,6 +846,54 @@ class MainViewModel(
 
     private suspend fun openPlaylistInternal(summary: PlaylistSummary, forceRefresh: Boolean) {
         when {
+            summary.url.startsWith("local://offline_collection/") -> {
+                val colId = summary.url.removePrefix("local://offline_collection/")
+                val entries = dao.getDownloadsByCollection(colId)
+                    .filter {
+                        it.status == DownloadStatus.COMPLETED.name &&
+                            LocalAudioStorage.exists(container.appContext, it.localAudioPath)
+                    }
+                    .sortedBy { it.downloadedAt }
+                val tracks = entries.map { e ->
+                    Track(
+                        id = e.trackId,
+                        title = e.title,
+                        artist = e.artist,
+                        artworkUrl = e.localArtworkPath.ifBlank { e.artworkUrl },
+                        durationMs = e.durationMs,
+                        streamPageUrl = e.streamPageUrl,
+                        album = e.album,
+                        qualityLabel = AudioFormatHelper.formatExistingLabel(e.formatLabel)
+                    )
+                }
+                val totalBytes = entries.sumOf { it.fileSizeBytes }
+                val previewUrls = tracks.map { it.artworkUrl }.filter { it.isNotBlank() }.distinct().take(4)
+                val firstTitle = entries.firstOrNull()?.collectionTitle.orEmpty().ifBlank { summary.title }
+                val isAlbum = summary.isAlbum || colId.startsWith("album_")
+                val subtitleText = buildString {
+                    append(if (isAlbum) "Downloaded album" else "Downloaded playlist")
+                    if (tracks.isNotEmpty()) {
+                        append(" · ")
+                        append(if (tracks.size == 1) "1 song" else "${tracks.size} songs")
+                        if (totalBytes > 0L) {
+                            append(" · ")
+                            append(AudioFormatHelper.formatBytes(totalBytes))
+                        }
+                    }
+                }
+                _playlistDetail.value = PlaylistDetailState(
+                    summary = summary.copy(
+                        title = firstTitle,
+                        subtitle = subtitleText,
+                        artworkUrl = tracks.firstOrNull()?.artworkUrl.orEmpty(),
+                        trackCount = tracks.size,
+                        previewArtworkUrls = previewUrls,
+                        isAlbum = isAlbum
+                    ),
+                    tracks = tracks,
+                    isLoading = false
+                )
+            }
             summary.isLocal && summary.localPlaylistId > 0 -> {
                 val entity = dao.getPlaylistById(summary.localPlaylistId)
                 val sortKey = entity?.sortOrder ?: summary.sortOrder

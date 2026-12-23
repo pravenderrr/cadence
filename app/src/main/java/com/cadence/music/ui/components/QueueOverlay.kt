@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.AllInclusive
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Shuffle
@@ -50,6 +51,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.cadence.music.data.local.PlayHistoryEntity
+import com.cadence.music.data.model.PlaybackScope
 import com.cadence.music.data.model.RepeatMode
 import com.cadence.music.data.model.Track
 import com.cadence.music.player.PlaybackUiState
@@ -106,10 +108,17 @@ fun QueueOverlay(
                     .weight(1f)
                     .testTag("queue_repeat_chip")
             )
+            val isScoped = playback.isScopedPlayback
+            val scopedLabel = when (playback.playbackScope) {
+                PlaybackScope.ALBUM -> "Album Only"
+                PlaybackScope.PLAYLIST -> "Playlist Only"
+                else -> "Autoplay"
+            }
             QueueModeToggleChip(
-                selected = playback.autoplayEnabled,
-                label = "Autoplay",
-                icon = Icons.Rounded.AllInclusive,
+                selected = if (isScoped) false else playback.autoplayEnabled,
+                label = scopedLabel,
+                icon = if (isScoped) Icons.Rounded.Lock else Icons.Rounded.AllInclusive,
+                enabled = !isScoped,
                 onClick = onToggleAutoplay,
                 modifier = Modifier
                     .weight(1f)
@@ -173,10 +182,11 @@ fun QueueOverlay(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = if (playback.autoplayEnabled) {
-                            "Autoplay will add similar songs shortly."
-                        } else {
-                            "Your queue is clear."
+                        text = when {
+                            playback.playbackScope == PlaybackScope.ALBUM -> "End of album."
+                            playback.playbackScope == PlaybackScope.PLAYLIST -> "End of playlist."
+                            playback.autoplayEnabled -> "Autoplay will add similar songs shortly."
+                            else -> "Your queue is clear."
                         },
                         color = Color.White.copy(alpha = 0.65f),
                         style = MaterialTheme.typography.bodyMedium
@@ -347,14 +357,27 @@ private fun QueueModeToggleChip(
     label: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
+    val containerColor = when {
+        !enabled -> Color.White.copy(alpha = 0.08f)
+        selected -> Color.White
+        else -> Color.White.copy(alpha = 0.14f)
+    }
+    val contentColor = when {
+        !enabled -> Color.White.copy(alpha = 0.50f)
+        selected -> Color.Black
+        else -> Color.White
+    }
     Surface(
         modifier = modifier
             .height(48.dp)
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick),
-        color = if (selected) Color.White else Color.White.copy(alpha = 0.14f)
+            .then(
+                if (enabled) Modifier.clickable(onClick = onClick) else Modifier
+            ),
+        color = containerColor
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 8.dp),
@@ -364,13 +387,13 @@ private fun QueueModeToggleChip(
             Icon(
                 imageVector = icon,
                 contentDescription = label,
-                tint = if (selected) Color.Black else Color.White,
-                modifier = Modifier.size(18.dp)
+                tint = contentColor,
+                modifier = Modifier.size(16.dp)
             )
             Spacer(modifier = Modifier.width(4.dp))
             Text(
                 text = label,
-                color = if (selected) Color.Black else Color.White,
+                color = contentColor,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,

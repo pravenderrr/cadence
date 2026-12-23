@@ -2,7 +2,9 @@ package com.cadence.music.data.download
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.core.content.ContextCompat
+import androidx.documentfile.provider.DocumentFile
 import com.cadence.music.config.AppConfig
 import com.cadence.music.data.local.CadenceDao
 import com.cadence.music.data.local.DownloadEntity
@@ -14,6 +16,7 @@ import com.cadence.music.data.network.NewPipeMusicRepository
 import com.cadence.music.player.CadenceDownloadService
 import com.cadence.music.util.ArtworkUrlHelper
 import com.cadence.music.util.AudioFormatHelper
+import com.cadence.music.util.LocalAudioStorage
 import com.cadence.music.util.NetworkMonitor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -84,13 +87,26 @@ class OfflineDownloadManager(
         AppConfig.DEFAULT_DOWNLOAD_QUALITY_KEY
     )
 
+    @Volatile
+    private var latestDownloadTreeUri: String = ""
+
     init {
         scope.launch {
             preferencesManager.preferences.collect { prefs ->
                 latestWifiOnly = prefs.wifiOnlyDownloads
                 latestDownloadQuality = prefs.downloadQuality
+                latestDownloadTreeUri = prefs.downloadTreeUri
             }
         }
+    }
+
+    suspend fun pruneUnusedPermissions() {
+        val remainingPaths = dao.getAllDownloads().map { it.localAudioPath }
+        LocalAudioStorage.pruneOrphanedTreePermissions(
+            context = appContext,
+            activeTreeUriString = latestDownloadTreeUri,
+            allDownloadAudioPaths = remainingPaths
+        )
     }
 
     fun consumeMessage() {
@@ -109,7 +125,7 @@ class OfflineDownloadManager(
         scope.launch {
             val existing = dao.getDownloadById(track.id)
             if (existing != null && existing.status == DownloadStatus.COMPLETED.name &&
-                File(existing.localAudioPath).exists()
+                LocalAudioStorage.exists(appContext, existing.localAudioPath)
             ) {
                 if (collectionId.isNotBlank() && existing.collectionId.isBlank()) {
                     dao.upsertDownload(existing.copy(collectionId = collectionId, collectionTitle = collectionTitle))
@@ -135,7 +151,7 @@ class OfflineDownloadManager(
             tracks.distinctBy { it.id }.forEach { track ->
                 val existing = dao.getDownloadById(track.id)
                 if (existing != null && existing.status == DownloadStatus.COMPLETED.name &&
-                    File(existing.localAudioPath).exists()
+                    LocalAudioStorage.exists(appContext, existing.localAudioPath)
                 ) {
                     if (existing.collectionId != collectionId) {
                         dao.upsertDownload(
@@ -238,11 +254,9 @@ class OfflineDownloadManager(
         }
 
         val ext = AudioFormatHelper.extensionFor(stream.codecLabel, stream.mimeType)
+        val containerMime = AudioFormatHelper.containerMimeType(stream.codecLabel, stream.mimeType)
         val safeId = track.id.replace(Regex("[^A-Za-z0-9_-]"), "_")
-        val targetFile = File(audioDir, "$safeId.$ext")
-        val tempFile = File(audioDir, "$safeId.$ext.tmp")
-        if (tempFile.exists()) tempFile.delete()
-
+        val baseDisplayName = AudioFormatHelper.sanitizeFileBaseName(track.title, track.artist, safeId)
         val formatLabel = AudioFormatHelper.formatQualityBadge(
             stream.codecLabel,
             stream.bitrateKbps,
@@ -257,59 +271,125 @@ class OfflineDownloadManager(
             .get()
             .build()
 
+        // Try custom SAF folder first if configured & writable; otherwise fall back safely to app storage.
+        val configuredTree = latestDownloadTreeUri
+        var safDoc: DocumentFile? = null
+        if (configuredTree.isNotBlank()) {
+            safDoc = createSafAudioDocument(configuredTree, containerMime, baseDisplayName, safeId)
+            if (safDoc == null) {
+                _messageEvent.value = "Selected download folder unavailable. Saving to App Storage instead."
+            }
+        }
+
+        var savedLocationPath = ""
+        var savedFileSizeBytes = 0L
         var lastReportedProgress = -1
         var bytesWritten = 0L
 
-        okHttpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                dao.updateDownloadProgress(track.id, DownloadStatus.FAILED.name, 0)
-                return
-            }
-            val body = response.body ?: run {
-                dao.updateDownloadProgress(track.id, DownloadStatus.FAILED.name, 0)
-                return
-            }
-            val totalBytes = body.contentLength()
-            body.byteStream().use { input ->
-                FileOutputStream(tempFile).use { output ->
-                    val buffer = ByteArray(AppConfig.DOWNLOAD_BUFFER_BYTES)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read == -1) break
-                        output.write(buffer, 0, read)
-                        bytesWritten += read
-                        if (totalBytes > 0L) {
-                            val pct = ((bytesWritten * 100L) / totalBytes).toInt().coerceIn(0, 99)
-                            if (pct - lastReportedProgress >= AppConfig.DOWNLOAD_PROGRESS_MIN_STEP) {
-                                lastReportedProgress = pct
-                                dao.updateDownloadProgress(track.id, DownloadStatus.DOWNLOADING.name, pct)
-                                _notificationState.value = DownloadNotificationSnapshot(
-                                    activeCount = activeCount.get().coerceAtLeast(1),
-                                    currentTitle = track.title,
-                                    progressPercent = pct,
-                                    isIndeterminate = false
-                                )
+        if (safDoc != null) {
+            val writeOk = runCatching {
+                okHttpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use false
+                    val body = response.body ?: return@use false
+                    val totalBytes = body.contentLength()
+                    val out = appContext.contentResolver.openOutputStream(safDoc.uri, "w") ?: return@use false
+                    body.byteStream().use { input ->
+                        out.use { output ->
+                            val buffer = ByteArray(AppConfig.DOWNLOAD_BUFFER_BYTES)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                output.write(buffer, 0, read)
+                                bytesWritten += read
+                                if (totalBytes > 0L) {
+                                    val pct = ((bytesWritten * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                    if (pct - lastReportedProgress >= AppConfig.DOWNLOAD_PROGRESS_MIN_STEP) {
+                                        lastReportedProgress = pct
+                                        dao.updateDownloadProgress(track.id, DownloadStatus.DOWNLOADING.name, pct)
+                                        _notificationState.value = DownloadNotificationSnapshot(
+                                            activeCount = activeCount.get().coerceAtLeast(1),
+                                            currentTitle = track.title,
+                                            progressPercent = pct,
+                                            isIndeterminate = false
+                                        )
+                                    }
+                                }
                             }
+                            output.flush()
                         }
                     }
-                    output.flush()
+                    true
+                }
+            }.getOrDefault(false)
+
+            if (!writeOk || bytesWritten <= 0L) {
+                runCatching { safDoc.delete() }
+                dao.updateDownloadProgress(track.id, DownloadStatus.FAILED.name, 0)
+                return
+            }
+
+            savedLocationPath = safDoc.uri.toString()
+            savedFileSizeBytes = LocalAudioStorage.fileSizeBytes(appContext, savedLocationPath)
+                .takeIf { it > 0L } ?: bytesWritten
+        } else {
+            val targetFile = File(audioDir, "$safeId.$ext")
+            val tempFile = File(audioDir, "$safeId.$ext.tmp")
+            if (tempFile.exists()) tempFile.delete()
+
+            okHttpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    dao.updateDownloadProgress(track.id, DownloadStatus.FAILED.name, 0)
+                    return
+                }
+                val body = response.body ?: run {
+                    dao.updateDownloadProgress(track.id, DownloadStatus.FAILED.name, 0)
+                    return
+                }
+                val totalBytes = body.contentLength()
+                body.byteStream().use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        val buffer = ByteArray(AppConfig.DOWNLOAD_BUFFER_BYTES)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            bytesWritten += read
+                            if (totalBytes > 0L) {
+                                val pct = ((bytesWritten * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                if (pct - lastReportedProgress >= AppConfig.DOWNLOAD_PROGRESS_MIN_STEP) {
+                                    lastReportedProgress = pct
+                                    dao.updateDownloadProgress(track.id, DownloadStatus.DOWNLOADING.name, pct)
+                                    _notificationState.value = DownloadNotificationSnapshot(
+                                        activeCount = activeCount.get().coerceAtLeast(1),
+                                        currentTitle = track.title,
+                                        progressPercent = pct,
+                                        isIndeterminate = false
+                                    )
+                                }
+                            }
+                        }
+                        output.flush()
+                    }
                 }
             }
+
+            if (bytesWritten <= 0L) {
+                tempFile.delete()
+                dao.updateDownloadProgress(track.id, DownloadStatus.FAILED.name, 0)
+                return
+            }
+
+            if (targetFile.exists()) targetFile.delete()
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                tempFile.delete()
+            }
+
+            savedLocationPath = targetFile.absolutePath
+            savedFileSizeBytes = targetFile.length().takeIf { it > 0L } ?: bytesWritten
         }
 
-        if (bytesWritten <= 0L) {
-            tempFile.delete()
-            dao.updateDownloadProgress(track.id, DownloadStatus.FAILED.name, 0)
-            return
-        }
-
-        if (targetFile.exists()) targetFile.delete()
-        if (!tempFile.renameTo(targetFile)) {
-            tempFile.copyTo(targetFile, overwrite = true)
-            tempFile.delete()
-        }
-
-        // Cache album art locally for offline display.
+        // Cache album art locally for fast offline display & MediaSession artwork.
         val artworkUrl = ArtworkUrlHelper.upgradeToHighRes(
             stream.artworkUrl.ifBlank { track.artworkUrl }
         )
@@ -322,16 +402,45 @@ class OfflineDownloadManager(
             seed.copy(
                 artworkUrl = artworkUrl,
                 durationMs = if (stream.durationMs > 0L) stream.durationMs else seed.durationMs,
-                localAudioPath = targetFile.absolutePath,
+                localAudioPath = savedLocationPath,
                 localArtworkPath = localArtPath,
                 formatLabel = formatLabel,
                 bitrateKbps = stream.bitrateKbps,
-                fileSizeBytes = targetFile.length(),
+                fileSizeBytes = savedFileSizeBytes,
                 status = DownloadStatus.COMPLETED.name,
                 progress = 100,
                 downloadedAt = System.currentTimeMillis()
             )
         )
+    }
+
+    /**
+     * Creates a flat SAF document using the container MIME type and clean base filename
+     * (NO duplicate extension). Appends a short trackId suffix only on name collisions.
+     */
+    private fun createSafAudioDocument(
+        treeUriString: String,
+        containerMime: String,
+        baseDisplayName: String,
+        safeId: String
+    ): DocumentFile? {
+        return runCatching {
+            val tree = DocumentFile.fromTreeUri(appContext, Uri.parse(treeUriString))
+                ?: return@runCatching null
+            if (!tree.exists() || !tree.canWrite()) return@runCatching null
+
+            val existingBaseNames = tree.listFiles()
+                .mapNotNull { doc ->
+                    doc.name?.substringBeforeLast('.')?.lowercase()
+                }
+                .toSet()
+            val uniqueBase = if (baseDisplayName.lowercase() in existingBaseNames) {
+                "${baseDisplayName.take(70)} (${safeId.take(6)})"
+            } else {
+                baseDisplayName
+            }
+            tree.createFile(containerMime, uniqueBase)
+        }.getOrNull()
     }
 
     private fun saveArtworkLocally(safeId: String, url: String): String {
@@ -394,6 +503,7 @@ class OfflineDownloadManager(
         scope.launch {
             dao.getDownloadById(trackId)?.let { deleteFilesFor(it) }
             dao.deleteDownload(trackId)
+            pruneUnusedPermissions()
         }
     }
 
@@ -405,6 +515,7 @@ class OfflineDownloadManager(
                 deleteFilesFor(entry)
             }
             dao.deleteDownloadsByCollection(collectionId)
+            pruneUnusedPermissions()
         }
     }
 
@@ -416,17 +527,18 @@ class OfflineDownloadManager(
             dao.deleteAllDownloads()
             audioDir.listFiles()?.forEach { runCatching { it.delete() } }
             artworkDir.listFiles()?.forEach { runCatching { it.delete() } }
+            pruneUnusedPermissions()
         }
     }
 
     /**
-     * Reconciles Room download rows with actual files on disk (used on startup & Library refresh).
+     * Reconciles Room download rows with actual files/SAF documents on disk.
      */
     suspend fun validateDownloadsOnDisk() {
         val all = dao.getAllDownloads()
         all.forEach { entry ->
             if (entry.status == DownloadStatus.COMPLETED.name) {
-                if (entry.localAudioPath.isBlank() || !File(entry.localAudioPath).exists()) {
+                if (entry.localAudioPath.isBlank() || !LocalAudioStorage.exists(appContext, entry.localAudioPath)) {
                     dao.deleteDownload(entry.trackId)
                 }
             } else if ((entry.status == DownloadStatus.QUEUED.name ||
@@ -436,15 +548,15 @@ class OfflineDownloadManager(
                 dao.updateDownloadProgress(entry.trackId, DownloadStatus.FAILED.name, 0)
             }
         }
+        pruneUnusedPermissions()
     }
 
     private fun deleteFilesFor(entry: DownloadEntity) {
         if (entry.localAudioPath.isNotBlank()) {
-            runCatching { File(entry.localAudioPath).delete() }
-            runCatching { File("${entry.localAudioPath}.tmp").delete() }
+            LocalAudioStorage.delete(appContext, entry.localAudioPath)
         }
         if (entry.localArtworkPath.isNotBlank()) {
-            runCatching { File(entry.localArtworkPath).delete() }
+            LocalAudioStorage.delete(appContext, entry.localArtworkPath)
         }
     }
 

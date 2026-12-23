@@ -19,6 +19,7 @@ import com.cadence.music.config.AppConfig
 import com.cadence.music.data.local.CadenceDao
 import com.cadence.music.data.local.PreferencesManager
 import com.cadence.music.data.model.LyricsResult
+import com.cadence.music.data.model.PlaybackScope
 import com.cadence.music.data.model.RepeatMode
 import com.cadence.music.data.model.SleepTimerState
 import com.cadence.music.data.model.Track
@@ -26,6 +27,7 @@ import com.cadence.music.data.network.LyricsRepository
 import com.cadence.music.data.network.NewPipeMusicRepository
 import com.cadence.music.data.recommender.RecommendationEngine
 import com.cadence.music.util.AudioFormatHelper
+import com.cadence.music.util.LocalAudioStorage
 import com.cadence.music.util.NetworkMonitor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -57,13 +59,17 @@ data class PlaybackUiState(
     val shuffleEnabled: Boolean = false,
     val repeatMode: RepeatMode = RepeatMode.OFF,
     val autoplayEnabled: Boolean = true,
+    val playbackScope: PlaybackScope = PlaybackScope.GENERAL_FEED,
     val sleepTimer: SleepTimerState = SleepTimerState.Off,
     val errorMessage: String? = null,
     val lyrics: LyricsResult = LyricsResult.Unavailable(),
     val isLoadingLyrics: Boolean = false,
     val volumeFraction: Float = 0.75f,
     val currentOutputName: String = "Speaker"
-)
+) {
+    val isScopedPlayback: Boolean
+        get() = playbackScope.isCollectionScoped
+}
 
 /**
  * Coordinates MediaController <-> CadencePlaybackService, offline-first local playback,
@@ -306,10 +312,21 @@ class PlayerController(
         }
     }
 
+    fun inferScopeFromSource(source: String): PlaybackScope = when {
+        source.startsWith("album:") || source.startsWith("album_shuffle") || source.startsWith("offline_album") ->
+            PlaybackScope.ALBUM
+        source.startsWith("playlist:") || source.startsWith("playlist_shuffle") ||
+            source.startsWith("offline_playlist") || source.startsWith("offline_collection") ->
+            PlaybackScope.PLAYLIST
+        source.startsWith("radio:") -> PlaybackScope.RADIO
+        else -> PlaybackScope.GENERAL_FEED
+    }
+
     fun playTracks(
         tracks: List<Track>,
         startIndex: Int = 0,
-        source: String = "manual"
+        source: String = "manual",
+        scope: PlaybackScope = inferScopeFromSource(source)
     ) {
         if (tracks.isEmpty()) return
         val safeIndex = startIndex.coerceIn(tracks.indices)
@@ -324,12 +341,21 @@ class PlayerController(
                 positionMs = 0L,
                 durationMs = selected.durationMs,
                 errorMessage = null,
-                qualityBadge = ""
+                qualityBadge = "",
+                playbackScope = scope
             )
         }
         reExtractAttempts = 0
         syncFavoriteStatusFor(selected)
-        if (!source.startsWith("radio:")) {
+        if (scope.isCollectionScoped) {
+            // Strict playlist/album isolation: cancel any pending mix seed or Autoplay prefetch.
+            mixSeedJob?.cancel()
+            autoplayJob?.cancel()
+            activeMixSeedId = null
+            activeMixHasMore = false
+            activeMixTracks.clear()
+            activeMixFallbackRelated.clear()
+        } else if (scope != PlaybackScope.RADIO) {
             resetLiveMixSeed(selected)
         } else {
             activeMixSeedId = selected.id
@@ -343,7 +369,7 @@ class PlayerController(
     }
 
     fun playSingleTrack(track: Track, source: String = "search") {
-        playTracks(listOf(track), startIndex = 0, source = source)
+        playTracks(listOf(track), startIndex = 0, source = source, scope = PlaybackScope.GENERAL_FEED)
     }
 
     fun enqueueNext(track: Track) {
@@ -433,6 +459,7 @@ class PlayerController(
     }
 
     private fun resetLiveMixSeed(seed: Track) {
+        if (_state.value.playbackScope.isCollectionScoped) return
         mixSeedJob?.cancel()
         activeMixSeedId = seed.id
         activeMixHasMore = false
@@ -441,7 +468,7 @@ class PlayerController(
         if (!networkMonitor.isOnline.value) return
         mixSeedJob = scope.launch {
             musicRepository.fetchRadioMix(seed).onSuccess { mix ->
-                if (activeMixSeedId == seed.id) {
+                if (activeMixSeedId == seed.id && !_state.value.playbackScope.isCollectionScoped) {
                     activeMixTracks.clear()
                     activeMixTracks.addAll(mix.tracks)
                     activeMixHasMore = mix.hasMore
@@ -465,8 +492,9 @@ class PlayerController(
             val localDownload = kotlinx.coroutines.withContext(Dispatchers.IO) {
                 dao.getCompletedDownload(track.id)
             }
-            if (localDownload != null && File(localDownload.localAudioPath).exists()) {
-                val localFile = File(localDownload.localAudioPath)
+            if (localDownload != null && LocalAudioStorage.exists(context, localDownload.localAudioPath)) {
+                val localMediaUri = LocalAudioStorage.toMediaUri(localDownload.localAudioPath)
+                val localMimeType = LocalAudioStorage.mimeTypeFor(context, localDownload.localAudioPath)
                 val localArt = localDownload.localArtworkPath.takeIf { it.isNotBlank() && File(it).exists() }
                 val resolvedArtUri = localArt?.let { Uri.fromFile(File(it)) }
                     ?: track.artworkUrl.takeIf { it.isNotBlank() }?.let(Uri::parse)
@@ -493,8 +521,8 @@ class PlayerController(
 
                 val mediaItem = MediaItem.Builder()
                     .setMediaId(updatedTrack.id)
-                    .setUri(Uri.fromFile(localFile))
-                    .setMimeType(AudioFormatHelper.mimeTypeForPath(localDownload.localAudioPath))
+                    .setUri(localMediaUri)
+                    .setMimeType(localMimeType)
                     .setMediaMetadata(
                         MediaMetadata.Builder()
                             .setTitle(updatedTrack.title)
@@ -672,7 +700,7 @@ class PlayerController(
             s.repeatMode == RepeatMode.ALL && s.queue.isNotEmpty() -> {
                 jumpToQueueIndex(0)
             }
-            s.autoplayEnabled && networkMonitor.isOnline.value -> {
+            s.autoplayEnabled && !s.playbackScope.isCollectionScoped && networkMonitor.isOnline.value -> {
                 scope.launch {
                     val appended = appendAutoplayBatch()
                     if (appended) skipToNext()
@@ -687,7 +715,7 @@ class PlayerController(
 
     private fun maybePrefetchAutoplay() {
         val s = _state.value
-        if (!s.autoplayEnabled || !networkMonitor.isOnline.value) return
+        if (s.playbackScope.isCollectionScoped || !s.autoplayEnabled || !networkMonitor.isOnline.value) return
         val remaining = s.queue.size - s.currentIndex - 1
         if (remaining <= AppConfig.AUTOPLAY_PREFETCH_THRESHOLD && autoplayJob?.isActive != true) {
             autoplayJob = scope.launch {
@@ -698,6 +726,7 @@ class PlayerController(
 
     private suspend fun appendAutoplayBatch(): Boolean {
         val snapshot = _state.value
+        if (snapshot.playbackScope.isCollectionScoped) return false
         val currentQueue = snapshot.queue
         val excludeIds = currentQueue.map { it.id }.toSet()
         val prefs = preferencesManager.preferences.first()
@@ -848,7 +877,7 @@ class PlayerController(
             jumpToQueueIndex(nextIndex)
         } else if (s.repeatMode == RepeatMode.ALL) {
             jumpToQueueIndex(0)
-        } else if (s.autoplayEnabled && networkMonitor.isOnline.value) {
+        } else if (s.autoplayEnabled && !s.playbackScope.isCollectionScoped && networkMonitor.isOnline.value) {
             scope.launch {
                 val added = appendAutoplayBatch()
                 if (added && s.currentIndex + 1 < _state.value.queue.size) {

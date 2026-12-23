@@ -44,7 +44,8 @@ data class PlaylistSummary(
     val isPinned: Boolean = false,
     val sortOrder: String = "CUSTOM",
     val coverTheme: String = "AUTO",
-    val previewArtworkUrls: List<String> = emptyList()
+    val previewArtworkUrls: List<String> = emptyList(),
+    val isAlbum: Boolean = false
 )
 
 enum class PlaylistWallTheme(
@@ -189,6 +190,16 @@ enum class RepeatMode {
     OFF,
     ALL,
     ONE
+}
+
+enum class PlaybackScope {
+    GENERAL_FEED,
+    PLAYLIST,
+    ALBUM,
+    RADIO;
+
+    val isCollectionScoped: Boolean
+        get() = this == PLAYLIST || this == ALBUM
 }
 
 enum class TimeOfDayBucket {

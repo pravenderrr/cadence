@@ -8,7 +8,6 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.FileDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
@@ -76,35 +75,36 @@ class StreamCacheProvider(
             .createDataSource()
 
     /**
-     * Hybrid [DataSource.Factory] for ExoPlayer:
-     * - `file://` URIs (permanent offline downloads) go straight to [FileDataSource]
-     *   with ZERO network calls and ZERO cache duplication.
-     * - `http://` / `https://` URIs route through the shared 300 MB [SimpleCache]
+     * Scheme-aware [DataSource.Factory] for ExoPlayer:
+     * - `content://` (SAF downloads) and `file://` (app-private downloads) go directly to
+     *   [DefaultDataSource] wrapping [OkHttpDataSource] — bypassing [SimpleCache] completely
+     *   with zero network calls and full Android ContentResolver compatibility.
+     * - `http://` / `https://` streams route through the shared 300 MB [SimpleCache]
      *   keyed by `customCacheKey = trackId`.
      */
     fun createPlaybackDataSourceFactory(): DataSource.Factory {
         val okHttpFactory = buildOkHttpUpstreamFactory()
+        val localDefaultFactory = DefaultDataSource.Factory(appContext, okHttpFactory)
         val cacheFactory = CacheDataSource.Factory()
             .setCache(getCache())
             .setUpstreamDataSourceFactory(okHttpFactory)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        val defaultFactory = DefaultDataSource.Factory(appContext, cacheFactory)
 
         return DataSource.Factory {
-            val fileDataSource = FileDataSource()
-            val cacheDataSource = defaultFactory.createDataSource()
+            val localDataSource = localDefaultFactory.createDataSource()
+            val cacheDataSource = cacheFactory.createDataSource()
             object : DataSource {
                 private var active: DataSource = cacheDataSource
 
                 override fun addTransferListener(transferListener: TransferListener) {
-                    fileDataSource.addTransferListener(transferListener)
+                    localDataSource.addTransferListener(transferListener)
                     cacheDataSource.addTransferListener(transferListener)
                 }
 
                 override fun open(dataSpec: DataSpec): Long {
                     val scheme = dataSpec.uri.scheme?.lowercase()
-                    active = if (scheme == "file" || scheme == "content") {
-                        fileDataSource
+                    active = if (scheme == "content" || scheme == "file") {
+                        localDataSource
                     } else {
                         cacheDataSource
                     }

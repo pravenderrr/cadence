@@ -565,7 +565,8 @@ class NewPipeMusicRepository(
         },
         artworkUrl = pickBestThumbnail(thumbnails),
         url = url.orEmpty(),
-        trackCount = streamCount.toInt().coerceAtLeast(0)
+        trackCount = streamCount.toInt().coerceAtLeast(0),
+        isAlbum = kind.equals("Album", ignoreCase = true)
     )
 
     private fun ChannelInfoItem.toArtistSummary(): ArtistSummary = ArtistSummary(

@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
@@ -112,6 +113,7 @@ import com.cadence.music.ui.components.RenamePlaylistDialog
 import com.cadence.music.ui.components.TrackRowItem
 import com.cadence.music.ui.components.formatTime
 import com.cadence.music.ui.theme.LocalCadenceColors
+import com.cadence.music.util.AudioFormatHelper
 import com.cadence.music.util.PaletteCache
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -394,7 +396,15 @@ fun PlaylistDetailScreen(
     val extras = LocalCadenceColors.current
     val context = LocalContext.current
     val isLocal = state.summary.isLocal && state.summary.localPlaylistId > 0L
-    val isRemoteAlbum = !isLocal && state.summary.url.startsWith("http")
+    val isOfflineCollection = state.summary.url.startsWith("local://offline_collection/")
+    val isAlbumCollection = state.summary.isAlbum || state.summary.id.startsWith("album_")
+    val scopePrefix = when {
+        isOfflineCollection && isAlbumCollection -> "offline_album"
+        isOfflineCollection -> "offline_playlist"
+        isAlbumCollection -> "album"
+        else -> "playlist"
+    }
+    val isRemoteAlbum = !isLocal && !isOfflineCollection && state.summary.url.startsWith("http")
     var showSortMenu by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -899,7 +909,7 @@ fun PlaylistDetailScreen(
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 Button(
-                                    onClick = { onPlayTracks(state.tracks, 0, "playlist:${state.summary.id}") },
+                                    onClick = { onPlayTracks(state.tracks, 0, "$scopePrefix:${state.summary.id}") },
                                     colors = ButtonDefaults.buttonColors(containerColor = extras.accent),
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier.weight(1f).height(48.dp)
@@ -909,7 +919,7 @@ fun PlaylistDetailScreen(
                                     Text("Play", fontWeight = FontWeight.Bold)
                                 }
                                 Button(
-                                    onClick = { onPlayTracks(state.tracks.shuffled(), 0, "playlist_shuffle") },
+                                    onClick = { onPlayTracks(state.tracks.shuffled(), 0, "${scopePrefix}_shuffle") },
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = extras.elevatedSurface,
                                         contentColor = extras.accent
@@ -930,7 +940,7 @@ fun PlaylistDetailScreen(
                             ) {
                                 OutlinedButton(
                                     onClick = {
-                                        if (allDownloaded) {
+                                        if (allDownloaded || isOfflineCollection) {
                                             onDeleteCollectionDownloads(collectionId)
                                         } else {
                                             onDownloadAll(state.tracks, collectionId, collectionTitle)
@@ -938,7 +948,7 @@ fun PlaylistDetailScreen(
                                     },
                                     shape = RoundedCornerShape(12.dp),
                                     colors = ButtonDefaults.outlinedButtonColors(
-                                        contentColor = if (allDownloaded || activeCount > 0) extras.accent else MaterialTheme.colorScheme.onBackground
+                                        contentColor = if (allDownloaded || isOfflineCollection || activeCount > 0) extras.accent else MaterialTheme.colorScheme.onBackground
                                     ),
                                     modifier = Modifier
                                         .weight(1f)
@@ -946,14 +956,14 @@ fun PlaylistDetailScreen(
                                         .testTag("playlist_download_all_button")
                                 ) {
                                     Icon(
-                                        imageVector = if (allDownloaded) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                                        imageVector = if (allDownloaded || isOfflineCollection) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
                                         contentDescription = null,
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
                                         text = when {
-                                            allDownloaded -> "Remove Downloads"
+                                            allDownloaded || isOfflineCollection -> "Remove Downloads"
                                             activeCount > 0 -> "Downloading ($completedCount/${state.tracks.size})"
                                             else -> "Download All"
                                         },
@@ -962,6 +972,7 @@ fun PlaylistDetailScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                                if (!isOfflineCollection) {
                                 Box {
                                     FilterChip(
                                         selected = true,
@@ -1002,6 +1013,7 @@ fun PlaylistDetailScreen(
                                             )
                                         }
                                     }
+                                }
                                 }
                             }
                             if (activeCount > 0) {
@@ -1045,32 +1057,61 @@ fun PlaylistDetailScreen(
                 key = { idx, t -> "pt_${idx}_${t.id}" },
                 contentType = { _, _ -> "track_row" }
             ) { idx, track ->
-                TrackRowItem(
-                    track = track,
-                    isCurrent = track.id == currentTrackId,
-                    isFavorite = track.id in favoriteIds,
-                    onClick = { onPlayTracks(state.tracks, idx, "playlist:${state.summary.id}") },
-                    onPlayNext = { onPlayNext(track) },
-                    onAddToQueue = { onAddToQueue(track) },
-                    onToggleFavorite = { onToggleFavorite(track) },
-                    onAddToPlaylist = { onAddToPlaylist(track) },
-                    onDislike = { onDislike(track) },
-                    onOpenArtist = { onOpenArtist(track) },
-                    onMoveUp = if (isLocal && idx > 0) {
-                        { onMoveTrack(state.summary.localPlaylistId, idx, idx - 1) }
-                    } else null,
-                    onMoveDown = if (isLocal && idx < state.tracks.lastIndex) {
-                        { onMoveTrack(state.summary.localPlaylistId, idx, idx + 1) }
-                    } else null,
-                    onRemoveFromPlaylist = if (isLocal) {
-                        { onRemoveTrack(state.summary.localPlaylistId, track.id) }
-                    } else null,
-                    downloadState = downloadMap[track.id],
-                    onDownload = { onDownloadTrack(track, collectionId, collectionTitle) },
-                    onCancelDownload = { onCancelDownload(track.id) },
-                    onRetryDownload = { onRetryDownload(track.id) },
-                    onDeleteDownload = { onDeleteDownload(track.id) }
-                )
+                val dlEntity = downloadMap[track.id]
+                val offlineMetaLabel = if (isOfflineCollection && dlEntity != null) {
+                    buildString {
+                        val fmt = AudioFormatHelper.formatExistingLabel(dlEntity.formatLabel)
+                        if (fmt.isNotBlank()) append(fmt)
+                        if (dlEntity.fileSizeBytes > 0L) {
+                            if (isNotEmpty()) append(" · ")
+                            append(AudioFormatHelper.formatBytes(dlEntity.fileSizeBytes))
+                        }
+                    }
+                } else ""
+                Column {
+                    TrackRowItem(
+                        track = track,
+                        isCurrent = track.id == currentTrackId,
+                        isFavorite = track.id in favoriteIds,
+                        onClick = { onPlayTracks(state.tracks, idx, "$scopePrefix:${state.summary.id}") },
+                        onPlayNext = { onPlayNext(track) },
+                        onAddToQueue = { onAddToQueue(track) },
+                        onToggleFavorite = { onToggleFavorite(track) },
+                        onAddToPlaylist = { onAddToPlaylist(track) },
+                        onDislike = { onDislike(track) },
+                        onOpenArtist = { onOpenArtist(track) },
+                        onMoveUp = if (isLocal && idx > 0) {
+                            { onMoveTrack(state.summary.localPlaylistId, idx, idx - 1) }
+                        } else null,
+                        onMoveDown = if (isLocal && idx < state.tracks.lastIndex) {
+                            { onMoveTrack(state.summary.localPlaylistId, idx, idx + 1) }
+                        } else null,
+                        onRemoveFromPlaylist = if (isLocal) {
+                            { onRemoveTrack(state.summary.localPlaylistId, track.id) }
+                        } else null,
+                        downloadState = dlEntity,
+                        onDownload = { onDownloadTrack(track, collectionId, collectionTitle) },
+                        onCancelDownload = { onCancelDownload(track.id) },
+                        onRetryDownload = { onRetryDownload(track.id) },
+                        onDeleteDownload = { onDeleteDownload(track.id) },
+                        showDivider = !isOfflineCollection
+                    )
+                    if (isOfflineCollection) {
+                        if (offlineMetaLabel.isNotBlank()) {
+                            Text(
+                                text = offlineMetaLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = extras.tertiaryText,
+                                modifier = Modifier.padding(start = 74.dp, bottom = 6.dp)
+                            )
+                        }
+                        HorizontalDivider(
+                            modifier = Modifier.padding(start = 74.dp, end = 16.dp),
+                            thickness = 0.5.dp,
+                            color = extras.hairline
+                        )
+                    }
+                }
             }
         }
 
@@ -1243,6 +1284,8 @@ fun SettingsScreen(
     onSelectStreamingQuality: (AudioQualityPreset) -> Unit,
     onSelectDownloadQuality: (AudioQualityPreset) -> Unit,
     onToggleWifiOnlyDownloads: (Boolean) -> Unit,
+    onChooseDownloadFolder: () -> Unit = {},
+    onResetDownloadFolder: () -> Unit = {},
     onSelectCrossfadeSeconds: (Int) -> Unit,
     onToggleVolumeNormalization: (Boolean) -> Unit,
     onToggleSkipSilence: (Boolean) -> Unit,
@@ -1540,6 +1583,80 @@ fun SettingsScreen(
                         onCheckedChange = { onToggleWifiOnlyDownloads(it) },
                         testTag = "settings_wifi_only_switch"
                     )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = extras.hairline)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderOpen,
+                                contentDescription = "Download location",
+                                tint = extras.accent,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Download Location",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = prefs.downloadLocationLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = extras.secondaryText,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = onChooseDownloadFolder,
+                                colors = ButtonDefaults.buttonColors(containerColor = extras.accent),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("settings_choose_folder_button")
+                            ) {
+                                Text(
+                                    text = "Choose Folder",
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onResetDownloadFolder,
+                                enabled = prefs.downloadTreeUri.isNotBlank(),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.onSurface
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("settings_reset_folder_button")
+                            ) {
+                                Text(
+                                    text = "Reset to Default",
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

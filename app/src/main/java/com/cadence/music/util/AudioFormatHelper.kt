@@ -64,13 +64,48 @@ object AudioFormatHelper {
         }
     }
 
-    fun mimeTypeForPath(path: String): String = when (path.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
-        "webm", "opus" -> "audio/webm"
-        "m4a", "mp4", "aac" -> "audio/mp4"
-        "mp3" -> "audio/mpeg"
-        "flac" -> "audio/flac"
-        "ogg" -> "audio/ogg"
-        else -> "audio/mp4"
+    /**
+     * Real container MIME type for `DocumentFile.createFile(mimeType, displayName)`
+     * so Android's SAF assigns the correct file extension automatically without doubling.
+     */
+    fun containerMimeType(rawCodec: String?, mimeType: String? = null): String {
+        return when (extensionFor(rawCodec, mimeType)) {
+            "webm" -> "audio/webm"
+            "m4a" -> "audio/mp4"
+            "mp3" -> "audio/mpeg"
+            "flac" -> "audio/flac"
+            "ogg" -> "audio/ogg"
+            else -> "audio/mp4"
+        }
+    }
+
+    /**
+     * Produces a clean base filename (NO extension) safe for SAF and POSIX filesystems.
+     */
+    fun sanitizeFileBaseName(title: String, artist: String, fallbackId: String): String {
+        val joined = if (artist.isNotBlank()) "$title - $artist" else title
+        val cleaned = joined
+            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .trimEnd('.')
+            .take(80)
+        return cleaned.ifBlank {
+            fallbackId.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "cadence_track" }
+        }
+    }
+
+    fun mimeTypeForPath(path: String): String {
+        val cleanPath = path.substringBefore('?').substringBefore('#')
+        val ext = cleanPath.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return when (ext) {
+            "webm", "opus" -> "audio/webm"
+            "m4a", "mp4", "aac" -> "audio/mp4"
+            "mp3" -> "audio/mpeg"
+            "flac" -> "audio/flac"
+            "ogg" -> "audio/ogg"
+            else -> "audio/mp4"
+        }
     }
 
     private fun roundBitrate(bitrateKbps: Int): Int {

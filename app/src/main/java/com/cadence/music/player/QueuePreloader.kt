@@ -15,6 +15,7 @@ import com.cadence.music.data.model.Track
 import com.cadence.music.data.network.LyricsRepository
 import com.cadence.music.data.network.NewPipeMusicRepository
 import com.cadence.music.util.ArtworkUrlHelper
+import com.cadence.music.util.LocalAudioStorage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -104,7 +105,8 @@ class QueuePreloader(
         try {
             // Skip stream extraction & caching if a verified offline download exists on disk.
             val localDownload = dao.getCompletedDownload(track.id)
-            val hasLocalFile = localDownload != null && File(localDownload.localAudioPath).exists()
+            val hasLocalFile = localDownload != null &&
+                LocalAudioStorage.exists(appContext, localDownload.localAudioPath)
 
             // Always warm high-res artwork & LRCLIB lyrics even for downloaded tracks.
             warmArtwork(

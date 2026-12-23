@@ -142,7 +142,8 @@ fun LibraryScreen(
     onRetryDownload: (String) -> Unit = {},
     onDeleteDownload: (String) -> Unit = {},
     onDeleteCollectionDownloads: (String) -> Unit = {},
-    onDeleteAllDownloads: () -> Unit = {}
+    onDeleteAllDownloads: () -> Unit = {},
+    onOpenDownloadedCollection: (collectionId: String, title: String) -> Unit = { _, _ -> }
 ) {
     val extras = LocalCadenceColors.current
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -489,7 +490,8 @@ fun LibraryScreen(
                                             url = album.albumUrl,
                                             trackCount = album.trackCount,
                                             isLocal = false,
-                                            isPinned = true
+                                            isPinned = true,
+                                            isAlbum = true
                                         )
                                         Column(
                                             modifier = Modifier
@@ -775,7 +777,8 @@ fun LibraryScreen(
                             url = album.albumUrl,
                             trackCount = album.trackCount,
                             isLocal = false,
-                            isPinned = album.isPinned
+                            isPinned = album.isPinned,
+                            isAlbum = true
                         )
                         var menuOpen by remember { mutableStateOf(false) }
 
@@ -1105,19 +1108,7 @@ fun LibraryScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
-                                            val colTracks = entries.map { e ->
-                                                Track(
-                                                    id = e.trackId,
-                                                    title = e.title,
-                                                    artist = e.artist,
-                                                    artworkUrl = e.localArtworkPath.ifBlank { e.artworkUrl },
-                                                    durationMs = e.durationMs,
-                                                    streamPageUrl = e.streamPageUrl,
-                                                    album = e.album,
-                                                    qualityLabel = AudioFormatHelper.formatExistingLabel(e.formatLabel)
-                                                )
-                                            }
-                                            onPlayTracks(colTracks, 0, "offline_collection")
+                                            onOpenDownloadedCollection(colId, first.collectionTitle)
                                         }
                                         .padding(start = 20.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically

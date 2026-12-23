@@ -29,7 +29,7 @@ import okio.Path.Companion.toOkioPath
  * LRCLIB, and Coil 3, and owns the singleton 300 MB streaming SimpleCache.
  */
 class AppContainer(context: Context) {
-    private val appContext = context.applicationContext
+    val appContext: Context = context.applicationContext
 
     val okHttpDownloader: OkHttpDownloader by lazy { OkHttpDownloader.createShared() }
     val preferencesManager: PreferencesManager by lazy { PreferencesManager(appContext) }

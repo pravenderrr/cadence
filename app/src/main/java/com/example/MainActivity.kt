@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -85,6 +86,7 @@ import com.cadence.music.ui.viewmodel.CadenceTab
 import com.cadence.music.ui.viewmodel.LibraryFilter
 import com.cadence.music.ui.viewmodel.MainViewModel
 import com.cadence.music.ui.viewmodel.MainViewModelFactory
+import com.cadence.music.util.LocalAudioStorage
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -206,6 +208,23 @@ private fun CadenceRoot(viewModel: MainViewModel) {
         viewModel.clearToast()
     }
 
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            val granted = runCatching {
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            }.isSuccess
+            if (granted) {
+                val label = LocalAudioStorage.friendlyFolderLabel(context, treeUri.toString())
+                viewModel.setDownloadLocation(treeUri.toString(), label)
+            } else {
+                viewModel.showToast("Could not persist access to that folder.")
+            }
+        }
+    }
+
     val bottomContentPadding = if (playback.currentTrack != null) 168.dp else 96.dp
 
     Surface(
@@ -223,11 +242,8 @@ private fun CadenceRoot(viewModel: MainViewModel) {
             AnimatedVisibility(visible = !isOnline) {
                 OfflinePillBanner(
                     onOpenDownloads = {
-                        viewModel.closeArtist()
-                        viewModel.closePlaylist()
-                        viewModel.closeSettings()
+                        viewModel.selectTab(CadenceTab.LIBRARY, resetLibraryRoot = false)
                         viewModel.setLibraryFilter(LibraryFilter.DOWNLOADED)
-                        viewModel.selectTab(CadenceTab.LIBRARY)
                     }
                 )
             }
@@ -346,7 +362,8 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     onRetryDownload = viewModel::retryDownload,
                     onDeleteDownload = viewModel::deleteDownload,
                     onDeleteCollectionDownloads = viewModel::deleteCollectionDownloads,
-                    onDeleteAllDownloads = viewModel::deleteAllDownloads
+                    onDeleteAllDownloads = viewModel::deleteAllDownloads,
+                    onOpenDownloadedCollection = viewModel::openDownloadedCollection
                 )
 
                 CadenceTab.SEARCH -> SearchScreen(
@@ -493,6 +510,8 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                 onSelectStreamingQuality = viewModel::setStreamingQuality,
                 onSelectDownloadQuality = viewModel::setDownloadQuality,
                 onToggleWifiOnlyDownloads = viewModel::setWifiOnlyDownloads,
+                onChooseDownloadFolder = { folderPickerLauncher.launch(null) },
+                onResetDownloadFolder = viewModel::resetDownloadLocation,
                 onSelectCrossfadeSeconds = viewModel::setCrossfadeSeconds,
                 onToggleVolumeNormalization = viewModel::setVolumeNormalization,
                 onToggleSkipSilence = viewModel::setSkipSilence,
@@ -545,9 +564,6 @@ private fun CadenceRoot(viewModel: MainViewModel) {
             TranslucentBottomNavBar(
                 activeTab = activeTab,
                 onSelectTab = { tab ->
-                    viewModel.closeArtist()
-                    viewModel.closePlaylist()
-                    viewModel.closeSettings()
                     viewModel.selectTab(tab)
                 }
             )
