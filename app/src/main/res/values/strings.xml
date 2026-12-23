@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Cadence</string>
+    <string name="notification_channel_playback">Music Playback</string>
+    <string name="notification_channel_playback_desc">Shows currently playing track and media controls</string>
+    <string name="notification_channel_downloads">Offline Downloads</string>
+    <string name="notification_channel_downloads_desc">Shows progress while saving songs for offline playback</string>
+    <string name="action_favorite">Favorite</string>
+    <string name="action_unfavorite">Remove Favorite</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "Cadence",
+  "description": "Native Android music streaming app with NewPipeExtractor, Media3 background playback, LRCLIB synced lyrics, and on-device behavioral recommendations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

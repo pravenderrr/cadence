@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Bold geometric Cadence soundwave crest centered in 66dp safe zone -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,47c-2.2,0 -4,1.8 -4,4v6c0,2.2 1.8,4 4,4s4,-1.8 4,-4v-6c0,-2.2 -1.8,-4 -4,-4zM46,35c-2.2,0 -4,1.8 -4,4v30c0,2.2 1.8,4 4,4s4,-1.8 4,-4V39c0,-2.2 -1.8,-4 -4,-4zM58,28c-2.2,0 -4,1.8 -4,4v44c0,2.2 1.8,4 4,4s4,-1.8 4,-4V32c0,-2.2 -1.8,-4 -4,-4zM70,40c-2.2,0 -4,1.8 -4,4v20c0,2.2 1.8,4 4,4s4,-1.8 4,-4V44c0,-2.2 -1.8,-4 -4,-4z" />
+</vector>

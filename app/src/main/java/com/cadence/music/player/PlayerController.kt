@@ -1,0 +1,993 @@
+package com.cadence.music.player
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.media.AudioManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.cadence.music.config.AppConfig
+import com.cadence.music.data.local.CadenceDao
+import com.cadence.music.data.local.PreferencesManager
+import com.cadence.music.data.model.LyricsResult
+import com.cadence.music.data.model.RepeatMode
+import com.cadence.music.data.model.SleepTimerState
+import com.cadence.music.data.model.Track
+import com.cadence.music.data.network.LyricsRepository
+import com.cadence.music.data.network.NewPipeMusicRepository
+import com.cadence.music.data.recommender.RecommendationEngine
+import com.cadence.music.util.AudioFormatHelper
+import com.cadence.music.util.NetworkMonitor
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.File
+
+data class PlaybackUiState(
+    val currentTrack: Track? = null,
+    val queue: List<Track> = emptyList(),
+    val currentIndex: Int = -1,
+    val isPlaying: Boolean = false,
+    val isBuffering: Boolean = false,
+    val isExtracting: Boolean = false,
+    val isPlayingOffline: Boolean = false,
+    val isOnline: Boolean = true,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val qualityBadge: String = "",
+    val shuffleEnabled: Boolean = false,
+    val repeatMode: RepeatMode = RepeatMode.OFF,
+    val autoplayEnabled: Boolean = true,
+    val sleepTimer: SleepTimerState = SleepTimerState.Off,
+    val errorMessage: String? = null,
+    val lyrics: LyricsResult = LyricsResult.Unavailable(),
+    val isLoadingLyrics: Boolean = false,
+    val volumeFraction: Float = 0.75f,
+    val currentOutputName: String = "Speaker"
+)
+
+/**
+ * Coordinates MediaController <-> CadencePlaybackService, offline-first local playback,
+ * queue management, QueuePreloader (next 5 songs), HTTP 403/410 stream re-extraction,
+ * Autoplay Infinity Queue, optional Crossfade, Sleep Timer, NetworkMonitor auto-recovery,
+ * behavioral recommendation session recording, LRCLIB synced lyrics, and audio output routing.
+ */
+class PlayerController(
+    private val context: Context,
+    private val dao: CadenceDao,
+    private val musicRepository: NewPipeMusicRepository,
+    private val lyricsRepository: LyricsRepository,
+    private val recommendationEngine: RecommendationEngine,
+    private val preferencesManager: PreferencesManager,
+    private val queuePreloader: QueuePreloader,
+    private val networkMonitor: NetworkMonitor,
+    private val playbackActionBridge: PlaybackActionBridge
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+    private var mediaController: MediaController? = null
+    private var progressJob: Job? = null
+    private var extractJob: Job? = null
+    private var lyricsJob: Job? = null
+    private var autoplayJob: Job? = null
+    private var mixSeedJob: Job? = null
+    private var fadeJob: Job? = null
+    private var sleepTimerJob: Job? = null
+
+    private var reExtractAttempts = 0
+    private var accumulatedListenMs = 0L
+    private var lastTickTimeMs = 0L
+    private var currentSourceTag = "manual"
+    private var activeMixSeedId: String? = null
+    private var activeMixHasMore: Boolean = false
+    private var crossfadeSeconds: Int = AppConfig.DEFAULT_CROSSFADE_SECONDS
+    private var endOfTrackSleepArmed: Boolean = false
+    private val activeMixTracks = mutableListOf<Track>()
+    private val activeMixFallbackRelated = mutableListOf<Track>()
+
+    private var favoriteToggleCallback: ((Track) -> Unit)? = null
+
+    private val _state = MutableStateFlow(
+        PlaybackUiState(
+            isOnline = networkMonitor.isOnline.value,
+            volumeFraction = getCurrentSystemVolumeFraction(),
+            currentOutputName = detectOutputDeviceName()
+        )
+    )
+    val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
+
+    init {
+        connectToService()
+        observePreferences()
+        observeConnectivity()
+        startProgressTicker()
+
+        playbackActionBridge.registerHandlers(
+            onSkipNext = { skipToNext() },
+            onSkipPrevious = { skipToPrevious() },
+            onToggleFavorite = {
+                _state.value.currentTrack?.let { favoriteToggleCallback?.invoke(it) }
+            }
+        )
+    }
+
+    fun setFavoriteToggleCallback(callback: (Track) -> Unit) {
+        favoriteToggleCallback = callback
+    }
+
+    fun updateCurrentFavoriteState(isFavorite: Boolean) {
+        playbackActionBridge.setCurrentFavorite(isFavorite)
+    }
+
+    private fun observePreferences() {
+        scope.launch {
+            preferencesManager.preferences.collect { prefs ->
+                crossfadeSeconds = prefs.crossfadeSeconds
+                _state.update { it.copy(autoplayEnabled = prefs.autoplayEnabled) }
+            }
+        }
+    }
+
+    private fun observeConnectivity() {
+        scope.launch {
+            networkMonitor.isOnline.collect { online ->
+                _state.update { it.copy(isOnline = online) }
+            }
+        }
+        scope.launch {
+            networkMonitor.networkChanges.collect {
+                // Auto-recover stalled/failed live streams when switching Wi-Fi <-> cellular or reconnecting.
+                val s = _state.value
+                val track = s.currentTrack
+                if (track != null && !s.isPlayingOffline && s.errorMessage != null && networkMonitor.isOnline.value) {
+                    reExtractAttempts = 0
+                    playTrackInternal(track, forceRefresh = true, startPositionMs = s.positionMs)
+                }
+            }
+        }
+    }
+
+    private fun connectToService() {
+        val sessionToken = SessionToken(
+            context,
+            ComponentName(context, CadencePlaybackService::class.java)
+        )
+        val future = MediaController.Builder(context, sessionToken).buildAsync()
+        future.addListener(
+            {
+                runCatching { future.get() }.onSuccess { controller ->
+                    mediaController = controller
+                    controller.addListener(playerListener)
+                    syncFromPlayer(controller)
+                }
+            },
+            ContextCompat.getMainExecutor(context)
+        )
+    }
+
+    private val playerListener = object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isPlaying) {
+                lastTickTimeMs = System.currentTimeMillis()
+            } else {
+                flushAccumulatedTime()
+            }
+            _state.update {
+                it.copy(
+                    isPlaying = isPlaying,
+                    currentOutputName = detectOutputDeviceName()
+                )
+            }
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            val buffering = playbackState == Player.STATE_BUFFERING
+            _state.update { it.copy(isBuffering = buffering) }
+            if (playbackState == Player.STATE_READY) {
+                reExtractAttempts = 0
+                val controller = mediaController ?: return
+                val dur = controller.duration.takeIf { it > 0 } ?: _state.value.durationMs
+                _state.update { it.copy(durationMs = dur, isExtracting = false, errorMessage = null) }
+            } else if (playbackState == Player.STATE_ENDED) {
+                handleTrackEnded()
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val cause = error.cause
+            val httpCode = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+            val isExpiredUrl = httpCode == 403 || httpCode == 410 ||
+                error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+
+            val track = _state.value.currentTrack
+            val resumePos = mediaController?.currentPosition ?: _state.value.positionMs
+
+            if (isExpiredUrl && track != null && !_state.value.isPlayingOffline &&
+                reExtractAttempts < AppConfig.MAX_RETRY_REEXTRACTIONS
+            ) {
+                reExtractAttempts += 1
+                _state.update { it.copy(isExtracting = true, errorMessage = null) }
+                playTrackInternal(
+                    track = track,
+                    forceRefresh = true,
+                    startPositionMs = resumePos.coerceAtLeast(0L)
+                )
+            } else {
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        isExtracting = false,
+                        isBuffering = false,
+                        errorMessage = when {
+                            httpCode == 403 || httpCode == 410 -> "Stream link expired. Tap retry to re-extract."
+                            !networkMonitor.isOnline.value && !it.isPlayingOffline -> "You're offline. Play downloaded songs from Library."
+                            else -> error.localizedMessage ?: "Playback failed. Check connection."
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    private fun syncFromPlayer(controller: Player) {
+        _state.update {
+            it.copy(
+                isPlaying = controller.isPlaying,
+                isBuffering = controller.playbackState == Player.STATE_BUFFERING,
+                positionMs = controller.currentPosition.coerceAtLeast(0L),
+                durationMs = controller.duration.takeIf { d -> d > 0 } ?: it.durationMs
+            )
+        }
+    }
+
+    private fun startProgressTicker() {
+        progressJob?.cancel()
+        progressJob = scope.launch {
+            while (isActive) {
+                val controller = mediaController
+                if (controller != null && _state.value.currentTrack != null) {
+                    val pos = controller.currentPosition.coerceAtLeast(0L)
+                    val dur = controller.duration.takeIf { it > 0 } ?: _state.value.durationMs
+                    if (controller.isPlaying) {
+                        val now = System.currentTimeMillis()
+                        if (lastTickTimeMs > 0L) {
+                            val delta = (now - lastTickTimeMs).coerceIn(0L, 1_500L)
+                            accumulatedListenMs += delta
+                        }
+                        lastTickTimeMs = now
+                    }
+                    _state.update {
+                        if (it.positionMs != pos || it.durationMs != dur) {
+                            it.copy(positionMs = pos, durationMs = dur)
+                        } else it
+                    }
+                }
+                delay(400L)
+            }
+        }
+    }
+
+    private fun flushAccumulatedTime() {
+        if (lastTickTimeMs > 0L && _state.value.isPlaying) {
+            val delta = (System.currentTimeMillis() - lastTickTimeMs).coerceIn(0L, 1_500L)
+            accumulatedListenMs += delta
+        }
+        lastTickTimeMs = 0L
+    }
+
+    private fun commitCurrentSession() {
+        flushAccumulatedTime()
+        val previous = _state.value.currentTrack ?: return
+        val listened = accumulatedListenMs
+        val source = currentSourceTag
+        accumulatedListenMs = 0L
+        scope.launch {
+            recommendationEngine.recordPlaybackSession(previous, listened, source)
+        }
+    }
+
+    fun playTracks(
+        tracks: List<Track>,
+        startIndex: Int = 0,
+        source: String = "manual"
+    ) {
+        if (tracks.isEmpty()) return
+        val safeIndex = startIndex.coerceIn(tracks.indices)
+        commitCurrentSession()
+        currentSourceTag = source
+        val selected = tracks[safeIndex]
+        _state.update {
+            it.copy(
+                queue = tracks,
+                currentIndex = safeIndex,
+                currentTrack = selected,
+                positionMs = 0L,
+                durationMs = selected.durationMs,
+                errorMessage = null,
+                qualityBadge = ""
+            )
+        }
+        reExtractAttempts = 0
+        syncFavoriteStatusFor(selected)
+        if (!source.startsWith("radio:")) {
+            resetLiveMixSeed(selected)
+        } else {
+            activeMixSeedId = selected.id
+            activeMixTracks.clear()
+            activeMixFallbackRelated.clear()
+            activeMixHasMore = true
+        }
+        playTrackInternal(selected, forceRefresh = false, startPositionMs = 0L, withCrossfade = crossfadeSeconds > 0)
+        fetchLyricsFor(selected)
+        queuePreloader.preloadNext(tracks, safeIndex)
+    }
+
+    fun playSingleTrack(track: Track, source: String = "search") {
+        playTracks(listOf(track), startIndex = 0, source = source)
+    }
+
+    fun enqueueNext(track: Track) {
+        val current = _state.value
+        if (current.currentTrack == null) {
+            playSingleTrack(track, source = "queue")
+            return
+        }
+        _state.update { s ->
+            val mutable = s.queue.toMutableList()
+            val insertAt = (s.currentIndex + 1).coerceIn(0, mutable.size)
+            mutable.add(insertAt, track)
+            s.copy(queue = mutable)
+        }
+        triggerPreloadForCurrentQueue()
+    }
+
+    fun addToQueue(track: Track) {
+        if (_state.value.currentTrack == null) {
+            playSingleTrack(track, source = "queue")
+            return
+        }
+        _state.update { it.copy(queue = it.queue + track) }
+        triggerPreloadForCurrentQueue()
+    }
+
+    fun removeFromQueue(index: Int) {
+        _state.update { current ->
+            if (index !in current.queue.indices || index == current.currentIndex) return@update current
+            val updated = current.queue.toMutableList().apply { removeAt(index) }
+            val newIndex = if (index < current.currentIndex) current.currentIndex - 1 else current.currentIndex
+            current.copy(queue = updated, currentIndex = newIndex)
+        }
+        triggerPreloadForCurrentQueue()
+    }
+
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        _state.update { current ->
+            if (fromIndex !in current.queue.indices || toIndex !in current.queue.indices) return@update current
+            if (fromIndex == toIndex) return@update current
+            val mutable = current.queue.toMutableList()
+            val moved = mutable.removeAt(fromIndex)
+            mutable.add(toIndex, moved)
+            val newCurrentIndex = when (current.currentIndex) {
+                fromIndex -> toIndex
+                in (minOf(fromIndex, toIndex)..maxOf(fromIndex, toIndex)) -> {
+                    if (fromIndex < toIndex) current.currentIndex - 1 else current.currentIndex + 1
+                }
+                else -> current.currentIndex
+            }
+            current.copy(queue = mutable, currentIndex = newCurrentIndex)
+        }
+        triggerPreloadForCurrentQueue()
+    }
+
+    fun jumpToQueueIndex(index: Int) {
+        val q = _state.value.queue
+        if (index !in q.indices) return
+        commitCurrentSession()
+        val track = q[index]
+        _state.update {
+            it.copy(
+                currentIndex = index,
+                currentTrack = track,
+                positionMs = 0L,
+                durationMs = track.durationMs,
+                errorMessage = null
+            )
+        }
+        reExtractAttempts = 0
+        syncFavoriteStatusFor(track)
+        playTrackInternal(track, forceRefresh = false, startPositionMs = 0L, withCrossfade = crossfadeSeconds > 0)
+        fetchLyricsFor(track)
+        queuePreloader.preloadNext(q, index)
+    }
+
+    private fun triggerPreloadForCurrentQueue() {
+        val s = _state.value
+        queuePreloader.preloadNext(s.queue, s.currentIndex)
+    }
+
+    private fun syncFavoriteStatusFor(track: Track) {
+        scope.launch(Dispatchers.IO) {
+            val isFav = dao.isTrackFavorite(track.id) ?: false
+            playbackActionBridge.setCurrentFavorite(isFav)
+        }
+    }
+
+    private fun resetLiveMixSeed(seed: Track) {
+        mixSeedJob?.cancel()
+        activeMixSeedId = seed.id
+        activeMixHasMore = false
+        activeMixTracks.clear()
+        activeMixFallbackRelated.clear()
+        if (!networkMonitor.isOnline.value) return
+        mixSeedJob = scope.launch {
+            musicRepository.fetchRadioMix(seed).onSuccess { mix ->
+                if (activeMixSeedId == seed.id) {
+                    activeMixTracks.clear()
+                    activeMixTracks.addAll(mix.tracks)
+                    activeMixHasMore = mix.hasMore
+                    maybePrefetchAutoplay()
+                }
+            }
+        }
+    }
+
+    private fun playTrackInternal(
+        track: Track,
+        forceRefresh: Boolean,
+        startPositionMs: Long,
+        withCrossfade: Boolean = false
+    ) {
+        extractJob?.cancel()
+        _state.update { it.copy(isExtracting = true, errorMessage = null) }
+
+        extractJob = scope.launch {
+            // 1. Offline-first priority: check permanent DownloadEntity on disk first.
+            val localDownload = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                dao.getCompletedDownload(track.id)
+            }
+            if (localDownload != null && File(localDownload.localAudioPath).exists()) {
+                val localFile = File(localDownload.localAudioPath)
+                val localArt = localDownload.localArtworkPath.takeIf { it.isNotBlank() && File(it).exists() }
+                val resolvedArtUri = localArt?.let { Uri.fromFile(File(it)) }
+                    ?: track.artworkUrl.takeIf { it.isNotBlank() }?.let(Uri::parse)
+                val badge = AudioFormatHelper.formatExistingLabel(localDownload.formatLabel)
+                    .ifBlank { AudioFormatHelper.formatQualityBadge("", localDownload.bitrateKbps, "") }
+
+                val updatedTrack = track.copy(
+                    artworkUrl = localArt ?: track.artworkUrl,
+                    durationMs = if (localDownload.durationMs > 0L) localDownload.durationMs else track.durationMs,
+                    qualityLabel = badge
+                )
+
+                _state.update { s ->
+                    s.copy(
+                        currentTrack = updatedTrack,
+                        queue = s.queue.map { if (it.id == updatedTrack.id) updatedTrack else it },
+                        durationMs = updatedTrack.durationMs,
+                        qualityBadge = badge,
+                        isPlayingOffline = true,
+                        isExtracting = false,
+                        errorMessage = null
+                    )
+                }
+
+                val mediaItem = MediaItem.Builder()
+                    .setMediaId(updatedTrack.id)
+                    .setUri(Uri.fromFile(localFile))
+                    .setMimeType(AudioFormatHelper.mimeTypeForPath(localDownload.localAudioPath))
+                    .setMediaMetadata(
+                        MediaMetadata.Builder()
+                            .setTitle(updatedTrack.title)
+                            .setArtist(updatedTrack.artist)
+                            .setAlbumTitle(updatedTrack.album.ifBlank { AppConfig.APP_NAME })
+                            .setArtworkUri(resolvedArtUri)
+                            .build()
+                    )
+                    .build()
+
+                applyMediaItemToController(mediaItem, startPositionMs, withCrossfade)
+                maybePrefetchAutoplay()
+                triggerPreloadForCurrentQueue()
+                return@launch
+            }
+
+            // 2. Live streaming path via NewPipeExtractor + shared 300 MB SimpleCache (customCacheKey = trackId).
+            val prefs = preferencesManager.preferences.first()
+            val quality = prefs.streamingQuality
+            val result = musicRepository.extractStream(
+                track = track,
+                forceRefresh = forceRefresh,
+                preferOpus = quality.preferOpus,
+                maxBitrateKbps = quality.maxBitrateKbps
+            )
+
+            result.onSuccess { extracted ->
+                val resolvedArt = extracted.artworkUrl.ifBlank { track.artworkUrl }
+                val badge = AudioFormatHelper.formatQualityBadge(
+                    extracted.codecLabel,
+                    extracted.bitrateKbps,
+                    extracted.mimeType
+                )
+                val updatedTrack = track.copy(
+                    artworkUrl = resolvedArt,
+                    durationMs = if (extracted.durationMs > 0) extracted.durationMs else track.durationMs,
+                    uploaderUrl = extracted.uploaderUrl.ifBlank { track.uploaderUrl },
+                    qualityLabel = badge
+                )
+
+                if (extracted.relatedTracks.isNotEmpty()) {
+                    activeMixFallbackRelated.clear()
+                    activeMixFallbackRelated.addAll(extracted.relatedTracks)
+                    launch { recommendationEngine.ingestCandidates(updatedTrack, extracted.relatedTracks) }
+                }
+
+                _state.update { s ->
+                    s.copy(
+                        currentTrack = updatedTrack,
+                        queue = s.queue.map { if (it.id == updatedTrack.id) updatedTrack else it },
+                        durationMs = updatedTrack.durationMs,
+                        qualityBadge = badge,
+                        isPlayingOffline = false,
+                        isExtracting = false,
+                        errorMessage = null
+                    )
+                }
+
+                val mediaItem = MediaItem.Builder()
+                    .setMediaId(updatedTrack.id)
+                    .setCustomCacheKey(updatedTrack.id)
+                    .setUri(extracted.audioUrl)
+                    .setMimeType(extracted.mimeType)
+                    .setMediaMetadata(
+                        MediaMetadata.Builder()
+                            .setTitle(updatedTrack.title)
+                            .setArtist(updatedTrack.artist)
+                            .setAlbumTitle(updatedTrack.album.ifBlank { AppConfig.APP_NAME })
+                            .setArtworkUri(resolvedArt.takeIf { it.isNotBlank() }?.let(Uri::parse))
+                            .build()
+                    )
+                    .build()
+
+                applyMediaItemToController(mediaItem, startPositionMs, withCrossfade)
+                maybePrefetchAutoplay()
+                triggerPreloadForCurrentQueue()
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        isExtracting = false,
+                        isBuffering = false,
+                        isPlaying = false,
+                        isPlayingOffline = false,
+                        errorMessage = if (!networkMonitor.isOnline.value) {
+                            "You're offline. Play downloaded songs from Library."
+                        } else {
+                            err.localizedMessage ?: "Couldn't extract audio stream."
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun applyMediaItemToController(
+        mediaItem: MediaItem,
+        startPositionMs: Long,
+        withCrossfade: Boolean
+    ) {
+        val controller = mediaController ?: run {
+            delay(350L)
+            mediaController
+        } ?: return
+
+        val fadeMs = if (withCrossfade && crossfadeSeconds > 0 && controller.isPlaying) {
+            (crossfadeSeconds * 500L).coerceIn(300L, 3000L)
+        } else 0L
+
+        fadeJob?.cancel()
+        if (fadeMs > 0L) {
+            fadeJob = scope.launch {
+                val steps = 8
+                for (i in steps downTo 1) {
+                    controller.volume = i.toFloat() / steps.toFloat()
+                    delay(fadeMs / steps)
+                }
+                controller.setMediaItem(mediaItem, startPositionMs)
+                controller.prepare()
+                controller.playWhenReady = true
+                lastTickTimeMs = System.currentTimeMillis()
+                for (i in 1..steps) {
+                    controller.volume = i.toFloat() / steps.toFloat()
+                    delay(fadeMs / steps)
+                }
+                controller.volume = 1f
+            }
+        } else {
+            controller.volume = 1f
+            controller.setMediaItem(mediaItem, startPositionMs)
+            controller.prepare()
+            controller.playWhenReady = true
+            lastTickTimeMs = System.currentTimeMillis()
+        }
+    }
+
+    private fun fetchLyricsFor(track: Track) {
+        lyricsJob?.cancel()
+        _state.update { it.copy(isLoadingLyrics = true, lyrics = LyricsResult.Unavailable()) }
+        lyricsJob = scope.launch {
+            val prefs = preferencesManager.preferences.first()
+            if (!prefs.autoFetchLyrics) {
+                _state.update {
+                    it.copy(
+                        lyrics = LyricsResult.Unavailable("Auto-fetch lyrics is turned off in Settings."),
+                        isLoadingLyrics = false
+                    )
+                }
+                return@launch
+            }
+            val res = lyricsRepository.getLyrics(track)
+            _state.update { it.copy(lyrics = res, isLoadingLyrics = false) }
+        }
+    }
+
+    private fun handleTrackEnded() {
+        if (endOfTrackSleepArmed) {
+            endOfTrackSleepArmed = false
+            cancelSleepTimer()
+            commitCurrentSession()
+            mediaController?.pause()
+            _state.update { it.copy(isPlaying = false) }
+            return
+        }
+
+        val s = _state.value
+        when {
+            s.repeatMode == RepeatMode.ONE && s.currentTrack != null -> {
+                commitCurrentSession()
+                mediaController?.seekTo(0L)
+                mediaController?.play()
+            }
+            s.currentIndex + 1 < s.queue.size -> {
+                skipToNext()
+            }
+            s.repeatMode == RepeatMode.ALL && s.queue.isNotEmpty() -> {
+                jumpToQueueIndex(0)
+            }
+            s.autoplayEnabled && networkMonitor.isOnline.value -> {
+                scope.launch {
+                    val appended = appendAutoplayBatch()
+                    if (appended) skipToNext()
+                }
+            }
+            else -> {
+                commitCurrentSession()
+                _state.update { it.copy(isPlaying = false) }
+            }
+        }
+    }
+
+    private fun maybePrefetchAutoplay() {
+        val s = _state.value
+        if (!s.autoplayEnabled || !networkMonitor.isOnline.value) return
+        val remaining = s.queue.size - s.currentIndex - 1
+        if (remaining <= AppConfig.AUTOPLAY_PREFETCH_THRESHOLD && autoplayJob?.isActive != true) {
+            autoplayJob = scope.launch {
+                appendAutoplayBatch()
+            }
+        }
+    }
+
+    private suspend fun appendAutoplayBatch(): Boolean {
+        val snapshot = _state.value
+        val currentQueue = snapshot.queue
+        val excludeIds = currentQueue.map { it.id }.toSet()
+        val prefs = preferencesManager.preferences.first()
+
+        val seedTrack = snapshot.currentTrack ?: currentQueue.lastOrNull() ?: return false
+        val seedId = activeMixSeedId ?: seedTrack.id
+        if (activeMixTracks.isEmpty()) {
+            val fetched = musicRepository.fetchRadioMix(seedTrack).getOrNull()
+            if (fetched != null && fetched.tracks.isNotEmpty()) {
+                activeMixSeedId = fetched.seedTrackId
+                activeMixTracks.clear()
+                activeMixTracks.addAll(fetched.tracks)
+                activeMixHasMore = fetched.hasMore
+            }
+        }
+
+        var picked = recommendationEngine.filterLiveMixTracks(
+            mixTracks = activeMixTracks,
+            excludeIds = excludeIds,
+            cooldownHours = prefs.cooldownHours,
+            limit = AppConfig.AUTOPLAY_BATCH_SIZE
+        )
+
+        if (picked.isEmpty() && activeMixHasMore) {
+            val more = musicRepository.fetchMoreRadioMix(seedId).getOrNull()
+            if (more != null) {
+                activeMixHasMore = more.hasMore
+                if (more.tracks.isNotEmpty()) {
+                    activeMixTracks.addAll(more.tracks)
+                    picked = recommendationEngine.filterLiveMixTracks(
+                        mixTracks = more.tracks,
+                        excludeIds = excludeIds,
+                        cooldownHours = prefs.cooldownHours,
+                        limit = AppConfig.AUTOPLAY_BATCH_SIZE
+                    )
+                }
+            }
+        }
+
+        if (picked.isEmpty()) {
+            val tailTrack = currentQueue.lastOrNull()
+            if (tailTrack != null && tailTrack.id != seedId) {
+                val chained = musicRepository.fetchRadioMix(tailTrack, forceRefresh = true).getOrNull()
+                if (chained != null && chained.tracks.isNotEmpty()) {
+                    activeMixSeedId = chained.seedTrackId
+                    activeMixTracks.clear()
+                    activeMixTracks.addAll(chained.tracks)
+                    activeMixHasMore = chained.hasMore
+                    picked = recommendationEngine.filterLiveMixTracks(
+                        mixTracks = chained.tracks,
+                        excludeIds = excludeIds,
+                        cooldownHours = prefs.cooldownHours,
+                        limit = AppConfig.AUTOPLAY_BATCH_SIZE
+                    )
+                }
+            }
+        }
+
+        if (picked.isEmpty() && activeMixFallbackRelated.isNotEmpty()) {
+            picked = recommendationEngine.filterLiveMixTracks(
+                mixTracks = activeMixFallbackRelated,
+                excludeIds = excludeIds,
+                cooldownHours = prefs.cooldownHours,
+                limit = AppConfig.AUTOPLAY_BATCH_SIZE
+            )
+        }
+
+        if (picked.isEmpty()) return false
+        _state.update { it.copy(queue = it.queue + picked) }
+        triggerPreloadForCurrentQueue()
+        return true
+    }
+
+    // ── Sleep Timer ──
+    fun setSleepTimerMinutes(minutes: Int) {
+        cancelSleepTimer()
+        if (minutes <= 0) return
+        val endsAt = System.currentTimeMillis() + minutes * 60_000L
+        endOfTrackSleepArmed = false
+        _state.update {
+            it.copy(sleepTimer = SleepTimerState.Countdown(endsAt, minutes * 60_000L))
+        }
+        sleepTimerJob = scope.launch {
+            while (isActive) {
+                val remaining = endsAt - System.currentTimeMillis()
+                if (remaining <= 0L) {
+                    mediaController?.pause()
+                    _state.update { it.copy(sleepTimer = SleepTimerState.Off, isPlaying = false) }
+                    break
+                }
+                _state.update { it.copy(sleepTimer = SleepTimerState.Countdown(endsAt, remaining)) }
+                delay(1_000L)
+            }
+        }
+    }
+
+    fun setSleepTimerEndOfTrack() {
+        cancelSleepTimer()
+        endOfTrackSleepArmed = true
+        _state.update { it.copy(sleepTimer = SleepTimerState.EndOfTrack) }
+    }
+
+    fun cancelSleepTimer() {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        endOfTrackSleepArmed = false
+        _state.update { it.copy(sleepTimer = SleepTimerState.Off) }
+    }
+
+    fun togglePlayPause() {
+        val controller = mediaController
+        val track = _state.value.currentTrack ?: return
+        if (controller == null) return
+
+        if (_state.value.errorMessage != null) {
+            playTrackInternal(track, forceRefresh = true, startPositionMs = _state.value.positionMs)
+            return
+        }
+
+        if (controller.isPlaying) {
+            controller.pause()
+        } else {
+            if (controller.mediaItemCount == 0) {
+                playTrackInternal(track, forceRefresh = false, startPositionMs = _state.value.positionMs)
+            } else {
+                controller.play()
+            }
+        }
+    }
+
+    fun seekTo(positionMs: Long) {
+        val safePos = positionMs.coerceIn(0L, _state.value.durationMs.coerceAtLeast(1L))
+        mediaController?.seekTo(safePos)
+        _state.update { it.copy(positionMs = safePos) }
+    }
+
+    fun skipToNext() {
+        val s = _state.value
+        if (s.queue.isEmpty()) return
+        val nextIndex = if (s.shuffleEnabled && s.queue.size > 1) {
+            val candidates = s.queue.indices.filter { it != s.currentIndex }
+            candidates.random()
+        } else {
+            s.currentIndex + 1
+        }
+
+        if (nextIndex in s.queue.indices) {
+            jumpToQueueIndex(nextIndex)
+        } else if (s.repeatMode == RepeatMode.ALL) {
+            jumpToQueueIndex(0)
+        } else if (s.autoplayEnabled && networkMonitor.isOnline.value) {
+            scope.launch {
+                val added = appendAutoplayBatch()
+                if (added && s.currentIndex + 1 < _state.value.queue.size) {
+                    jumpToQueueIndex(s.currentIndex + 1)
+                }
+            }
+        }
+    }
+
+    fun skipToPrevious() {
+        val pos = mediaController?.currentPosition ?: _state.value.positionMs
+        if (pos > 3_500L) {
+            seekTo(0L)
+            return
+        }
+        val s = _state.value
+        if (s.currentIndex > 0) {
+            jumpToQueueIndex(s.currentIndex - 1)
+        } else if (s.repeatMode == RepeatMode.ALL && s.queue.isNotEmpty()) {
+            jumpToQueueIndex(s.queue.lastIndex)
+        } else {
+            seekTo(0L)
+        }
+    }
+
+    fun toggleShuffle() {
+        _state.update { it.copy(shuffleEnabled = !it.shuffleEnabled) }
+        triggerPreloadForCurrentQueue()
+    }
+
+    fun cycleRepeatMode() {
+        _state.update {
+            val next = when (it.repeatMode) {
+                RepeatMode.OFF -> RepeatMode.ALL
+                RepeatMode.ALL -> RepeatMode.ONE
+                RepeatMode.ONE -> RepeatMode.OFF
+            }
+            it.copy(repeatMode = next)
+        }
+    }
+
+    fun toggleAutoplay() {
+        val next = !_state.value.autoplayEnabled
+        scope.launch { preferencesManager.setAutoplayEnabled(next) }
+    }
+
+    fun retryCurrentTrack() {
+        val track = _state.value.currentTrack ?: return
+        reExtractAttempts = 0
+        playTrackInternal(track, forceRefresh = true, startPositionMs = _state.value.positionMs)
+    }
+
+    fun setVolumeFraction(fraction: Float) {
+        val clamped = fraction.coerceIn(0f, 1f)
+        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val targetVol = (clamped * maxVol).toInt().coerceIn(0, maxVol)
+        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+        _state.update { it.copy(volumeFraction = clamped) }
+    }
+
+    fun refreshVolumeAndOutput() {
+        _state.update {
+            it.copy(
+                volumeFraction = getCurrentSystemVolumeFraction(),
+                currentOutputName = detectOutputDeviceName()
+            )
+        }
+    }
+
+    fun openNativeAudioOutputPicker(activityContext: Context) {
+        val intents = listOfNotNull(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Intent("com.android.settings.panel.action.MEDIA_OUTPUT")
+                    .putExtra("com.android.settings.panel.extra.PACKAGE_NAME", context.packageName)
+            } else null,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                Intent(Settings.Panel.ACTION_VOLUME)
+            } else null,
+            Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+        )
+
+        for (intent in intents) {
+            val resolved = intent.resolveActivity(activityContext.packageManager)
+            if (resolved != null) {
+                runCatching {
+                    activityContext.startActivity(intent)
+                    return
+                }
+            }
+        }
+        audioManager.adjustStreamVolume(
+            AudioManager.STREAM_MUSIC,
+            AudioManager.ADJUST_SAME,
+            AudioManager.FLAG_SHOW_UI
+        )
+    }
+
+    private fun getCurrentSystemVolumeFraction(): Float {
+        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        return (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+    }
+
+    private fun detectOutputDeviceName(): String {
+        val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val preferred = devices.firstOrNull { device ->
+            device.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                device.type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                device.type == android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER ||
+                device.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                device.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                device.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET
+        }
+        return when (preferred?.type) {
+            android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            android.media.AudioDeviceInfo.TYPE_BLE_HEADSET,
+            android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER ->
+                preferred.productName?.toString()?.ifBlank { "Bluetooth" } ?: "Bluetooth"
+            android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Headphones"
+            android.media.AudioDeviceInfo.TYPE_USB_HEADSET -> "USB Audio"
+            else -> "Speaker"
+        }
+    }
+
+    fun release() {
+        commitCurrentSession()
+        playbackActionBridge.clearHandlers()
+        progressJob?.cancel()
+        extractJob?.cancel()
+        lyricsJob?.cancel()
+        autoplayJob?.cancel()
+        mixSeedJob?.cancel()
+        fadeJob?.cancel()
+        sleepTimerJob?.cancel()
+        queuePreloader.cancelAll()
+        mediaController?.removeListener(playerListener)
+        mediaController?.release()
+        mediaController = null
+        scope.cancel()
+    }
+}

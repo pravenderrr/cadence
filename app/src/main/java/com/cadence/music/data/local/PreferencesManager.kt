@@ -1,0 +1,140 @@
+package com.cadence.music.data.local
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.cadence.music.config.AppConfig
+import com.cadence.music.data.model.AudioQualityPreset
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.cadenceDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = AppConfig.PREFERENCES_NAME
+)
+
+data class UserPreferences(
+    val isDarkMode: Boolean = true,
+    val autoplayEnabled: Boolean = true,
+    val streamingQuality: AudioQualityPreset = AudioQualityPreset.fromKey(AppConfig.DEFAULT_STREAMING_QUALITY_KEY),
+    val downloadQuality: AudioQualityPreset = AudioQualityPreset.fromKey(AppConfig.DEFAULT_DOWNLOAD_QUALITY_KEY),
+    val wifiOnlyDownloads: Boolean = AppConfig.DEFAULT_WIFI_ONLY_DOWNLOADS,
+    val maxBitrateKbps: Int = AppConfig.DEFAULT_MAX_BITRATE_KBPS,
+    val countryCode: String = AppConfig.DEFAULT_COUNTRY_CODE,
+    val preferOpus: Boolean = AppConfig.PREFER_OPUS,
+    val skipSilence: Boolean = false,
+    val volumeNormalization: Boolean = AppConfig.DEFAULT_VOLUME_NORMALIZATION,
+    val crossfadeSeconds: Int = AppConfig.DEFAULT_CROSSFADE_SECONDS,
+    val showQualityBadge: Boolean = true,
+    val autoFetchLyrics: Boolean = true,
+    val cooldownHours: Int = 3
+)
+
+class PreferencesManager(private val context: Context) {
+
+    private object Keys {
+        val DARK_MODE = booleanPreferencesKey("is_dark_mode")
+        val AUTOPLAY = booleanPreferencesKey("autoplay_enabled")
+        val STREAMING_QUALITY = stringPreferencesKey("streaming_quality")
+        val DOWNLOAD_QUALITY = stringPreferencesKey("download_quality")
+        val WIFI_ONLY_DOWNLOADS = booleanPreferencesKey("wifi_only_downloads")
+        val MAX_BITRATE = intPreferencesKey("max_bitrate_kbps")
+        val COUNTRY_CODE = stringPreferencesKey("country_code")
+        val PREFER_OPUS = booleanPreferencesKey("prefer_opus")
+        val SKIP_SILENCE = booleanPreferencesKey("skip_silence")
+        val VOLUME_NORMALIZATION = booleanPreferencesKey("volume_normalization")
+        val CROSSFADE_SECONDS = intPreferencesKey("crossfade_seconds")
+        val SHOW_QUALITY_BADGE = booleanPreferencesKey("show_quality_badge")
+        val AUTO_FETCH_LYRICS = booleanPreferencesKey("auto_fetch_lyrics")
+        val COOLDOWN_HOURS = intPreferencesKey("cooldown_hours")
+    }
+
+    val preferences: Flow<UserPreferences> = context.cadenceDataStore.data.map { prefs ->
+        val streamPreset = AudioQualityPreset.fromKey(
+            prefs[Keys.STREAMING_QUALITY] ?: AppConfig.DEFAULT_STREAMING_QUALITY_KEY
+        )
+        val downloadPreset = AudioQualityPreset.fromKey(
+            prefs[Keys.DOWNLOAD_QUALITY] ?: AppConfig.DEFAULT_DOWNLOAD_QUALITY_KEY
+        )
+        UserPreferences(
+            isDarkMode = prefs[Keys.DARK_MODE] ?: true,
+            autoplayEnabled = prefs[Keys.AUTOPLAY] ?: true,
+            streamingQuality = streamPreset,
+            downloadQuality = downloadPreset,
+            wifiOnlyDownloads = prefs[Keys.WIFI_ONLY_DOWNLOADS] ?: AppConfig.DEFAULT_WIFI_ONLY_DOWNLOADS,
+            maxBitrateKbps = prefs[Keys.MAX_BITRATE] ?: streamPreset.maxBitrateKbps,
+            countryCode = prefs[Keys.COUNTRY_CODE] ?: AppConfig.DEFAULT_COUNTRY_CODE,
+            preferOpus = prefs[Keys.PREFER_OPUS] ?: streamPreset.preferOpus,
+            skipSilence = prefs[Keys.SKIP_SILENCE] ?: false,
+            volumeNormalization = prefs[Keys.VOLUME_NORMALIZATION] ?: AppConfig.DEFAULT_VOLUME_NORMALIZATION,
+            crossfadeSeconds = prefs[Keys.CROSSFADE_SECONDS] ?: AppConfig.DEFAULT_CROSSFADE_SECONDS,
+            showQualityBadge = prefs[Keys.SHOW_QUALITY_BADGE] ?: true,
+            autoFetchLyrics = prefs[Keys.AUTO_FETCH_LYRICS] ?: true,
+            cooldownHours = prefs[Keys.COOLDOWN_HOURS] ?: 3
+        )
+    }
+
+    suspend fun setDarkMode(enabled: Boolean) {
+        context.cadenceDataStore.edit { it[Keys.DARK_MODE] = enabled }
+    }
+
+    suspend fun setAutoplayEnabled(enabled: Boolean) {
+        context.cadenceDataStore.edit { it[Keys.AUTOPLAY] = enabled }
+    }
+
+    suspend fun setStreamingQuality(preset: AudioQualityPreset) {
+        context.cadenceDataStore.edit {
+            it[Keys.STREAMING_QUALITY] = preset.name
+            it[Keys.PREFER_OPUS] = preset.preferOpus
+            it[Keys.MAX_BITRATE] = preset.maxBitrateKbps
+        }
+    }
+
+    suspend fun setDownloadQuality(preset: AudioQualityPreset) {
+        context.cadenceDataStore.edit { it[Keys.DOWNLOAD_QUALITY] = preset.name }
+    }
+
+    suspend fun setWifiOnlyDownloads(enabled: Boolean) {
+        context.cadenceDataStore.edit { it[Keys.WIFI_ONLY_DOWNLOADS] = enabled }
+    }
+
+    suspend fun setMaxBitrateKbps(kbps: Int) {
+        context.cadenceDataStore.edit { it[Keys.MAX_BITRATE] = kbps }
+    }
+
+    suspend fun setPreferOpus(prefer: Boolean) {
+        context.cadenceDataStore.edit { it[Keys.PREFER_OPUS] = prefer }
+    }
+
+    suspend fun setCountryCode(code: String) {
+        context.cadenceDataStore.edit { it[Keys.COUNTRY_CODE] = code }
+    }
+
+    suspend fun setSkipSilence(enabled: Boolean) {
+        context.cadenceDataStore.edit { it[Keys.SKIP_SILENCE] = enabled }
+    }
+
+    suspend fun setVolumeNormalization(enabled: Boolean) {
+        context.cadenceDataStore.edit { it[Keys.VOLUME_NORMALIZATION] = enabled }
+    }
+
+    suspend fun setCrossfadeSeconds(seconds: Int) {
+        context.cadenceDataStore.edit { it[Keys.CROSSFADE_SECONDS] = seconds.coerceIn(0, 12) }
+    }
+
+    suspend fun setShowQualityBadge(enabled: Boolean) {
+        context.cadenceDataStore.edit { it[Keys.SHOW_QUALITY_BADGE] = enabled }
+    }
+
+    suspend fun setAutoFetchLyrics(enabled: Boolean) {
+        context.cadenceDataStore.edit { it[Keys.AUTO_FETCH_LYRICS] = enabled }
+    }
+
+    suspend fun setCooldownHours(hours: Int) {
+        context.cadenceDataStore.edit { it[Keys.COOLDOWN_HOURS] = hours }
+    }
+}
