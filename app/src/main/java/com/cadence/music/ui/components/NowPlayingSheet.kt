@@ -77,6 +77,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -108,13 +109,14 @@ import com.cadence.music.data.model.DownloadStatus
 import com.cadence.music.data.model.RepeatMode as CadenceRepeatMode
 import com.cadence.music.data.model.SleepTimerState
 import com.cadence.music.data.model.Track
+import com.cadence.music.player.PlaybackProgress
 import com.cadence.music.player.PlaybackUiState
 import com.cadence.music.ui.theme.MotionTokens
 import com.cadence.music.ui.theme.applePressScale
 import com.cadence.music.ui.theme.artworkBackdropBlur
 import com.cadence.music.ui.theme.rememberIsAppResumed
-import com.cadence.music.util.AudioFormatHelper
 import com.cadence.music.util.PaletteCache
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlin.math.cos
 import kotlin.math.sin
@@ -156,13 +158,20 @@ fun NowPlayingSheet(
     onDeleteDownload: (String) -> Unit = {},
     onSetSleepTimerMinutes: (Int) -> Unit = {},
     onSetSleepTimerEndOfTrack: () -> Unit = {},
-    onCancelSleepTimer: () -> Unit = {}
+    onCancelSleepTimer: () -> Unit = {},
+    progressFlow: StateFlow<PlaybackProgress>,
+    onVisibilityChange: (Boolean) -> Unit = {}
 ) {
     val track = playback.currentTrack ?: return
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     var overlayMode by remember { mutableStateOf(NowPlayingOverlayMode.ARTWORK) }
     var moreExpanded by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onVisibilityChange(true)
+        onDispose { onVisibilityChange(false) }
+    }
     var showSleepDialog by remember { mutableStateOf(false) }
     val dlStatus = downloadState?.let { DownloadStatus.fromName(it.status) }
 
@@ -241,21 +250,6 @@ fun NowPlayingSheet(
     // Drag-down-to-dismiss state (isolated to header & artwork surface, never fights Lyrics/Queue scroll)
     val coroutineScope = rememberCoroutineScope()
     val dismissOffsetY = remember { Animatable(0f) }
-
-    // Scrubber state — deferred to graphicsLayer via Animatable (zero relayout per tick)
-    var isSeeking by remember { mutableStateOf(false) }
-    var seekSliderValue by remember { mutableFloatStateOf(0f) }
-    val scrubberScaleAnim = remember { Animatable(1f) }
-    LaunchedEffect(isSeeking) {
-        scrubberScaleAnim.animateTo(
-            targetValue = if (isSeeking) 1.5f else 1f,
-            animationSpec = MotionTokens.AppleSpringSnappy
-        )
-    }
-    val safeDuration = playback.durationMs.coerceAtLeast(1L)
-    val currentSliderFraction = if (isSeeking) seekSliderValue else {
-        (playback.positionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
-    }
 
     val favScaleAnim = remember { Animatable(1f) }
     LaunchedEffect(isFavorite) {
@@ -601,7 +595,9 @@ fun NowPlayingSheet(
                                 lyrics = playback.lyrics,
                                 isLoading = playback.isLoadingLyrics,
                                 positionMs = playback.positionMs,
-                                onSeek = onSeek
+                                onSeek = onSeek,
+                                trackId = track.id,
+                                progressFlow = progressFlow
                             )
                         }
 
@@ -724,84 +720,19 @@ fun NowPlayingSheet(
                 }
             }
 
-            // Scrubber + Elapsed / Quality Badge / Remaining
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 24.dp)
-            ) {
-                Slider(
-                    value = currentSliderFraction,
-                    onValueChange = {
-                        isSeeking = true
-                        seekSliderValue = it
-                    },
-                    onValueChangeFinished = {
-                        onSeek((seekSliderValue * safeDuration).toLong())
-                        isSeeking = false
-                    },
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = Color.White.copy(alpha = 0.92f),
-                        inactiveTrackColor = Color.White.copy(alpha = 0.25f)
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .graphicsLayer { scaleY = scrubberScaleAnim.value }
-                        .testTag("now_playing_scrubber")
-                )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = formatTime(if (isSeeking) (seekSliderValue * safeDuration).toLong() else playback.positionMs),
-                        color = Color.White.copy(alpha = 0.68f),
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                    if (showQualityBadge && playback.qualityBadge.isNotBlank()) {
-                        val badgeText = remember(playback.qualityBadge) {
-                            AudioFormatHelper.formatExistingLabel(playback.qualityBadge)
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = Color.White.copy(alpha = 0.14f)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                if (playback.isPlayingOffline) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CheckCircle,
-                                        contentDescription = "Playing offline download",
-                                        tint = Color(0xFFFF2D55),
-                                        modifier = Modifier.size(12.dp)
-                                    )
-                                }
-                                Text(
-                                    text = badgeText,
-                                    color = Color.White.copy(alpha = 0.90f),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-                    Text(
-                        text = formatRemaining(
-                            if (isSeeking) (seekSliderValue * safeDuration).toLong() else playback.positionMs,
-                            playback.durationMs
-                        ),
-                        color = Color.White.copy(alpha = 0.68f),
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
-            }
+            // Isolated draw-phase Scrubber + Elapsed / Quality Badge / Remaining
+            PlaybackScrubber(
+                trackId = track.id,
+                fallbackDurationMs = playback.durationMs,
+                isPlaying = playback.isPlaying,
+                isBuffering = playback.isBuffering,
+                isExtracting = playback.isExtracting,
+                progressFlow = progressFlow,
+                onSeek = onSeek,
+                showQualityBadge = showQualityBadge,
+                qualityBadge = playback.qualityBadge,
+                isPlayingOffline = playback.isPlayingOffline
+            )
 
             Spacer(modifier = Modifier.height(8.dp))
 

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -77,7 +78,8 @@ fun NewScreen(
     onCancelDownload: (String) -> Unit = {},
     onRetryDownload: (String) -> Unit = {},
     onDeleteDownload: (String) -> Unit = {},
-    isPlaying: Boolean = true
+    isPlaying: Boolean = true,
+    onPlaySingleTrack: (Track, String) -> Unit = { t, src -> onPlayTracks(listOf(t), 0, src) }
 ) {
     val extras = LocalCadenceColors.current
     val ptrState = rememberPullToRefreshState()
@@ -145,11 +147,13 @@ fun NewScreen(
                         contentPadding = PaddingValues(horizontal = 20.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        itemsIndexed(feed.featuredBanners, key = { _, t -> "hero_${t.id}" }) { idx, track ->
+                        itemsIndexed(feed.featuredBanners, key = { _, t -> "hero_${t.id}" }) { _, track ->
                             Column(
                                 modifier = Modifier
                                     .width(300.dp)
-                                    .clickable { onPlayTracks(feed.featuredBanners, idx, "new_featured") }
+                                    .wrapContentHeight()
+                                    .clickable { onPlaySingleTrack(track, "new_featured") }
+                                    .padding(bottom = 4.dp)
                             ) {
                                 Text(
                                     text = track.title,
@@ -201,7 +205,7 @@ fun NewScreen(
                                             track = track,
                                             isCurrent = track.id == currentTrackId,
                                             isFavorite = track.id in favoriteIds,
-                                            onClick = { onPlayTracks(feed.latestSongs, colIdx * 3 + rowIdx, "new_latest") },
+                                            onClick = { onPlaySingleTrack(track, "new_latest") },
                                             onPlayNext = { onPlayNext(track) },
                                             onAddToQueue = { onAddToQueue(track) },
                                             onToggleFavorite = { onToggleFavorite(track) },
@@ -286,7 +290,7 @@ fun NewScreen(
                         isCurrent = track.id == currentTrackId,
                         isFavorite = track.id in favoriteIds,
                         leadingIndex = idx + 1,
-                        onClick = { onPlayTracks(feed.topCharts, idx, "new_charts") },
+                        onClick = { onPlaySingleTrack(track, "new_charts") },
                         onPlayNext = { onPlayNext(track) },
                         onAddToQueue = { onAddToQueue(track) },
                         onToggleFavorite = { onToggleFavorite(track) },

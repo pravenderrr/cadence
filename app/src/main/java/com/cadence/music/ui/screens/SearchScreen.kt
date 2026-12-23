@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -121,7 +122,8 @@ fun SearchScreen(
     onLoadMore: () -> Unit = {},
     clearFocusTick: Int = 0,
     isPlaying: Boolean = true,
-    contentSourceMode: com.cadence.music.data.model.ContentSourceMode = com.cadence.music.data.model.ContentSourceMode.OFFICIAL_MUSIC_ONLY
+    contentSourceMode: com.cadence.music.data.model.ContentSourceMode = com.cadence.music.data.model.ContentSourceMode.OFFICIAL_MUSIC_ONLY,
+    onPlaySingleTrack: (Track, String) -> Unit = { t, src -> onPlayTracks(listOf(t), 0, src) }
 ) {
     val extras = LocalCadenceColors.current
     val focusManager = LocalFocusManager.current
@@ -532,7 +534,7 @@ fun SearchScreen(
                             track = track,
                             isCurrent = track.id == currentTrackId,
                             isFavorite = track.id in favoriteIds,
-                            onClick = { onPlayTracks(results.songs, idx, "search") },
+                            onClick = { onPlaySingleTrack(track, "search") },
                             onPlayNext = { onPlayNext(track) },
                             onAddToQueue = { onAddToQueue(track) },
                             onToggleFavorite = { onToggleFavorite(track) },
@@ -563,7 +565,7 @@ fun SearchScreen(
                             track = track,
                             isCurrent = track.id == currentTrackId,
                             isFavorite = track.id in favoriteIds,
-                            onClick = { onPlayTracks(results.videos, idx, "search_videos") },
+                            onClick = { onPlaySingleTrack(track, "search_videos") },
                             onPlayNext = { onPlayNext(track) },
                             onAddToQueue = { onAddToQueue(track) },
                             onToggleFavorite = { onToggleFavorite(track) },
@@ -599,7 +601,8 @@ fun SearchScreen(
                                 contentDescription = artist.name,
                                 modifier = Modifier.size(54.dp),
                                 shape = CircleShape,
-                                iconSize = 24.dp
+                                iconSize = 24.dp,
+                                kind = com.cadence.music.util.ArtworkKind.AVATAR
                             )
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
@@ -677,8 +680,9 @@ private fun PlaylistSearchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 64.dp)
             .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 8.dp),
+            .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         ArtworkImage(
@@ -693,7 +697,7 @@ private fun PlaylistSearchRow(
                 text = item.title,
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onBackground,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
             Text(item.subtitle, style = MaterialTheme.typography.bodyMedium, color = extras.secondaryText, maxLines = 1, overflow = TextOverflow.Ellipsis)

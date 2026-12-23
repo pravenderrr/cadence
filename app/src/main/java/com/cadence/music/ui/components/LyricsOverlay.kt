@@ -44,8 +44,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cadence.music.data.model.LyricsResult
+import com.cadence.music.player.PlaybackProgress
 import com.cadence.music.ui.theme.MotionTokens
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun LyricsOverlay(
@@ -53,7 +56,9 @@ fun LyricsOverlay(
     isLoading: Boolean,
     positionMs: Long,
     onSeek: (Long) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    trackId: String? = null,
+    progressFlow: StateFlow<PlaybackProgress>? = null
 ) {
     Box(
         modifier = modifier.fillMaxSize(),
@@ -79,10 +84,16 @@ fun LyricsOverlay(
             }
 
             lyrics is LyricsResult.Synced -> {
+                val effectivePositionMs = if (progressFlow != null) {
+                    val snap by progressFlow.collectAsStateWithLifecycle()
+                    if (trackId == null || snap.trackId == trackId) snap.positionMs else 0L
+                } else {
+                    positionMs
+                }
                 val listState = rememberLazyListState()
-                val activeIndex by remember(lyrics.lines, positionMs) {
+                val activeIndex by remember(lyrics.lines, effectivePositionMs) {
                     derivedStateOf {
-                        val idx = lyrics.lines.indexOfLast { it.timeMs <= positionMs + 150L }
+                        val idx = lyrics.lines.indexOfLast { it.timeMs <= effectivePositionMs + 150L }
                         idx.coerceAtLeast(0)
                     }
                 }

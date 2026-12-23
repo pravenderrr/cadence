@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -144,16 +145,35 @@ fun QueueOverlay(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = when {
-                            playback.playbackScope == PlaybackScope.ALBUM -> "End of album."
-                            playback.playbackScope == PlaybackScope.PLAYLIST -> "End of playlist."
-                            playback.autoplayEnabled -> "Autoplay will add similar songs shortly."
-                            else -> "Your queue is clear."
-                        },
-                        color = Color.White.copy(alpha = 0.65f),
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+                    if (playback.isLoadingUpNext) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.testTag("queue_loading_radio")
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White
+                            )
+                            Text(
+                                text = "Building Up Next radio…",
+                                color = Color.White.copy(alpha = 0.78f),
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = when {
+                                playback.playbackScope == PlaybackScope.ALBUM -> "End of album."
+                                playback.playbackScope == PlaybackScope.PLAYLIST -> "End of playlist."
+                                playback.autoplayEnabled -> "Autoplay will add similar songs shortly."
+                                else -> "Your queue is clear."
+                            },
+                            color = Color.White.copy(alpha = 0.65f),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
                 }
             } else {
                 LazyColumn(
@@ -161,6 +181,29 @@ fun QueueOverlay(
                     contentPadding = PaddingValues(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    if (playback.isLoadingUpNext) {
+                        item(key = "queue_radio_loading_header", contentType = "loading_header") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp, horizontal = 4.dp)
+                                    .testTag("queue_loading_radio_inline"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 1.8.dp,
+                                    color = Color.White.copy(alpha = 0.85f)
+                                )
+                                Text(
+                                    text = "Updating Up Next radio…",
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
+                    }
                     itemsIndexed(
                         items = upcoming,
                         key = { _, pair -> "${pair.first}_${pair.second.id}" },

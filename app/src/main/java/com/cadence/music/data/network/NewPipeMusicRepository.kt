@@ -12,6 +12,8 @@ import com.cadence.music.data.model.RadioStation
 import com.cadence.music.data.model.SearchFilter
 import com.cadence.music.data.model.SearchResultsState
 import com.cadence.music.data.model.Track
+import com.cadence.music.util.ArtworkKind
+import com.cadence.music.util.ArtworkUrlResolver
 import com.cadence.music.util.MusicContentFilter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -505,10 +507,49 @@ class NewPipeMusicRepository(
                 extractedAtMs = now,
                 relatedTracks = related,
                 uploaderUrl = info.uploaderUrl.orEmpty(),
-                artworkUrl = pickBestThumbnail(info.thumbnails).ifBlank { track.artworkUrl }
+                artworkUrl = ArtworkUrlResolver.pickBestUrl(info.thumbnails, ArtworkKind.SQUARE)
+                    .ifBlank { track.artworkUrl }
             )
             streamCache[track.id] = extracted
             extracted
+        }
+    }
+
+    /**
+     * Fetches NewPipe `StreamInfo.relatedItems` directly for single-track algorithmic radio,
+     * applying [MusicContentFilter] and falling back silently to `music_songs` if
+     * [ContentSourceMode.OFFICIAL_MUSIC_ONLY] yields only video results.
+     */
+    suspend fun fetchRelatedTracksDirect(
+        track: Track,
+        mode: ContentSourceMode = contentSourceMode
+    ): List<Track> = withContext(Dispatchers.IO) {
+        val fresh = runCatching {
+            val info = StreamInfo.getInfo(service, track.youtubeUrl)
+            info.relatedItems
+                .filterIsInstance<StreamInfoItem>()
+                .filter {
+                    MusicContentFilter.isAllowedStreamItem(
+                        item = it,
+                        mode = mode,
+                        enforceAutoplayDurationCap = true,
+                        fromMusicSongsEndpoint = false
+                    )
+                }
+                .map { it.toTrack() }
+                .filter { it.id.isNotBlank() && it.id != track.id }
+                .distinctBy { it.id }
+        }.getOrDefault(emptyList())
+
+        if (fresh.isNotEmpty()) {
+            fresh
+        } else if (mode == ContentSourceMode.OFFICIAL_MUSIC_ONLY) {
+            resolveOfficialAudioFallback(track)
+        } else {
+            streamCache[track.id]?.relatedTracks
+                ?.filter { it.id != track.id }
+                ?.distinctBy { it.id }
+                .orEmpty()
         }
     }
 
@@ -689,7 +730,10 @@ class NewPipeMusicRepository(
                         }.orEmpty()
 
                         val resolvedArtist = artist.copy(
-                            avatarUrl = pickBestThumbnail(channel.avatars).ifBlank { artist.avatarUrl },
+                            avatarUrl = ArtworkUrlResolver.pickBestUrl(channel.avatars, ArtworkKind.AVATAR)
+                                .ifBlank { ArtworkUrlResolver.upgrade(artist.avatarUrl, ArtworkKind.AVATAR) },
+                            bannerUrl = ArtworkUrlResolver.pickBestUrl(channel.banners, ArtworkKind.BANNER)
+                                .ifBlank { ArtworkUrlResolver.upgrade(artist.bannerUrl, ArtworkKind.BANNER) },
                             description = channel.description.orEmpty().ifBlank { artist.description },
                             subscriberText = if (channel.subscriberCount > 0) {
                                 formatCount(channel.subscriberCount) + " subscribers"
@@ -840,7 +884,7 @@ class NewPipeMusicRepository(
             id = id,
             title = name.orEmpty().trim(),
             artist = uploaderName.orEmpty().trim().ifBlank { "Unknown Artist" },
-            artworkUrl = pickBestThumbnail(thumbnails),
+            artworkUrl = ArtworkUrlResolver.pickBestUrl(thumbnails, ArtworkKind.SQUARE),
             durationMs = (duration.coerceAtLeast(0L)) * 1000L,
             streamPageUrl = url.orEmpty(),
             viewCount = viewCount,
@@ -855,7 +899,7 @@ class NewPipeMusicRepository(
             append(uploaderName.orEmpty().ifBlank { kind })
             if (streamCount > 0) append(" · $streamCount songs")
         },
-        artworkUrl = pickBestThumbnail(thumbnails),
+        artworkUrl = ArtworkUrlResolver.pickBestUrl(thumbnails, ArtworkKind.SQUARE),
         url = url.orEmpty(),
         trackCount = streamCount.toInt().coerceAtLeast(0),
         isAlbum = kind.equals("Album", ignoreCase = true)
@@ -864,20 +908,11 @@ class NewPipeMusicRepository(
     private fun ChannelInfoItem.toArtistSummary(): ArtistSummary = ArtistSummary(
         id = url.orEmpty().hashCode().toString(),
         name = name.orEmpty(),
-        avatarUrl = pickBestThumbnail(thumbnails),
+        avatarUrl = ArtworkUrlResolver.pickBestUrl(thumbnails, ArtworkKind.AVATAR),
         channelUrl = url.orEmpty(),
         subscriberText = if (subscriberCount > 0) "${formatCount(subscriberCount)} subscribers" else "",
         description = description.orEmpty()
     )
-
-    private fun pickBestThumbnail(images: List<Image>?): String {
-        if (images.isNullOrEmpty()) return ""
-        return images
-            .filter { it.url.isNotBlank() }
-            .maxByOrNull { it.width * it.height }
-            ?.url
-            ?: images.lastOrNull()?.url.orEmpty()
-    }
 
     private fun extractVideoId(url: String?): String {
         if (url.isNullOrBlank()) return ""

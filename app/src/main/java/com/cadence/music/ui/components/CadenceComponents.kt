@@ -98,33 +98,28 @@ import com.cadence.music.ui.theme.LocalCadenceColors
 import com.cadence.music.ui.theme.MotionTokens
 import com.cadence.music.ui.theme.applePressScale
 import com.cadence.music.ui.theme.rememberIsAppResumed
-import com.cadence.music.util.ArtworkUrlHelper
+import com.cadence.music.util.ArtworkKind
+import com.cadence.music.util.ArtworkUrlResolver
 import java.io.File
 
 @Composable
-fun ArtworkImage(
+fun CadenceArtworkImage(
     url: String,
     contentDescription: String?,
     modifier: Modifier = Modifier,
     shape: Shape = RoundedCornerShape(10.dp),
     iconSize: Dp = 24.dp,
-    preferHighRes: Boolean = false,
-    targetSizePx: Int? = null
+    kind: ArtworkKind = ArtworkKind.SQUARE,
+    targetSizePx: Int? = null,
+    contentScale: ContentScale = ContentScale.Crop
 ) {
     val extras = LocalCadenceColors.current
     val context = LocalContext.current
-    val isLocalPath = remember(url) {
-        url.startsWith("/") || url.startsWith("file://", ignoreCase = true)
+    val isLocalPath = remember(url) { ArtworkUrlResolver.isLocalPath(url) }
+    val candidates = remember(url, kind, isLocalPath) {
+        ArtworkUrlResolver.buildFallbackUrls(url, kind)
     }
-    val candidates = remember(url, preferHighRes, isLocalPath) {
-        when {
-            url.isBlank() -> emptyList()
-            isLocalPath -> listOf(url)
-            preferHighRes -> ArtworkUrlHelper.candidates(url)
-            else -> listOf(url)
-        }
-    }
-    var attemptIndex by remember(url, preferHighRes) { mutableIntStateOf(0) }
+    var attemptIndex by remember(url, kind) { mutableIntStateOf(0) }
     val activeUrl = candidates.getOrNull(attemptIndex).orEmpty()
     val model: Any? = remember(activeUrl, isLocalPath, targetSizePx) {
         val rawData: Any? = when {
@@ -160,7 +155,7 @@ fun ArtworkImage(
             AsyncImage(
                 model = model,
                 contentDescription = contentDescription,
-                contentScale = ContentScale.Crop,
+                contentScale = contentScale,
                 onError = {
                     if (attemptIndex < candidates.lastIndex) {
                         attemptIndex += 1
@@ -173,17 +168,39 @@ fun ArtworkImage(
 }
 
 @Composable
-fun PlaylistCollageArtwork(
-    previewUrls: List<String>,
-    fallbackCoverUrl: String,
-    coverTheme: PlaylistWallTheme,
+fun ArtworkImage(
+    url: String,
+    contentDescription: String?,
+    modifier: Modifier = Modifier,
+    shape: Shape = RoundedCornerShape(10.dp),
+    iconSize: Dp = 24.dp,
+    @Suppress("UNUSED_PARAMETER") preferHighRes: Boolean = true,
+    targetSizePx: Int? = null,
+    kind: ArtworkKind = ArtworkKind.SQUARE
+) {
+    CadenceArtworkImage(
+        url = url,
+        contentDescription = contentDescription,
+        modifier = modifier,
+        shape = shape,
+        iconSize = iconSize,
+        kind = kind,
+        targetSizePx = targetSizePx
+    )
+}
+
+@Composable
+fun SinglePlaylistCover(
+    coverUrl: String,
+    firstTrackArtworkUrl: String = "",
+    coverTheme: PlaylistWallTheme = PlaylistWallTheme.AUTO,
     contentDescription: String?,
     modifier: Modifier = Modifier,
     shape: Shape = RoundedCornerShape(16.dp),
     iconSize: Dp = 44.dp
 ) {
-    val distinctUrls = remember(previewUrls, fallbackCoverUrl) {
-        (previewUrls + fallbackCoverUrl).filter { it.isNotBlank() }.distinct()
+    val resolvedUrl = remember(coverUrl, firstTrackArtworkUrl) {
+        coverUrl.ifBlank { firstTrackArtworkUrl }
     }
     Box(
         modifier = modifier
@@ -195,65 +212,22 @@ fun PlaylistCollageArtwork(
             ),
         contentAlignment = Alignment.Center
     ) {
-        when {
-            distinctUrls.size >= 4 -> {
-                Column(modifier = Modifier.matchParentSize()) {
-                    Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        ArtworkImage(
-                            url = distinctUrls[0],
-                            contentDescription = contentDescription,
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                            shape = RoundedCornerShape(0.dp),
-                            iconSize = 20.dp,
-                            preferHighRes = true
-                        )
-                        ArtworkImage(
-                            url = distinctUrls[1],
-                            contentDescription = null,
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                            shape = RoundedCornerShape(0.dp),
-                            iconSize = 20.dp,
-                            preferHighRes = true
-                        )
-                    }
-                    Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        ArtworkImage(
-                            url = distinctUrls[2],
-                            contentDescription = null,
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                            shape = RoundedCornerShape(0.dp),
-                            iconSize = 20.dp,
-                            preferHighRes = true
-                        )
-                        ArtworkImage(
-                            url = distinctUrls[3],
-                            contentDescription = null,
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                            shape = RoundedCornerShape(0.dp),
-                            iconSize = 20.dp,
-                            preferHighRes = true
-                        )
-                    }
-                }
-            }
-            distinctUrls.isNotEmpty() -> {
-                ArtworkImage(
-                    url = distinctUrls.first(),
-                    contentDescription = contentDescription,
-                    modifier = Modifier.matchParentSize(),
-                    shape = shape,
-                    iconSize = iconSize,
-                    preferHighRes = true
-                )
-            }
-            else -> {
-                Icon(
-                    imageVector = Icons.Rounded.MusicNote,
-                    contentDescription = contentDescription,
-                    tint = Color.White.copy(alpha = 0.72f),
-                    modifier = Modifier.size(iconSize)
-                )
-            }
+        if (resolvedUrl.isNotBlank()) {
+            CadenceArtworkImage(
+                url = resolvedUrl,
+                contentDescription = contentDescription,
+                modifier = Modifier.matchParentSize(),
+                shape = shape,
+                iconSize = iconSize,
+                kind = ArtworkKind.SQUARE
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Rounded.MusicNote,
+                contentDescription = contentDescription,
+                tint = Color.White.copy(alpha = 0.72f),
+                modifier = Modifier.size(iconSize)
+            )
         }
     }
 }

@@ -18,6 +18,7 @@ import com.cadence.music.data.local.UserPreferences
 import com.cadence.music.data.model.ArtistDetailState
 import com.cadence.music.data.model.ArtistSummary
 import com.cadence.music.data.model.AudioQualityPreset
+import com.cadence.music.data.model.CollectionViewMode
 import com.cadence.music.data.model.ContentSourceMode
 import com.cadence.music.data.model.DownloadStatus
 import com.cadence.music.data.model.HomeFeed
@@ -32,6 +33,7 @@ import com.cadence.music.data.model.RadioStation
 import com.cadence.music.data.model.SearchFilter
 import com.cadence.music.data.model.SearchResultsState
 import com.cadence.music.data.model.Track
+import com.cadence.music.player.PlaybackProgress
 import com.cadence.music.player.PlaybackUiState
 import com.cadence.music.util.AudioFormatHelper
 import com.cadence.music.util.LocalAudioStorage
@@ -90,6 +92,7 @@ class MainViewModel(
     )
 
     val playback: StateFlow<PlaybackUiState> = playerController.state
+    val playbackProgress: StateFlow<PlaybackProgress> = playerController.playbackProgress
     val isOnline: StateFlow<Boolean> = networkMonitor.isOnline
 
     // Optimistic favorite toggle overrides for instant tactile feedback before Room emits.
@@ -366,6 +369,17 @@ class MainViewModel(
     fun toggleDarkMode() {
         viewModelScope.launch {
             prefsManager.setDarkMode(!userPrefs.value.isDarkMode)
+        }
+    }
+
+    fun toggleCollectionViewMode() {
+        viewModelScope.launch {
+            val next = if (userPrefs.value.collectionViewMode == CollectionViewMode.GRID) {
+                CollectionViewMode.LIST
+            } else {
+                CollectionViewMode.GRID
+            }
+            prefsManager.setCollectionViewMode(next)
         }
     }
 

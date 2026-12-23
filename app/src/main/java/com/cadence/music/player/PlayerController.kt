@@ -6,6 +6,7 @@ import android.content.Intent
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
@@ -45,6 +46,15 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
+import kotlin.math.abs
+
+data class PlaybackProgress(
+    val trackId: String? = null,
+    val positionMs: Long = 0L,
+    val bufferedPositionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val positionTimestampMs: Long = 0L
+)
 
 data class PlaybackUiState(
     val currentTrack: Track? = null,
@@ -67,7 +77,8 @@ data class PlaybackUiState(
     val lyrics: LyricsResult = LyricsResult.Unavailable(),
     val isLoadingLyrics: Boolean = false,
     val volumeFraction: Float = 0.75f,
-    val currentOutputName: String = "Speaker"
+    val currentOutputName: String = "Speaker",
+    val isLoadingUpNext: Boolean = false
 ) {
     val isScopedPlayback: Boolean
         get() = playbackScope.isCollectionScoped
@@ -99,12 +110,19 @@ class PlayerController(
     private var lyricsJob: Job? = null
     private var autoplayJob: Job? = null
     private var mixSeedJob: Job? = null
+    private var radioFetchJob: Job? = null
     private var fadeJob: Job? = null
     private var sleepTimerJob: Job? = null
 
     private var reExtractAttempts = 0
+    private var radioSessionToken = 0L
     private var accumulatedListenMs = 0L
     private var lastTickTimeMs = 0L
+    private var lastKnownPositionMs = 0L
+    private var pendingSeekTargetMs: Long? = null
+    private var pendingSeekSetAtMs: Long = 0L
+    @Volatile
+    private var isNowPlayingVisible: Boolean = false
     private var currentSourceTag = "manual"
     private var activeMixSeedId: String? = null
     private var activeMixHasMore: Boolean = false
@@ -123,6 +141,17 @@ class PlayerController(
         )
     )
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
+
+    private val _playbackProgress = MutableStateFlow(PlaybackProgress())
+    val playbackProgress: StateFlow<PlaybackProgress> = _playbackProgress.asStateFlow()
+
+    fun setNowPlayingVisible(visible: Boolean) {
+        isNowPlayingVisible = visible
+        if (visible) {
+            // Wake immediately with an accurate snapshot when NowPlaying opens.
+            pushGuardedProgressSnapshot()
+        }
+    }
 
     init {
         connectToService()
@@ -170,7 +199,7 @@ class PlayerController(
                 val track = s.currentTrack
                 if (track != null && !s.isPlayingOffline && s.errorMessage != null && networkMonitor.isOnline.value) {
                     reExtractAttempts = 0
-                    playTrackInternal(track, forceRefresh = true, startPositionMs = s.positionMs)
+                    playTrackInternal(track, forceRefresh = true, startPositionMs = lastKnownPositionMs)
                 }
             }
         }
@@ -195,6 +224,25 @@ class PlayerController(
     }
 
     private val playerListener = object : Player.Listener {
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            val activeTrack = _state.value.currentTrack ?: return
+            if (mediaItem?.mediaId == activeTrack.id) {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val controller = mediaController
+                val dur = controller?.duration?.takeIf { it > 0L } ?: activeTrack.durationMs.coerceAtLeast(0L)
+                val targetPos = pendingSeekTargetMs ?: 0L
+                _playbackProgress.update {
+                    it.copy(
+                        trackId = activeTrack.id,
+                        positionMs = targetPos,
+                        bufferedPositionMs = 0L,
+                        durationMs = dur,
+                        positionTimestampMs = nowElapsed
+                    )
+                }
+            }
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (isPlaying) {
                 lastTickTimeMs = System.currentTimeMillis()
@@ -207,6 +255,7 @@ class PlayerController(
                     currentOutputName = detectOutputDeviceName()
                 )
             }
+            pushGuardedProgressSnapshot()
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -215,8 +264,36 @@ class PlayerController(
             if (playbackState == Player.STATE_READY) {
                 reExtractAttempts = 0
                 val controller = mediaController ?: return
-                val dur = controller.duration.takeIf { it > 0 } ?: _state.value.durationMs
-                _state.update { it.copy(durationMs = dur, isExtracting = false, errorMessage = null) }
+                val activeTrack = _state.value.currentTrack ?: return
+                if (controller.currentMediaItem?.mediaId == activeTrack.id) {
+                    val dur = controller.duration.takeIf { it > 0 } ?: _state.value.durationMs
+                    val pos = controller.currentPosition.coerceAtLeast(0L)
+                    val buffered = controller.bufferedPosition.coerceAtLeast(pos)
+                    val pending = pendingSeekTargetMs
+                    val resolvedPos = if (pending != null && abs(pos - pending) >= 1_500L &&
+                        SystemClock.elapsedRealtime() - pendingSeekSetAtMs < 2_000L
+                    ) {
+                        pending
+                    } else {
+                        pendingSeekTargetMs = null
+                        pos
+                    }
+                    lastKnownPositionMs = resolvedPos
+                    _state.update {
+                        it.copy(
+                            durationMs = dur,
+                            isExtracting = false,
+                            errorMessage = null
+                        )
+                    }
+                    _playbackProgress.value = PlaybackProgress(
+                        trackId = activeTrack.id,
+                        positionMs = resolvedPos,
+                        bufferedPositionMs = buffered,
+                        durationMs = dur,
+                        positionTimestampMs = SystemClock.elapsedRealtime()
+                    )
+                }
             } else if (playbackState == Player.STATE_ENDED) {
                 handleTrackEnded()
             }
@@ -229,7 +306,10 @@ class PlayerController(
                 error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
 
             val track = _state.value.currentTrack
-            val resumePos = mediaController?.currentPosition ?: _state.value.positionMs
+            val resumePos = mediaController
+                ?.takeIf { it.currentMediaItem?.mediaId == track?.id }
+                ?.currentPosition
+                ?: lastKnownPositionMs
 
             if (isExpiredUrl && track != null && !_state.value.isPlayingOffline &&
                 reExtractAttempts < AppConfig.MAX_RETRY_REEXTRACTIONS
@@ -259,14 +339,83 @@ class PlayerController(
     }
 
     private fun syncFromPlayer(controller: Player) {
+        val activeTrack = _state.value.currentTrack
+        val matchesActive = activeTrack != null && controller.currentMediaItem?.mediaId == activeTrack.id
+        val pos = if (matchesActive) controller.currentPosition.coerceAtLeast(0L) else lastKnownPositionMs
+        val dur = if (matchesActive) controller.duration.takeIf { d -> d > 0 } ?: _state.value.durationMs else _state.value.durationMs
         _state.update {
             it.copy(
                 isPlaying = controller.isPlaying,
                 isBuffering = controller.playbackState == Player.STATE_BUFFERING,
-                positionMs = controller.currentPosition.coerceAtLeast(0L),
-                durationMs = controller.duration.takeIf { d -> d > 0 } ?: it.durationMs
+                durationMs = dur
             )
         }
+        if (matchesActive) {
+            lastKnownPositionMs = pos
+            _playbackProgress.value = PlaybackProgress(
+                trackId = activeTrack!!.id,
+                positionMs = pos,
+                bufferedPositionMs = controller.bufferedPosition.coerceAtLeast(pos),
+                durationMs = dur,
+                positionTimestampMs = SystemClock.elapsedRealtime()
+            )
+        }
+    }
+
+    private fun resetProgressForTrack(track: Track) {
+        pendingSeekTargetMs = null
+        pendingSeekSetAtMs = 0L
+        lastKnownPositionMs = 0L
+        accumulatedListenMs = 0L
+        _playbackProgress.value = PlaybackProgress(
+            trackId = track.id,
+            positionMs = 0L,
+            bufferedPositionMs = 0L,
+            durationMs = track.durationMs.coerceAtLeast(0L),
+            positionTimestampMs = SystemClock.elapsedRealtime()
+        )
+    }
+
+    private fun pushGuardedProgressSnapshot() {
+        val controller = mediaController ?: return
+        val activeTrack = _state.value.currentTrack ?: return
+        if (controller.currentMediaItem?.mediaId != activeTrack.id) return
+
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val buffered = controller.bufferedPosition.coerceAtLeast(0L)
+        val dur = controller.duration.takeIf { it > 0L } ?: _playbackProgress.value.durationMs.coerceAtLeast(activeTrack.durationMs.coerceAtLeast(0L))
+
+        // While buffering, update only the subtle buffered indicator without disturbing 0:00 or optimistic seek.
+        if (controller.playbackState == Player.STATE_BUFFERING) {
+            _playbackProgress.update { cur ->
+                if (cur.trackId == activeTrack.id && (cur.bufferedPositionMs != buffered || cur.durationMs != dur)) {
+                    cur.copy(bufferedPositionMs = buffered, durationMs = dur)
+                } else cur
+            }
+            return
+        }
+
+        val rawPos = controller.currentPosition.coerceAtLeast(0L)
+        val pending = pendingSeekTargetMs
+        val effectivePos = if (pending != null) {
+            if (abs(rawPos - pending) < 1_500L || nowElapsed - pendingSeekSetAtMs > 2_000L) {
+                pendingSeekTargetMs = null
+                rawPos
+            } else {
+                pending
+            }
+        } else {
+            rawPos
+        }
+
+        lastKnownPositionMs = effectivePos
+        _playbackProgress.value = PlaybackProgress(
+            trackId = activeTrack.id,
+            positionMs = effectivePos,
+            bufferedPositionMs = buffered.coerceAtLeast(effectivePos),
+            durationMs = dur,
+            positionTimestampMs = nowElapsed
+        )
     }
 
     private fun startProgressTicker() {
@@ -274,10 +423,9 @@ class PlayerController(
         progressJob = scope.launch {
             while (isActive) {
                 val controller = mediaController
-                if (controller != null && _state.value.currentTrack != null) {
-                    val pos = controller.currentPosition.coerceAtLeast(0L)
-                    val dur = controller.duration.takeIf { it > 0 } ?: _state.value.durationMs
-                    if (controller.isPlaying) {
+                val activeTrack = _state.value.currentTrack
+                if (controller != null && activeTrack != null) {
+                    if (controller.isPlaying && controller.currentMediaItem?.mediaId == activeTrack.id) {
                         val now = System.currentTimeMillis()
                         if (lastTickTimeMs > 0L) {
                             val delta = (now - lastTickTimeMs).coerceIn(0L, 1_500L)
@@ -285,13 +433,10 @@ class PlayerController(
                         }
                         lastTickTimeMs = now
                     }
-                    _state.update {
-                        if (it.positionMs != pos || it.durationMs != dur) {
-                            it.copy(positionMs = pos, durationMs = dur)
-                        } else it
-                    }
+                    pushGuardedProgressSnapshot()
                 }
-                delay(400L)
+                val intervalMs = if (isNowPlayingVisible && controller?.isPlaying == true) 120L else 400L
+                delay(intervalMs)
             }
         }
     }
@@ -332,20 +477,25 @@ class PlayerController(
         scope: PlaybackScope = inferScopeFromSource(source)
     ) {
         if (tracks.isEmpty()) return
+        radioSessionToken += 1L
+        radioFetchJob?.cancel()
+        radioFetchJob = null
         val safeIndex = startIndex.coerceIn(tracks.indices)
         commitCurrentSession()
         currentSourceTag = source
         val selected = tracks[safeIndex]
+        resetProgressForTrack(selected)
         _state.update {
             it.copy(
                 queue = tracks,
                 currentIndex = safeIndex,
                 currentTrack = selected,
                 positionMs = 0L,
-                durationMs = selected.durationMs,
+                durationMs = selected.durationMs.coerceAtLeast(0L),
                 errorMessage = null,
                 qualityBadge = "",
-                playbackScope = scope
+                playbackScope = scope,
+                isLoadingUpNext = false
             )
         }
         reExtractAttempts = 0
@@ -371,8 +521,102 @@ class PlayerController(
         queuePreloader.preloadNext(tracks, safeIndex)
     }
 
+    /**
+     * Starts a single track immediately in [PlaybackScope.GENERAL_FEED], clears stale Up Next
+     * entries, cancels any prior in-flight radio job, and asynchronously builds an algorithmic
+     * Up Next radio queue from NewPipe `relatedItems` -> [MusicContentFilter] -> [RecommendationEngine]
+     * guarded by a monotonic [radioSessionToken].
+     */
     fun playSingleTrack(track: Track, source: String = "search") {
-        playTracks(listOf(track), startIndex = 0, source = source, scope = PlaybackScope.GENERAL_FEED)
+        val token = ++radioSessionToken
+        radioFetchJob?.cancel()
+        mixSeedJob?.cancel()
+        autoplayJob?.cancel()
+        commitCurrentSession()
+        currentSourceTag = source
+        activeMixSeedId = track.id
+        activeMixHasMore = false
+        activeMixTracks.clear()
+        activeMixFallbackRelated.clear()
+
+        val online = networkMonitor.isOnline.value
+        resetProgressForTrack(track)
+        _state.update {
+            it.copy(
+                queue = listOf(track),
+                currentIndex = 0,
+                currentTrack = track,
+                positionMs = 0L,
+                durationMs = track.durationMs.coerceAtLeast(0L),
+                errorMessage = null,
+                qualityBadge = "",
+                playbackScope = PlaybackScope.GENERAL_FEED,
+                isLoadingUpNext = online
+            )
+        }
+        reExtractAttempts = 0
+        syncFavoriteStatusFor(track)
+        playTrackInternal(track, forceRefresh = false, startPositionMs = 0L, withCrossfade = crossfadeSeconds > 0)
+        fetchLyricsFor(track)
+        queuePreloader.preloadNext(listOf(track), 0)
+
+        if (!online) return
+
+        radioFetchJob = scope.launch {
+            try {
+                val prefs = preferencesManager.preferences.first()
+                val mode = prefs.contentSourceMode
+                musicRepository.contentSourceMode = mode
+
+                val rawRelated = musicRepository.fetchRelatedTracksDirect(track, mode)
+                val filtered = MusicContentFilter.filterAndRankTracks(
+                    rawRelated,
+                    mode = mode,
+                    enforceAutoplayDurationCap = true
+                )
+                val ranked = recommendationEngine.filterLiveMixTracks(
+                    mixTracks = filtered,
+                    excludeIds = setOf(track.id),
+                    cooldownHours = prefs.cooldownHours,
+                    limit = 15
+                )
+
+                // Safeguard: discard stale completions if the user rapidly tapped another track.
+                if (token != radioSessionToken || _state.value.playbackScope != PlaybackScope.GENERAL_FEED) {
+                    return@launch
+                }
+
+                if (ranked.isNotEmpty()) {
+                    activeMixFallbackRelated.clear()
+                    activeMixFallbackRelated.addAll(filtered)
+                    launch { recommendationEngine.ingestCandidates(track, filtered) }
+
+                    var updatedQueue: List<Track> = emptyList()
+                    var updatedIndex = 0
+                    _state.update { s ->
+                        val existingIds = s.queue.map { it.id }.toSet()
+                        val uniqueToAdd = ranked.filter { it.id !in existingIds }
+                        updatedQueue = s.queue + uniqueToAdd
+                        updatedIndex = s.currentIndex
+                        s.copy(queue = updatedQueue, isLoadingUpNext = false)
+                    }
+                    queuePreloader.preloadNext(updatedQueue, updatedIndex)
+                } else {
+                    _state.update { it.copy(isLoadingUpNext = false) }
+                    resetLiveMixSeed(track)
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                // Intentionally cancelled by a newer tap.
+            } catch (_: Throwable) {
+                if (token == radioSessionToken) {
+                    _state.update { it.copy(isLoadingUpNext = false) }
+                }
+            } finally {
+                if (token == radioSessionToken && _state.value.isLoadingUpNext) {
+                    _state.update { it.copy(isLoadingUpNext = false) }
+                }
+            }
+        }
     }
 
     fun enqueueNext(track: Track) {
@@ -433,12 +677,13 @@ class PlayerController(
         if (index !in q.indices) return
         commitCurrentSession()
         val track = q[index]
+        resetProgressForTrack(track)
         _state.update {
             it.copy(
                 currentIndex = index,
                 currentTrack = track,
                 positionMs = 0L,
-                durationMs = track.durationMs,
+                durationMs = track.durationMs.coerceAtLeast(0L),
                 errorMessage = null
             )
         }
@@ -524,6 +769,10 @@ class PlayerController(
                         errorMessage = null
                     )
                 }
+                _playbackProgress.update { cur ->
+                    if (cur.trackId == updatedTrack.id) cur.copy(durationMs = updatedTrack.durationMs.coerceAtLeast(0L))
+                    else cur
+                }
 
                 val metaBuilder = MediaMetadata.Builder()
                     .setTitle(updatedTrack.title)
@@ -587,6 +836,10 @@ class PlayerController(
                         isExtracting = false,
                         errorMessage = null
                     )
+                }
+                _playbackProgress.update { cur ->
+                    if (cur.trackId == updatedTrack.id) cur.copy(durationMs = updatedTrack.durationMs.coerceAtLeast(0L))
+                    else cur
                 }
 
                 val mediaItem = MediaItem.Builder()
@@ -890,7 +1143,7 @@ class PlayerController(
         if (controller == null) return
 
         if (_state.value.errorMessage != null) {
-            playTrackInternal(track, forceRefresh = true, startPositionMs = _state.value.positionMs)
+            playTrackInternal(track, forceRefresh = true, startPositionMs = lastKnownPositionMs)
             return
         }
 
@@ -898,7 +1151,7 @@ class PlayerController(
             controller.pause()
         } else {
             if (controller.mediaItemCount == 0) {
-                playTrackInternal(track, forceRefresh = false, startPositionMs = _state.value.positionMs)
+                playTrackInternal(track, forceRefresh = false, startPositionMs = lastKnownPositionMs)
             } else {
                 controller.play()
             }
@@ -906,9 +1159,25 @@ class PlayerController(
     }
 
     fun seekTo(positionMs: Long) {
-        val safePos = positionMs.coerceIn(0L, _state.value.durationMs.coerceAtLeast(1L))
+        val activeTrack = _state.value.currentTrack
+        val maxDur = _playbackProgress.value.durationMs
+            .takeIf { it > 0L }
+            ?: _state.value.durationMs.coerceAtLeast(1L)
+        val safePos = positionMs.coerceIn(0L, maxDur)
+        val nowElapsed = SystemClock.elapsedRealtime()
+        pendingSeekTargetMs = safePos
+        pendingSeekSetAtMs = nowElapsed
+        lastKnownPositionMs = safePos
+        // Optimistic update so the scrubber thumb never jumps backward while ExoPlayer seeks/buffers.
+        _playbackProgress.update { cur ->
+            cur.copy(
+                trackId = activeTrack?.id ?: cur.trackId,
+                positionMs = safePos,
+                durationMs = maxDur,
+                positionTimestampMs = nowElapsed
+            )
+        }
         mediaController?.seekTo(safePos)
-        _state.update { it.copy(positionMs = safePos) }
     }
 
     fun skipToNext() {
@@ -936,7 +1205,11 @@ class PlayerController(
     }
 
     fun skipToPrevious() {
-        val pos = mediaController?.currentPosition ?: _state.value.positionMs
+        val activeTrackId = _state.value.currentTrack?.id
+        val pos = mediaController
+            ?.takeIf { activeTrackId != null && it.currentMediaItem?.mediaId == activeTrackId }
+            ?.currentPosition
+            ?: lastKnownPositionMs
         if (pos > 3_500L) {
             seekTo(0L)
             return
@@ -975,7 +1248,7 @@ class PlayerController(
     fun retryCurrentTrack() {
         val track = _state.value.currentTrack ?: return
         reExtractAttempts = 0
-        playTrackInternal(track, forceRefresh = true, startPositionMs = _state.value.positionMs)
+        playTrackInternal(track, forceRefresh = true, startPositionMs = lastKnownPositionMs)
     }
 
     fun setVolumeFraction(fraction: Float) {
@@ -1059,6 +1332,7 @@ class PlayerController(
         lyricsJob?.cancel()
         autoplayJob?.cancel()
         mixSeedJob?.cancel()
+        radioFetchJob?.cancel()
         fadeJob?.cancel()
         sleepTimerJob?.cancel()
         queuePreloader.cancelAll()

@@ -32,6 +32,12 @@ object AppConfig {
     const val PALETTE_LRU_CACHE_SIZE = 48
     const val PALETTE_MAX_BITMAP_DIM = 128
 
+    // ── Artwork Resolution & Collection Layout Defaults ──
+    const val ARTWORK_SQUARE_TARGET_PX = 1080
+    const val ARTWORK_BANNER_TARGET_WIDTH_PX = 1440
+    const val ARTWORK_BANNER_TARGET_HEIGHT_PX = 600
+    const val DEFAULT_COLLECTION_VIEW_MODE_KEY = "GRID"
+
     // ── Audio Quality, Crossfade & Normalization Presets ──
     const val PREFER_OPUS = true
     const val DEFAULT_MAX_BITRATE_KBPS = 256

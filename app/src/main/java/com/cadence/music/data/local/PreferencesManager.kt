@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.cadence.music.config.AppConfig
 import com.cadence.music.data.model.AudioQualityPreset
+import com.cadence.music.data.model.CollectionViewMode
 import com.cadence.music.data.model.ContentSourceMode
 import com.cadence.music.util.LocalAudioStorage
 import kotlinx.coroutines.flow.Flow
@@ -36,7 +37,8 @@ data class UserPreferences(
     val autoFetchLyrics: Boolean = true,
     val cooldownHours: Int = 3,
     val downloadTreeUri: String = "",
-    val downloadLocationLabel: String = LocalAudioStorage.DEFAULT_LOCATION_LABEL
+    val downloadLocationLabel: String = LocalAudioStorage.DEFAULT_LOCATION_LABEL,
+    val collectionViewMode: CollectionViewMode = CollectionViewMode.fromKey(AppConfig.DEFAULT_COLLECTION_VIEW_MODE_KEY)
 )
 
 class PreferencesManager(private val context: Context) {
@@ -59,6 +61,7 @@ class PreferencesManager(private val context: Context) {
         val COOLDOWN_HOURS = intPreferencesKey("cooldown_hours")
         val DOWNLOAD_TREE_URI = stringPreferencesKey("download_tree_uri")
         val DOWNLOAD_LOCATION_LABEL = stringPreferencesKey("download_location_label")
+        val COLLECTION_VIEW_MODE = stringPreferencesKey("collection_view_mode")
     }
 
     val preferences: Flow<UserPreferences> = context.cadenceDataStore.data.map { prefs ->
@@ -90,7 +93,10 @@ class PreferencesManager(private val context: Context) {
             downloadTreeUri = prefs[Keys.DOWNLOAD_TREE_URI].orEmpty(),
             downloadLocationLabel = prefs[Keys.DOWNLOAD_LOCATION_LABEL]
                 ?.takeIf { it.isNotBlank() }
-                ?: LocalAudioStorage.DEFAULT_LOCATION_LABEL
+                ?: LocalAudioStorage.DEFAULT_LOCATION_LABEL,
+            collectionViewMode = CollectionViewMode.fromKey(
+                prefs[Keys.COLLECTION_VIEW_MODE] ?: AppConfig.DEFAULT_COLLECTION_VIEW_MODE_KEY
+            )
         )
     }
 
@@ -170,5 +176,9 @@ class PreferencesManager(private val context: Context) {
             it.remove(Keys.DOWNLOAD_TREE_URI)
             it.remove(Keys.DOWNLOAD_LOCATION_LABEL)
         }
+    }
+
+    suspend fun setCollectionViewMode(mode: CollectionViewMode) {
+        context.cadenceDataStore.edit { it[Keys.COLLECTION_VIEW_MODE] = mode.name }
     }
 }

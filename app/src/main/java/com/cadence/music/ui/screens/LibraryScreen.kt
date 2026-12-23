@@ -1,8 +1,14 @@
 package com.cadence.music.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,10 +19,16 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -32,6 +44,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
@@ -41,6 +54,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -70,8 +84,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -80,21 +97,24 @@ import com.cadence.music.data.local.PlayHistoryEntity
 import com.cadence.music.data.local.PlaylistEntity
 import com.cadence.music.data.local.SavedAlbumEntity
 import com.cadence.music.data.local.SavedArtistEntity
+import com.cadence.music.data.model.CollectionViewMode
 import com.cadence.music.data.model.DownloadStatus
 import com.cadence.music.data.model.PlaylistListSort
 import com.cadence.music.data.model.PlaylistSummary
 import com.cadence.music.data.model.PlaylistWallTheme
 import com.cadence.music.data.model.Track
 import com.cadence.music.ui.components.ArtworkImage
+import com.cadence.music.ui.components.CadenceArtworkImage
 import com.cadence.music.ui.components.ClearHistoryConfirmDialog
 import com.cadence.music.ui.components.CreatePlaylistDialog
-import com.cadence.music.ui.components.PlaylistCollageArtwork
 import com.cadence.music.ui.components.RenamePlaylistDialog
 import com.cadence.music.ui.components.SectionHeader
+import com.cadence.music.ui.components.SinglePlaylistCover
 import com.cadence.music.ui.components.TrackRowItem
-import com.cadence.music.ui.theme.CollapsingStickyHeader
 import com.cadence.music.ui.theme.LocalCadenceColors
+import com.cadence.music.ui.theme.applePressScale
 import com.cadence.music.ui.viewmodel.LibraryFilter
+import com.cadence.music.util.ArtworkKind
 import com.cadence.music.util.AudioFormatHelper
 
 private sealed interface PinnedLibraryItem {
@@ -149,9 +169,12 @@ fun LibraryScreen(
     onDeleteCollectionDownloads: (String) -> Unit = {},
     onDeleteAllDownloads: () -> Unit = {},
     onOpenDownloadedCollection: (collectionId: String, title: String) -> Unit = { _, _ -> },
-    onOpenSettings: () -> Unit = {}
+    onOpenSettings: () -> Unit = {},
+    collectionViewMode: CollectionViewMode = CollectionViewMode.GRID,
+    onToggleCollectionViewMode: () -> Unit = {}
 ) {
     val extras = LocalCadenceColors.current
+    val haptics = LocalHapticFeedback.current
     var showCreateDialog by remember { mutableStateOf(false) }
     var showClearHistoryConfirm by remember { mutableStateOf(false) }
     var showDeleteAllDownloadsConfirm by remember { mutableStateOf(false) }
@@ -271,26 +294,50 @@ fun LibraryScreen(
             )
         }
     ) {
-    LazyColumn(
-        state = listState,
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
-        contentPadding = PaddingValues(top = 8.dp, bottom = bottomContentPadding)
-    ) {
-        item(contentType = "header") {
+        val supportsViewToggle = filter == LibraryFilter.PLAYLISTS ||
+            filter == LibraryFilter.ALBUMS ||
+            filter == LibraryFilter.ARTISTS ||
+            filter == LibraryFilter.DOWNLOADED
+
+        val useGridContainer = collectionViewMode == CollectionViewMode.GRID && (
+            (filter == LibraryFilter.PLAYLISTS && playlists.isNotEmpty()) ||
+                (filter == LibraryFilter.ALBUMS && savedAlbums.isNotEmpty()) ||
+                (filter == LibraryFilter.ARTISTS && savedArtists.isNotEmpty())
+            )
+
+        val sortedPlaylists = remember(playlists, playlistListSort, playlistTrackCounts) {
+            when (playlistListSort) {
+                PlaylistListSort.PINNED_RECENT -> playlists.sortedWith(
+                    compareByDescending<PlaylistEntity> { it.isPinned }.thenByDescending { it.updatedAt }
+                )
+                PlaylistListSort.NAME_ASC -> playlists.sortedWith(
+                    compareByDescending<PlaylistEntity> { it.isPinned }.thenBy { it.name.lowercase() }
+                )
+                PlaylistListSort.NAME_DESC -> playlists.sortedWith(
+                    compareByDescending<PlaylistEntity> { it.isPinned }.thenByDescending { it.name.lowercase() }
+                )
+                PlaylistListSort.MOST_SONGS -> playlists.sortedWith(
+                    compareByDescending<PlaylistEntity> { it.isPinned }
+                        .thenByDescending { playlistTrackCounts[it.id] ?: 0 }
+                )
+                PlaylistListSort.OLDEST -> playlists.sortedWith(
+                    compareByDescending<PlaylistEntity> { it.isPinned }.thenBy { it.createdAt }
+                )
+            }
+        }
+
+        val headerBar: @Composable (Modifier) -> Unit = { headerMod ->
             Row(
-                modifier = Modifier
+                modifier = headerMod
                     .fillMaxWidth()
-                    .padding(horizontal = if (filter == LibraryFilter.NONE) 20.dp else 8.dp, vertical = 4.dp)
-                    .graphicsLayer {
-                        alpha = (1f - collapseFraction * 1.15f).coerceIn(0f, 1f)
-                        translationY = -collapseFraction * 12f
-                    },
+                    .padding(horizontal = if (filter == LibraryFilter.NONE) 20.dp else 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
                     if (filter != LibraryFilter.NONE) {
                         IconButton(onClick = { onSelectFilter(LibraryFilter.NONE) }) {
                             Icon(
@@ -311,39 +358,68 @@ fun LibraryScreen(
                             LibraryFilter.HISTORY -> "History"
                         },
                         style = MaterialTheme.typography.displaySmall,
-                        color = MaterialTheme.colorScheme.onBackground
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-                when {
-                    filter == LibraryFilter.HISTORY && recentHistory.isNotEmpty() -> {
-                        TextButton(
-                            onClick = { showClearHistoryConfirm = true },
-                            modifier = Modifier.testTag("library_clear_history_button")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    if (supportsViewToggle) {
+                        val toggleInteraction = remember { MutableInteractionSource() }
+                        IconButton(
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onToggleCollectionViewMode()
+                            },
+                            interactionSource = toggleInteraction,
+                            modifier = Modifier
+                                .applePressScale(toggleInteraction, pressedScale = 0.88f)
+                                .testTag("library_view_mode_toggle")
                         ) {
-                            Text(
-                                text = "Clear",
-                                color = extras.accent,
-                                fontWeight = FontWeight.SemiBold
+                            Icon(
+                                imageVector = if (collectionViewMode == CollectionViewMode.GRID) {
+                                    Icons.Rounded.ViewList
+                                } else {
+                                    Icons.Rounded.GridView
+                                },
+                                contentDescription = if (collectionViewMode == CollectionViewMode.GRID) {
+                                    "Switch to list view"
+                                } else {
+                                    "Switch to grid view"
+                                },
+                                tint = extras.accent
                             )
                         }
                     }
-                    filter == LibraryFilter.DOWNLOADED && downloads.isNotEmpty() -> {
-                        TextButton(
-                            onClick = { showDeleteAllDownloadsConfirm = true },
-                            modifier = Modifier.testTag("library_delete_all_downloads_button")
-                        ) {
-                            Text(
-                                text = "Delete All",
-                                color = extras.accent,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                    when {
+                        filter == LibraryFilter.HISTORY && recentHistory.isNotEmpty() -> {
+                            TextButton(
+                                onClick = { showClearHistoryConfirm = true },
+                                modifier = Modifier.testTag("library_clear_history_button")
+                            ) {
+                                Text(
+                                    text = "Clear",
+                                    color = extras.accent,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
-                    }
-                    else -> {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
+                        filter == LibraryFilter.DOWNLOADED && downloads.isNotEmpty() -> {
+                            TextButton(
+                                onClick = { showDeleteAllDownloadsConfirm = true },
+                                modifier = Modifier.testTag("library_delete_all_downloads_button")
+                            ) {
+                                Text(
+                                    text = "Delete All",
+                                    color = extras.accent,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                        else -> {
                             IconButton(
                                 onClick = { showCreateDialog = true },
                                 modifier = Modifier.testTag("library_create_playlist_button")
@@ -381,7 +457,499 @@ fun LibraryScreen(
             }
         }
 
-        when (filter) {
+        AnimatedContent(
+            targetState = Pair(filter, useGridContainer),
+            transitionSpec = {
+                fadeIn(tween(170)) togetherWith fadeOut(tween(120))
+            },
+            label = "library_collection_layout"
+        ) { (activeFilter, isGrid) ->
+        if (isGrid) {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(2),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottomContentPadding),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                item(
+                    key = "grid_header_${activeFilter.name}",
+                    span = { GridItemSpan(maxLineSpan) },
+                    contentType = "header"
+                ) {
+                    headerBar(Modifier)
+                }
+
+                when (activeFilter) {
+                    LibraryFilter.PLAYLISTS -> {
+                        item(
+                            key = "grid_pl_sort",
+                            span = { GridItemSpan(maxLineSpan) },
+                            contentType = "sort_bar"
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "${playlists.size} playlists",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = extras.secondaryText
+                                )
+                                Box {
+                                    FilterChip(
+                                        selected = true,
+                                        onClick = { showSortMenu = true },
+                                        label = { Text(playlistListSort.label, fontWeight = FontWeight.SemiBold) },
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Rounded.Sort,
+                                                contentDescription = "Sort playlists",
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = extras.elevatedSurface,
+                                            selectedLabelColor = extras.accent,
+                                            selectedLeadingIconColor = extras.accent
+                                        ),
+                                        border = null,
+                                        modifier = Modifier.testTag("playlists_sort_button")
+                                    )
+                                    DropdownMenu(
+                                        expanded = showSortMenu,
+                                        onDismissRequest = { showSortMenu = false }
+                                    ) {
+                                        PlaylistListSort.entries.forEach { option ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        text = option.label,
+                                                        color = if (option == playlistListSort) extras.accent else MaterialTheme.colorScheme.onSurface,
+                                                        fontWeight = if (option == playlistListSort) FontWeight.Bold else FontWeight.Normal
+                                                    )
+                                                },
+                                                onClick = {
+                                                    showSortMenu = false
+                                                    onSelectPlaylistSort(option)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        gridItems(
+                            items = sortedPlaylists,
+                            key = { "gpl_${it.id}" },
+                            contentType = { "playlist_grid_card" }
+                        ) { pl ->
+                            val count = playlistTrackCounts[pl.id] ?: 0
+                            val previews = playlistPreviews[pl.id].orEmpty()
+                            val theme = PlaylistWallTheme.fromKey(pl.coverTheme)
+                            val summary = PlaylistSummary(
+                                id = "local_${pl.id}",
+                                title = pl.name,
+                                subtitle = pl.description.ifBlank { "Personal playlist" },
+                                artworkUrl = pl.coverUrl,
+                                url = "local://playlist/${pl.id}",
+                                trackCount = count,
+                                isLocal = true,
+                                localPlaylistId = pl.id,
+                                isPinned = pl.isPinned,
+                                sortOrder = pl.sortOrder,
+                                coverTheme = pl.coverTheme,
+                                previewArtworkUrls = previews
+                            )
+                            var menuOpen by remember { mutableStateOf(false) }
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .wrapContentHeight()
+                                    .clickable { onOpenPlaylist(summary) }
+                                    .padding(bottom = 6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(1f)
+                                ) {
+                                    SinglePlaylistCover(
+                                        coverUrl = pl.coverUrl,
+                                        firstTrackArtworkUrl = previews.firstOrNull().orEmpty(),
+                                        coverTheme = theme,
+                                        contentDescription = pl.name,
+                                        modifier = Modifier.fillMaxSize(),
+                                        shape = RoundedCornerShape(14.dp),
+                                        iconSize = 38.dp
+                                    )
+                                    Box(modifier = Modifier.align(Alignment.TopEnd)) {
+                                        IconButton(
+                                            onClick = { menuOpen = true },
+                                            modifier = Modifier.testTag("playlist_more_${pl.id}")
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(30.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color.Black.copy(alpha = 0.45f)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.MoreVert,
+                                                    contentDescription = "Playlist options",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                        DropdownMenu(
+                                            expanded = menuOpen,
+                                            onDismissRequest = { menuOpen = false }
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text(if (pl.isPinned) "Unpin Playlist" else "Pin to Top") },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        Icons.Rounded.PushPin,
+                                                        contentDescription = null,
+                                                        tint = if (pl.isPinned) extras.accent else MaterialTheme.colorScheme.onSurface
+                                                    )
+                                                },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    onTogglePinPlaylist(pl.id, pl.isPinned)
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Edit / Rename") },
+                                                leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    playlistToRename = pl
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Delete Playlist", color = extras.accent) },
+                                                leadingIcon = {
+                                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = extras.accent)
+                                                },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    playlistToDelete = pl
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (pl.isPinned) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PushPin,
+                                            contentDescription = "Pinned playlist",
+                                            tint = extras.accent,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = pl.name,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = if (count == 1) "1 song" else "$count songs",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = extras.secondaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    LibraryFilter.ALBUMS -> {
+                        gridItems(
+                            items = savedAlbums,
+                            key = { "galb_${it.albumUrl}" },
+                            contentType = { "album_grid_card" }
+                        ) { album ->
+                            val summary = PlaylistSummary(
+                                id = "album_${album.albumUrl.hashCode()}",
+                                title = album.title,
+                                subtitle = album.subtitle.ifBlank { "Saved album" },
+                                artworkUrl = album.artworkUrl,
+                                url = album.albumUrl,
+                                trackCount = album.trackCount,
+                                isLocal = false,
+                                isPinned = album.isPinned,
+                                isAlbum = true
+                            )
+                            var menuOpen by remember { mutableStateOf(false) }
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .wrapContentHeight()
+                                    .clickable { onOpenPlaylist(summary) }
+                                    .padding(bottom = 6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(1f)
+                                ) {
+                                    CadenceArtworkImage(
+                                        url = album.artworkUrl,
+                                        contentDescription = album.title,
+                                        modifier = Modifier.fillMaxSize(),
+                                        shape = RoundedCornerShape(14.dp),
+                                        iconSize = 38.dp,
+                                        kind = ArtworkKind.SQUARE
+                                    )
+                                    Box(modifier = Modifier.align(Alignment.TopEnd)) {
+                                        IconButton(
+                                            onClick = { menuOpen = true },
+                                            modifier = Modifier.testTag("album_more_${album.albumUrl.hashCode()}")
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(30.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color.Black.copy(alpha = 0.45f)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.MoreVert,
+                                                    contentDescription = "Album options",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                        DropdownMenu(
+                                            expanded = menuOpen,
+                                            onDismissRequest = { menuOpen = false }
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text(if (album.isPinned) "Unpin Album" else "Pin to Top") },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        Icons.Rounded.PushPin,
+                                                        contentDescription = null,
+                                                        tint = if (album.isPinned) extras.accent else MaterialTheme.colorScheme.onSurface
+                                                    )
+                                                },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    onTogglePinAlbum(album.albumUrl, album.isPinned)
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Remove from Library", color = extras.accent) },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        Icons.Rounded.DeleteOutline,
+                                                        contentDescription = null,
+                                                        tint = extras.accent
+                                                    )
+                                                },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    onRemoveSavedAlbum(album.albumUrl)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (album.isPinned) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PushPin,
+                                            contentDescription = "Pinned album",
+                                            tint = extras.accent,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = album.title,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = buildString {
+                                        append(album.subtitle.ifBlank { "Album" })
+                                        if (album.trackCount > 0) {
+                                            append(" · ")
+                                            append(if (album.trackCount == 1) "1 song" else "${album.trackCount} songs")
+                                        }
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = extras.secondaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    LibraryFilter.ARTISTS -> {
+                        gridItems(
+                            items = savedArtists,
+                            key = { "gart_${it.artistKey}" },
+                            contentType = { "artist_grid_card" }
+                        ) { artist ->
+                            var menuOpen by remember { mutableStateOf(false) }
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .wrapContentHeight()
+                                    .clickable { onOpenSavedArtist(artist) }
+                                    .padding(top = 4.dp, bottom = 6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(0.88f)
+                                        .aspectRatio(1f)
+                                ) {
+                                    if (artist.avatarUrl.isNotBlank()) {
+                                        CadenceArtworkImage(
+                                            url = artist.avatarUrl,
+                                            contentDescription = artist.name,
+                                            modifier = Modifier.fillMaxSize(),
+                                            shape = CircleShape,
+                                            iconSize = 36.dp,
+                                            kind = ArtworkKind.AVATAR
+                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .clip(CircleShape)
+                                                .background(extras.elevatedSurface),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Person,
+                                                contentDescription = null,
+                                                tint = extras.accent,
+                                                modifier = Modifier.size(40.dp)
+                                            )
+                                        }
+                                    }
+                                    Box(modifier = Modifier.align(Alignment.TopEnd)) {
+                                        IconButton(
+                                            onClick = { menuOpen = true },
+                                            modifier = Modifier.testTag("saved_artist_more_${artist.artistKey}")
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(28.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color.Black.copy(alpha = 0.45f)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.MoreVert,
+                                                    contentDescription = "Artist options",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                        DropdownMenu(
+                                            expanded = menuOpen,
+                                            onDismissRequest = { menuOpen = false }
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text("Remove from Library", color = extras.accent) },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        Icons.Rounded.DeleteOutline,
+                                                        contentDescription = null,
+                                                        tint = extras.accent
+                                                    )
+                                                },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    onRemoveSavedArtist(artist.artistKey)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = artist.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = artist.subscriberText.ifBlank { "Saved artist" },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = extras.secondaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+
+                    else -> {}
+                }
+            }
+        } else {
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+        contentPadding = PaddingValues(top = 8.dp, bottom = bottomContentPadding)
+    ) {
+        item(contentType = "header") {
+            headerBar(
+                Modifier.graphicsLayer {
+                    alpha = (1f - collapseFraction * 1.15f).coerceIn(0f, 1f)
+                    translationY = -collapseFraction * 12f
+                }
+            )
+        }
+
+        when (activeFilter) {
             LibraryFilter.NONE -> {
                 item(contentType = "menu") {
                     val completedCount = remember(downloads) {
@@ -484,11 +1052,13 @@ fun LibraryScreen(
                                         Column(
                                             modifier = Modifier
                                                 .weight(1f)
+                                                .wrapContentHeight()
                                                 .clickable { onOpenPlaylist(summary) }
+                                                .padding(bottom = 6.dp)
                                         ) {
-                                            PlaylistCollageArtwork(
-                                                previewUrls = previews,
-                                                fallbackCoverUrl = pl.coverUrl,
+                                            SinglePlaylistCover(
+                                                coverUrl = pl.coverUrl,
+                                                firstTrackArtworkUrl = previews.firstOrNull().orEmpty(),
                                                 coverTheme = theme,
                                                 contentDescription = pl.name,
                                                 modifier = Modifier
@@ -512,10 +1082,12 @@ fun LibraryScreen(
                                                     text = pl.name,
                                                     style = MaterialTheme.typography.titleMedium,
                                                     color = MaterialTheme.colorScheme.onBackground,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
                                                 )
                                             }
+                                            Spacer(modifier = Modifier.height(2.dp))
                                             Text(
                                                 text = if (count == 1) "1 song" else "$count songs",
                                                 style = MaterialTheme.typography.labelMedium,
@@ -542,7 +1114,9 @@ fun LibraryScreen(
                                         Column(
                                             modifier = Modifier
                                                 .weight(1f)
+                                                .wrapContentHeight()
                                                 .clickable { onOpenPlaylist(summary) }
+                                                .padding(bottom = 6.dp)
                                         ) {
                                             ArtworkImage(
                                                 url = album.artworkUrl,
@@ -568,10 +1142,12 @@ fun LibraryScreen(
                                                     text = album.title,
                                                     style = MaterialTheme.typography.titleMedium,
                                                     color = MaterialTheme.colorScheme.onBackground,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
                                                 )
                                             }
+                                            Spacer(modifier = Modifier.height(2.dp))
                                             Text(
                                                 text = buildString {
                                                     append("Album")
@@ -705,13 +1281,14 @@ fun LibraryScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 64.dp)
                                 .clickable { onOpenPlaylist(summary) }
                                 .padding(start = 20.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            PlaylistCollageArtwork(
-                                previewUrls = previews,
-                                fallbackCoverUrl = pl.coverUrl,
+                            SinglePlaylistCover(
+                                coverUrl = pl.coverUrl,
+                                firstTrackArtworkUrl = previews.firstOrNull().orEmpty(),
                                 coverTheme = theme,
                                 contentDescription = pl.name,
                                 modifier = Modifier.size(56.dp),
@@ -736,8 +1313,9 @@ fun LibraryScreen(
                                         text = pl.name,
                                         style = MaterialTheme.typography.titleMedium,
                                         color = MaterialTheme.colorScheme.onBackground,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
                                     )
                                 }
                                 Text(
@@ -831,6 +1409,7 @@ fun LibraryScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 64.dp)
                                 .clickable { onOpenPlaylist(summary) }
                                 .padding(start = 20.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -860,8 +1439,9 @@ fun LibraryScreen(
                                         text = album.title,
                                         style = MaterialTheme.typography.titleMedium,
                                         color = MaterialTheme.colorScheme.onBackground,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
                                     )
                                 }
                                 Text(
@@ -950,17 +1530,19 @@ fun LibraryScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 64.dp)
                                 .clickable { onOpenSavedArtist(artist) }
                                 .padding(start = 20.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             if (artist.avatarUrl.isNotBlank()) {
-                                ArtworkImage(
+                                CadenceArtworkImage(
                                     url = artist.avatarUrl,
                                     contentDescription = artist.name,
                                     modifier = Modifier.size(48.dp),
                                     shape = CircleShape,
-                                    iconSize = 22.dp
+                                    iconSize = 22.dp,
+                                    kind = ArtworkKind.AVATAR
                                 )
                             } else {
                                 Box(
@@ -1145,46 +1727,130 @@ fun LibraryScreen(
                         item(contentType = "section_header") {
                             Spacer(modifier = Modifier.height(12.dp))
                             SectionHeader(title = "Albums & Playlists")
+                            Spacer(modifier = Modifier.height(6.dp))
                         }
-                        groupedCollections.entries.forEach { (colId, entries) ->
-                            item(key = "dl_col_$colId", contentType = "dl_collection") {
-                                val first = entries.first()
-                                val colBytes = entries.sumOf { it.fileSizeBytes }
+                        if (collectionViewMode == CollectionViewMode.GRID) {
+                            val pairs = groupedCollections.entries.toList().chunked(2)
+                            itemsIndexed(
+                                items = pairs,
+                                key = { idx, pair -> "dl_col_row_${idx}_${pair.first().key}" },
+                                contentType = { _, _ -> "dl_collection_grid_row" }
+                            ) { _, pair ->
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable {
-                                            onOpenDownloadedCollection(colId, first.collectionTitle)
-                                        }
-                                        .padding(start = 20.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                        .padding(horizontal = 16.dp, vertical = 7.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp)
                                 ) {
-                                    ArtworkImage(
-                                        url = first.localArtworkPath.ifBlank { first.artworkUrl },
-                                        contentDescription = first.collectionTitle,
-                                        modifier = Modifier.size(52.dp),
-                                        shape = RoundedCornerShape(10.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = first.collectionTitle,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = "${entries.size} songs · ${AudioFormatHelper.formatBytes(colBytes)}",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = extras.secondaryText
-                                        )
+                                    pair.forEach { (colId, entries) ->
+                                        val first = entries.first()
+                                        val colBytes = entries.sumOf { it.fileSizeBytes }
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .wrapContentHeight()
+                                                .clickable {
+                                                    onOpenDownloadedCollection(colId, first.collectionTitle)
+                                                }
+                                                .padding(bottom = 6.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .aspectRatio(1f)
+                                            ) {
+                                                SinglePlaylistCover(
+                                                    coverUrl = first.localArtworkPath.ifBlank { first.artworkUrl },
+                                                    contentDescription = first.collectionTitle,
+                                                    modifier = Modifier.fillMaxSize(),
+                                                    shape = RoundedCornerShape(14.dp),
+                                                    iconSize = 36.dp
+                                                )
+                                                IconButton(
+                                                    onClick = { onDeleteCollectionDownloads(colId) },
+                                                    modifier = Modifier.align(Alignment.TopEnd)
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(30.dp)
+                                                            .clip(CircleShape)
+                                                            .background(Color.Black.copy(alpha = 0.45f)),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Rounded.DeleteOutline,
+                                                            contentDescription = "Remove collection downloads",
+                                                            tint = Color.White,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Spacer(modifier = Modifier.height(6.dp))
+                                            Text(
+                                                text = first.collectionTitle,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Spacer(modifier = Modifier.height(2.dp))
+                                            Text(
+                                                text = "${entries.size} songs · ${AudioFormatHelper.formatBytes(colBytes)}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = extras.secondaryText,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
-                                    IconButton(onClick = { onDeleteCollectionDownloads(colId) }) {
-                                        Icon(
-                                            Icons.Rounded.DeleteOutline,
-                                            contentDescription = "Remove collection downloads",
-                                            tint = extras.secondaryText
+                                    if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        } else {
+                            groupedCollections.entries.forEach { (colId, entries) ->
+                                item(key = "dl_col_$colId", contentType = "dl_collection") {
+                                    val first = entries.first()
+                                    val colBytes = entries.sumOf { it.fileSizeBytes }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 64.dp)
+                                            .clickable {
+                                                onOpenDownloadedCollection(colId, first.collectionTitle)
+                                            }
+                                            .padding(start = 20.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        SinglePlaylistCover(
+                                            coverUrl = first.localArtworkPath.ifBlank { first.artworkUrl },
+                                            contentDescription = first.collectionTitle,
+                                            modifier = Modifier.size(52.dp),
+                                            shape = RoundedCornerShape(10.dp),
+                                            iconSize = 22.dp
                                         )
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = first.collectionTitle,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${entries.size} songs · ${AudioFormatHelper.formatBytes(colBytes)}",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = extras.secondaryText,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        IconButton(onClick = { onDeleteCollectionDownloads(colId) }) {
+                                            Icon(
+                                                Icons.Rounded.DeleteOutline,
+                                                contentDescription = "Remove collection downloads",
+                                                tint = extras.secondaryText
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1310,6 +1976,8 @@ fun LibraryScreen(
                 }
             }
         }
+    }
+    }
     }
     }
 }

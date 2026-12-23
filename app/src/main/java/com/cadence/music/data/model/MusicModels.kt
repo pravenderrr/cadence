@@ -28,8 +28,19 @@ data class ArtistSummary(
     val avatarUrl: String,
     val channelUrl: String,
     val subscriberText: String = "",
-    val description: String = ""
+    val description: String = "",
+    val bannerUrl: String = ""
 )
+
+enum class CollectionViewMode {
+    GRID,
+    LIST;
+
+    companion object {
+        fun fromKey(key: String?): CollectionViewMode =
+            entries.firstOrNull { it.name.equals(key, ignoreCase = true) } ?: GRID
+    }
+}
 
 @Immutable
 data class PlaylistSummary(

@@ -301,7 +301,10 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     onCancelDownload = viewModel::cancelDownload,
                     onRetryDownload = viewModel::retryDownload,
                     onDeleteDownload = viewModel::deleteDownload,
-                    isPlaying = playback.isPlaying
+                    isPlaying = playback.isPlaying,
+                    onPlaySingleTrack = { track, src ->
+                        viewModel.playerController.playSingleTrack(track, src)
+                    }
                 )
 
                 CadenceTab.NEW -> NewScreen(
@@ -329,7 +332,10 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     onCancelDownload = viewModel::cancelDownload,
                     onRetryDownload = viewModel::retryDownload,
                     onDeleteDownload = viewModel::deleteDownload,
-                    isPlaying = playback.isPlaying
+                    isPlaying = playback.isPlaying,
+                    onPlaySingleTrack = { track, src ->
+                        viewModel.playerController.playSingleTrack(track, src)
+                    }
                 )
 
                 CadenceTab.RADIO -> RadioScreen(
@@ -389,7 +395,9 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     onDeleteCollectionDownloads = viewModel::deleteCollectionDownloads,
                     onDeleteAllDownloads = viewModel::deleteAllDownloads,
                     onOpenDownloadedCollection = viewModel::openDownloadedCollection,
-                    onOpenSettings = viewModel::openSettings
+                    onOpenSettings = viewModel::openSettings,
+                    collectionViewMode = prefs.collectionViewMode,
+                    onToggleCollectionViewMode = viewModel::toggleCollectionViewMode
                 )
 
                 CadenceTab.SEARCH -> SearchScreen(
@@ -435,7 +443,10 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     onLoadMore = viewModel::loadMoreSearchResults,
                     clearFocusTick = searchFocusClearTick,
                     isPlaying = playback.isPlaying,
-                    contentSourceMode = prefs.contentSourceMode
+                    contentSourceMode = prefs.contentSourceMode,
+                    onPlaySingleTrack = { track, src ->
+                        viewModel.playerController.playSingleTrack(track, src)
+                    }
                 )
             }
             }
@@ -592,7 +603,8 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                         playback = playback,
                         onExpand = viewModel::openNowPlaying,
                         onPlayPause = viewModel.playerController::togglePlayPause,
-                        onNext = viewModel.playerController::skipToNext
+                        onNext = viewModel.playerController::skipToNext,
+                        progressFlow = viewModel.playbackProgress
                     )
                 }
             }
@@ -646,7 +658,9 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                 onDeleteDownload = viewModel::deleteDownload,
                 onSetSleepTimerMinutes = viewModel::setSleepTimerMinutes,
                 onSetSleepTimerEndOfTrack = viewModel::setSleepTimerEndOfTrack,
-                onCancelSleepTimer = viewModel::cancelSleepTimer
+                onCancelSleepTimer = viewModel::cancelSleepTimer,
+                progressFlow = viewModel.playbackProgress,
+                onVisibilityChange = viewModel.playerController::setNowPlayingVisible
             )
         }
 

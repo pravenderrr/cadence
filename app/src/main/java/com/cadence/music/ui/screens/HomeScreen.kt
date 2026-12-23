@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -96,7 +97,8 @@ fun HomeScreen(
     onCancelDownload: (String) -> Unit = {},
     onRetryDownload: (String) -> Unit = {},
     onDeleteDownload: (String) -> Unit = {},
-    isPlaying: Boolean = true
+    isPlaying: Boolean = true,
+    onPlaySingleTrack: (Track, String) -> Unit = { t, src -> onPlayTracks(listOf(t), 0, src) }
 ) {
     val extras = LocalCadenceColors.current
     val ptrState = rememberPullToRefreshState()
@@ -223,10 +225,10 @@ fun HomeScreen(
                                 items = feed.topPicks,
                                 key = { _, t -> "tp_${t.id}" },
                                 contentType = { _, _ -> "top_pick_card" }
-                            ) { idx, track ->
+                            ) { _, track ->
                                 TopPickCard(
                                     track = track,
-                                    onClick = { onPlayTracks(feed.topPicks, idx, "home_top_picks") }
+                                    onClick = { onPlaySingleTrack(track, "home_top_picks") }
                                 )
                             }
                         }
@@ -243,11 +245,11 @@ fun HomeScreen(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            itemsIndexed(feed.recentlyPlayed, key = { _, t -> "rp_${t.id}" }) { idx, track ->
+                            itemsIndexed(feed.recentlyPlayed, key = { _, t -> "rp_${t.id}" }) { _, track ->
                                 SquareTrackCard(
                                     track = track,
                                     isCurrent = track.id == currentTrackId,
-                                    onClick = { onPlayTracks(feed.recentlyPlayed, idx, "home_recent") }
+                                    onClick = { onPlaySingleTrack(track, "home_recent") }
                                 )
                             }
                         }
@@ -278,7 +280,7 @@ fun HomeScreen(
                                             track = track,
                                             isCurrent = track.id == currentTrackId,
                                             isFavorite = track.id in favoriteIds,
-                                            onClick = { onPlayTracks(feed.quickPicks, globalIdx, "home_quick_picks") },
+                                            onClick = { onPlaySingleTrack(track, "home_quick_picks") },
                                             onPlayNext = { onPlayNext(track) },
                                             onAddToQueue = { onAddToQueue(track) },
                                             onToggleFavorite = { onToggleFavorite(track) },
@@ -310,11 +312,11 @@ fun HomeScreen(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            itemsIndexed(feed.listenAgain, key = { _, t -> "la_${t.id}" }) { idx, track ->
+                            itemsIndexed(feed.listenAgain, key = { _, t -> "la_${t.id}" }) { _, track ->
                                 SquareTrackCard(
                                     track = track,
                                     isCurrent = track.id == currentTrackId,
-                                    onClick = { onPlayTracks(feed.listenAgain, idx, "home_listen_again") }
+                                    onClick = { onPlaySingleTrack(track, "home_listen_again") }
                                 )
                             }
                         }
@@ -331,11 +333,11 @@ fun HomeScreen(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            itemsIndexed(feed.forgottenFavorites, key = { _, t -> "ff_${t.id}" }) { idx, track ->
+                            itemsIndexed(feed.forgottenFavorites, key = { _, t -> "ff_${t.id}" }) { _, track ->
                                 SquareTrackCard(
                                     track = track,
                                     isCurrent = track.id == currentTrackId,
-                                    onClick = { onPlayTracks(feed.forgottenFavorites, idx, "home_forgotten") }
+                                    onClick = { onPlaySingleTrack(track, "home_forgotten") }
                                 )
                             }
                         }
@@ -356,7 +358,9 @@ fun HomeScreen(
                                 Column(
                                     modifier = Modifier
                                         .width(164.dp)
+                                        .wrapContentHeight()
                                         .clickable { onOpenPlaylist(mix) }
+                                        .padding(bottom = 6.dp)
                                 ) {
                                     ArtworkImage(
                                         url = mix.artworkUrl,
@@ -371,7 +375,7 @@ fun HomeScreen(
                                         text = mix.title,
                                         style = MaterialTheme.typography.titleMedium,
                                         color = MaterialTheme.colorScheme.onBackground,
-                                        maxLines = 1,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
@@ -536,12 +540,14 @@ private fun SquareTrackCard(
     Column(
         modifier = Modifier
             .width(152.dp)
+            .wrapContentHeight()
             .applePressScale(interaction, pressedScale = 0.96f)
             .clickable(
                 interactionSource = interaction,
                 indication = androidx.compose.material3.ripple(),
                 onClick = onClick
             )
+            .padding(bottom = 6.dp)
     ) {
         ArtworkImage(
             url = track.artworkUrl,
@@ -555,7 +561,7 @@ private fun SquareTrackCard(
             text = track.title,
             style = MaterialTheme.typography.titleMedium,
             color = if (isCurrent) extras.accent else MaterialTheme.colorScheme.onBackground,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
         Text(

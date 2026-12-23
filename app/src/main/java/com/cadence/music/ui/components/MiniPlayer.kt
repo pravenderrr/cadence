@@ -48,10 +48,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.cadence.music.player.PlaybackProgress
 import com.cadence.music.player.PlaybackUiState
 import com.cadence.music.ui.theme.LocalCadenceColors
 import com.cadence.music.ui.theme.applePressScale
 import com.cadence.music.ui.theme.artworkBackdropBlur
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Floating Mini-Player with Apple Music frosted-glass depth.
@@ -67,17 +70,14 @@ fun MiniPlayer(
     onExpand: () -> Unit,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    progressFlow: StateFlow<PlaybackProgress>? = null
 ) {
     val track = playback.currentTrack ?: return
     val extras = LocalCadenceColors.current
     val haptic = LocalHapticFeedback.current
     val cardInteraction = remember { MutableInteractionSource() }
     var dragAccumulated by remember { mutableFloatStateOf(0f) }
-
-    val progress = if (playback.durationMs > 0L) {
-        (playback.positionMs.toFloat() / playback.durationMs.toFloat()).coerceIn(0f, 1f)
-    } else 0f
 
     val shape = RoundedCornerShape(16.dp)
 
@@ -225,24 +225,50 @@ fun MiniPlayer(
                         }
                     }
                 }
-                // Subtle integrated progress rail (deferred to draw phase — zero relayouts per tick)
-                val railColor = extras.hairline
-                val fillColor = extras.accent
-                Spacer(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.dp)
-                        .drawBehind {
-                            drawRect(color = railColor)
-                            if (progress > 0f) {
-                                drawRect(
-                                    color = fillColor,
-                                    size = size.copy(width = size.width * progress)
-                                )
-                            }
-                        }
+                // Subtle integrated progress rail isolated to its own StateFlow collector & draw phase
+                MiniPlayerProgressRail(
+                    trackId = track.id,
+                    fallbackPositionMs = playback.positionMs,
+                    fallbackDurationMs = playback.durationMs,
+                    progressFlow = progressFlow,
+                    railColor = extras.hairline,
+                    fillColor = extras.accent
                 )
             }
         }
     }
+}
+
+@Composable
+private fun MiniPlayerProgressRail(
+    trackId: String,
+    fallbackPositionMs: Long,
+    fallbackDurationMs: Long,
+    progressFlow: StateFlow<PlaybackProgress>?,
+    railColor: Color,
+    fillColor: Color
+) {
+    val progressFraction = if (progressFlow != null) {
+        val snap by progressFlow.collectAsStateWithLifecycle()
+        if (snap.trackId == trackId && snap.durationMs > 0L) {
+            (snap.positionMs.toFloat() / snap.durationMs.toFloat()).coerceIn(0f, 1f)
+        } else 0f
+    } else if (fallbackDurationMs > 0L) {
+        (fallbackPositionMs.toFloat() / fallbackDurationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+
+    Spacer(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(2.dp)
+            .drawBehind {
+                drawRect(color = railColor)
+                if (progressFraction > 0f) {
+                    drawRect(
+                        color = fillColor,
+                        size = size.copy(width = size.width * progressFraction)
+                    )
+                }
+            }
+    )
 }

@@ -9,7 +9,7 @@ Native Android music streaming and offline playback app built with Kotlin, Jetpa
 ### Playback & Streaming
 - **Live Streaming via NewPipeExtractor (`v0.27.1`)** — Opus streaming by default (`MAX_OPUS`) with configurable streaming quality (`MAX / OPUS`, `HIGH / AAC`, `DATA SAVER`) and automatic HTTP 403/410 stream re-extraction.
 - **Media3 ExoPlayer & Background Service (`1.6.1`)** — Full lock-screen and notification controls (Play/Pause, Previous, Next, Favorite), offline-first scheme-aware DataSource routing (`content://`, `file://`, and `http`/`https` LRU stream cache), and Binder-safe embedded notification artwork.
-- **5-Track Preloading & Autoplay Infinity Queue** — Preloads upcoming tracks ahead in the queue and chains personalized live YouTube Music radio mixes (`RDAMVM` / `RD`) with balanced filtering.
+- **5-Track Preloading & Race-Safe Algorithmic Radio** — Tapping any individual song in **Search**, **Home**, or **New** immediately starts that track alone in `GENERAL_FEED`, cancels any in-flight radio job with a monotonic `radioSessionToken` guard, clears stale Up Next items (showing a subtle loading state in Up Next), fetches NewPipe `relatedItems` on `Dispatchers.IO`, filters via `MusicContentFilter`, ranks the top 12–15 tracks with `RecommendationEngine`, and preloads the next 5 songs. Shelf **Play All** buttons continue playing full shelves in order.
 - **Strict Scoped Playback** — Playing an Album or Playlist stays strictly within that collection (`Album Only` / `Playlist Only` indicator in Up Next; Autoplay is disabled while scoped).
 - **Content Source Control** — Switch between **Official Music Only** *(default)* and **Music & Videos** under **Settings → Playback & Content**:
   - *Official Music Only* uses `music_songs`, `music_albums`, `music_artists`, and `music_playlists` endpoints, filters out music videos/teasers/trailers/interviews/podcasts/long clips (> 10 min in Autoplay/Radio), and silently falls back to `music_songs` studio audio queries when Autoplay encounters video-style items.
@@ -23,12 +23,14 @@ Native Android music streaming and offline playback app built with Kotlin, Jetpa
   Active Shuffle and Repeat (All / One) states highlight with Apple Music Crimson tinted pills and icons.
 - **Synced Lyrics (LRCLIB)** — Keyless timestamped and plain lyrics with viewport-centered auto-scroll, leading-edge scale focus, tap-to-seek, and local Room caching.
 - **Clean Up Next Queue** — Reorderable Playing Next & History switcher paired with the Autoplay / `Playlist Only` / `Album Only` scope chip (no duplicate Shuffle/Repeat buttons).
-- **Floating Mini-Player** — Low-res blurred album-art backdrop beneath a crisp translucent scrim, integrated progress rail, and isolated swipe-up-to-expand gesture.
+- **Isolated Draw-Phase Scrubber (`PlaybackScrubber`)** — High-frequency playback position ticks live in a dedicated `playbackProgress: StateFlow<PlaybackProgress>` separate from the main `PlaybackUiState`, collected strictly inside `PlaybackScrubber`, the synced Lyrics view, and the `MiniPlayer` progress rail. Track switches atomically reset `positionMs`, `bufferedPositionMs`, and `durationMs` (cancelling active drags and snapping straight to `0f` with zero backward sweep), seeks apply optimistically while ExoPlayer buffers, and `elapsedRealtime()` frame interpolation runs strictly while playing, ready, not dragging, and resumed.
+- **Floating Mini-Player** — Low-res blurred album-art backdrop beneath a crisp translucent scrim, isolated draw-phase progress rail, and swipe-up-to-expand gesture.
 
 ### Discovery, Search & Library
 - **Home, New, Radio & Search** — Clean single-line Apple Music-style headers (`Top Picks`, `Recently Played`, `Quick Picks`, `Listen Again`, `Forgotten Favorites`, `Mixes`, `Stations`, `Latest Songs`, `Moods & Genres`, `Top Charts`) with zero repetitive eyebrow/subtitle filler lines.
 - **Search Pagination & Tab Reset** — Smooth auto-loading continuation pagination on scroll via NewPipe `SearchInfo.getMoreItems`, conditional **Videos** tab in Music & Videos mode, and re-tapping the Search tab clears query, results, focus, and scrolls to top.
-- **Library** — Liked Songs, History (with selective **Clear History** preserving playlists, albums, likes & downloads), Saved Artists & Albums, Custom Local Playlists (with pin, rename, wall theme, sort & reorder), **Downloads**, and a top-right **Settings** gear button.
+- **Library & Grid ↔ List Toggle** — Liked Songs, History (with selective **Clear History** preserving playlists, albums, likes & downloads), Saved Artists & Albums, Custom Local Playlists (with pin, rename, wall theme, sort & reorder), **Downloads**, and a top-right **Settings** gear button. Playlists, Albums, Artists, and Downloaded Collections default to a **2-column Grid view** with a persistent top-right **Grid ↔ List** toggle (`CollectionViewMode` in DataStore) and smooth `AnimatedContent` transitions.
+- **Single First-Song Playlist Covers & High-Res Artwork** — Replaces all 2×2 playlist collages with `SinglePlaylistCover` (explicit cover or first song's artwork, local file preferred offline). `ArtworkUrlResolver` + `CadenceArtworkImage` pick the largest NewPipe image, upgrade Google/YouTube CDN URLs (`1080×1080` squares/avatars, `1440×600` banners with `fcrop64=` safe-area preservation), and automatically advance through Coil `onError` fallbacks (`hq720.jpg` → `sddefault.jpg` → original). Artist detail headers show the wide channel banner with a crisp portrait fallback.
 - **Tab Pop-to-Root** — Tapping any bottom tab (including Radio) cleanly pops nested overlays back to that tab's root view.
 
 ### Offline Downloads & Storage
@@ -39,9 +41,10 @@ Native Android music streaming and offline playback app built with Kotlin, Jetpa
 - **Organize Existing Downloads** — One-tap non-destructive migration in Settings with live progress bar that moves older downloads into the current folder/subfolder structure and backfills missing local artwork and MP4 tags when online.
 
 ### Motion & Performance (60/120Hz)
-- **Zero Frame-by-Frame Recomposition** — Press-scale (`applePressScale`), favorite bursts, artwork play/pause scaling, scrubber thickening, drag-to-dismiss, and sticky header fades use `Animatable` / state lambdas read strictly in `graphicsLayer { }`, `offset { }`, or `Canvas { }`.
+- **Zero Frame-by-Frame Recomposition** — Press-scale (`applePressScale`), favorite bursts, artwork play/pause scaling, `PlaybackScrubber` progress/buffered track & thumb, drag-to-dismiss, and sticky header fades use `Animatable` / isolated `StateFlow` / state lambdas read strictly in `graphicsLayer { }`, `offset { }`, or `Canvas { }`.
+- **Descender-Safe Typography & Card Layout** — All `CadenceTypography` styles enforce `PlatformTextStyle(includeFontPadding = true)` with generous `lineHeight` (`>= fontSize + 4.sp`). Collection cards keep rounded clipping strictly on artwork containers, wrap height naturally with `maxLines = 2` titles and bottom breathing room, and list rows enforce `heightIn(min = 64.dp)`.
 - **Cached GPU Rendering** — Backdrop `RenderEffect` blur is applied strictly to dedicated `128×128` background artwork layers (never foreground chrome text/icons). The breathing mesh gradient, artwork glow, and shimmer placeholders use `drawWithCache` to avoid per-frame `Brush` allocations.
-- **Lifecycle-Aware Animations** — Infinite transitions (mesh drift, live equalizer bars, shimmer) pause automatically when closed, paused, or backgrounded.
+- **Lifecycle-Aware Animations** — Infinite transitions (mesh drift, live equalizer bars, shimmer) and `PlaybackScrubber` frame interpolation pause automatically when closed, paused, buffering, extracting, dragging, or backgrounded.
 
 ---
 
@@ -65,9 +68,9 @@ Native Android music streaming and offline playback app built with Kotlin, Jetpa
 - `com.cadence.music.data.network` — `NewPipeMusicRepository`, `OkHttpDownloader`, and `LyricsRepository`.
 - `com.cadence.music.data.download` — `OfflineDownloadManager` (staging, SAF/app subfolders, tagging, migration).
 - `com.cadence.music.data.recommender` — Behavioral `RecommendationEngine` (recency decay, completion rate, cooldown).
-- `com.cadence.music.player` — `CadencePlaybackService`, `PlayerController`, `QueuePreloader`, `PlaybackActionBridge`.
-- `com.cadence.music.util` — `MusicContentFilter`, `Mp4MetadataWriter`, `LocalAudioStorage`, `AudioFormatHelper`, `PaletteCache`, `NetworkMonitor`.
-- `com.cadence.music.ui` — Theme & `MotionTokens`, reusable components (`MiniPlayer`, `NowPlayingSheet`, `LyricsOverlay`, `QueueOverlay`), screens (`HomeScreen`, `NewScreen`, `RadioScreen`, `LibraryScreen`, `SearchScreen`, `DetailAndSettingsSheets`), and `MainViewModel`.
+- `com.cadence.music.player` — `CadencePlaybackService`, `PlayerController` (with isolated `playbackProgress: StateFlow<PlaybackProgress>`), `QueuePreloader`, `PlaybackActionBridge`.
+- `com.cadence.music.util` — `ArtworkUrlResolver`, `ArtworkUrlHelper`, `MusicContentFilter`, `Mp4MetadataWriter`, `LocalAudioStorage`, `AudioFormatHelper`, `PaletteCache`, `NetworkMonitor`.
+- `com.cadence.music.ui` — Theme & `MotionTokens`, reusable components (`CadenceArtworkImage`, `SinglePlaylistCover`, `PlaybackScrubber`, `MiniPlayer`, `NowPlayingSheet`, `LyricsOverlay`, `QueueOverlay`), screens (`HomeScreen`, `NewScreen`, `RadioScreen`, `LibraryScreen`, `SearchScreen`, `DetailAndSettingsSheets`), and `MainViewModel`.
 - `com.example.MainActivity` — Edge-to-edge host, translucent bottom bar, tab switching, and overlay routing.
 
 ---

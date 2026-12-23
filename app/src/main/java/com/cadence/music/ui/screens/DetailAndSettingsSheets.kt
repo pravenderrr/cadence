@@ -105,14 +105,16 @@ import com.cadence.music.data.model.PlaylistTrackSort
 import com.cadence.music.data.model.PlaylistWallTheme
 import com.cadence.music.data.model.Track
 import com.cadence.music.ui.components.ArtworkImage
+import com.cadence.music.ui.components.CadenceArtworkImage
 import com.cadence.music.ui.components.ClearHistoryConfirmDialog
 import com.cadence.music.ui.components.ListShimmerSkeleton
 import com.cadence.music.ui.components.OfflineBanner
-import com.cadence.music.ui.components.PlaylistCollageArtwork
 import com.cadence.music.ui.components.RenamePlaylistDialog
+import com.cadence.music.ui.components.SinglePlaylistCover
 import com.cadence.music.ui.components.TrackRowItem
 import com.cadence.music.ui.components.formatTime
 import com.cadence.music.ui.theme.LocalCadenceColors
+import com.cadence.music.util.ArtworkKind
 import com.cadence.music.util.AudioFormatHelper
 import com.cadence.music.util.PaletteCache
 
@@ -171,17 +173,21 @@ fun ArtistDetailScreen(
         contentPadding = PaddingValues(bottom = 120.dp)
     ) {
         item(contentType = "artist_header") {
+            val hasBanner = state.artist.bannerUrl.isNotBlank()
+            val heroUrl = if (hasBanner) state.artist.bannerUrl else state.artist.avatarUrl
+            val heroKind = if (hasBanner) ArtworkKind.BANNER else ArtworkKind.AVATAR
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(280.dp)
             ) {
-                ArtworkImage(
-                    url = state.artist.avatarUrl,
+                CadenceArtworkImage(
+                    url = heroUrl,
                     contentDescription = state.artist.name,
                     modifier = Modifier.fillMaxSize(),
                     shape = RoundedCornerShape(0.dp),
-                    iconSize = 64.dp
+                    iconSize = 64.dp,
+                    kind = heroKind
                 )
                 Box(
                     modifier = Modifier
@@ -209,24 +215,40 @@ fun ArtistDetailScreen(
                         tint = Color.White
                     )
                 }
-                Column(
+                Row(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .padding(horizontal = 20.dp, vertical = 12.dp)
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Text(
-                        text = state.artist.name,
-                        style = MaterialTheme.typography.displaySmall,
-                        color = MaterialTheme.colorScheme.onBackground,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (state.artist.subscriberText.isNotBlank()) {
-                        Text(
-                            text = state.artist.subscriberText,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = extras.secondaryText
+                    if (hasBanner && state.artist.avatarUrl.isNotBlank()) {
+                        CadenceArtworkImage(
+                            url = state.artist.avatarUrl,
+                            contentDescription = "${state.artist.name} photo",
+                            modifier = Modifier
+                                .size(64.dp)
+                                .border(1.5.dp, Color.White.copy(alpha = 0.25f), CircleShape),
+                            shape = CircleShape,
+                            iconSize = 28.dp,
+                            kind = ArtworkKind.AVATAR
                         )
+                    }
+                    Column {
+                        Text(
+                            text = state.artist.name,
+                            style = MaterialTheme.typography.displaySmall,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (state.artist.subscriberText.isNotBlank()) {
+                            Text(
+                                text = state.artist.subscriberText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = extras.secondaryText
+                            )
+                        }
                     }
                 }
             }
@@ -843,9 +865,10 @@ fun PlaylistDetailScreen(
                             .padding(horizontal = 24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        PlaylistCollageArtwork(
-                            previewUrls = previewUrls,
-                            fallbackCoverUrl = primaryArtUrl,
+                        SinglePlaylistCover(
+                            coverUrl = primaryArtUrl,
+                            firstTrackArtworkUrl = state.tracks.firstOrNull()?.artworkUrl.orEmpty()
+                                .ifBlank { previewUrls.firstOrNull().orEmpty() },
                             coverTheme = selectedTheme,
                             contentDescription = state.summary.title,
                             modifier = Modifier.size(228.dp),
