@@ -21,6 +21,8 @@ debug.keystore.base64
 *.jks
 app/build/
 .build-outputs/
+releases/
+*.apk
 .aistudio/
 .android-preview/
 

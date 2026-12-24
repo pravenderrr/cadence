@@ -87,9 +87,11 @@ Native Android music streaming and offline playback app built with Kotlin, Jetpa
 
 ## APK Download
 
-A freshly built debug APK (`v1.0`, `versionCode 1`, ~28.7 MB) is included in the repository at:
+Download the latest built APK directly from the repository's **[GitHub Releases](../../releases/latest)** page.
 
-- [`releases/Cadence-v1.0-debug.apk`](releases/Cadence-v1.0-debug.apk)
+To publish a new APK release automatically via GitHub Actions (`.github/workflows/android-ci.yml`):
+- Push a version tag: `git tag v1.0.0 && git push origin v1.0.0`, **or**
+- Open the **Actions** tab → **Android CI & Release** → **Run workflow** (uses `v1.0.0` by default).
 
 ---
 
@@ -105,7 +107,7 @@ Open the project in Android Studio or run from the command line:
 ./gradlew :app:testDebugUnitTest
 ```
 
-GitHub Actions (`.github/workflows/android-ci.yml`) automatically runs unit tests and builds/uploads `app-debug.apk` as a workflow artifact on pushes and pull requests to `main`.
+On pushes and pull requests to `main`, GitHub Actions runs unit tests and uploads the debug APK as a workflow artifact.
 
 > **Note:** No API keys are required for core streaming or lyrics playback. Release signing configs are managed via environment variables (`KEYSTORE_PATH`, `STORE_PASSWORD`, `KEY_PASSWORD`).
 
