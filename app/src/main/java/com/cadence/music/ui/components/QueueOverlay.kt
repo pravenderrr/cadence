@@ -1,9 +1,13 @@
 package com.cadence.music.ui.components
 
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,12 +36,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -45,12 +51,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.cadence.music.data.model.PlaybackScope
 import com.cadence.music.player.PlaybackUiState
 import com.cadence.music.ui.theme.LiveEqualizerBars
@@ -74,16 +88,43 @@ fun QueueOverlay(
     val crimson = if (isDark) DarkCrimson else LightCrimson
     val activeRowBg = if (isDark) DarkCrimson.copy(alpha = 0.16f) else LightCrimson.copy(alpha = 0.12f)
     val activeRowBorder = DarkCrimson.copy(alpha = 0.65f)
+    val draggedRowBg = if (isDark) Color(0xFF2C2C32) else Color(0xFF2A2A30)
 
     val density = LocalDensity.current
-    val rowHeightPx = with(density) { 64.dp.toPx() }
+    val edgeZonePx = with(density) { 64.dp.toPx() }
+    val maxAutoScrollPxPerSec = with(density) { 520.dp.toPx() }
+    val draggedElevationPx = with(density) { 10.dp.toPx() }
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val latestOnMoveItem by rememberUpdatedState(onMoveItem)
+
+    val dragState = remember(listState, scope) {
+        QueueDragReorderState(
+            listState = listState,
+            scope = scope,
+            edgeZonePx = edgeZonePx,
+            maxAutoScrollPxPerSec = maxAutoScrollPxPerSec,
+            onPickupHaptic = { haptic.performHapticFeedback(HapticFeedbackType.LongPress) },
+            onSwapHaptic = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) },
+            onCommitMove = { from, to -> latestOnMoveItem(from, to) }
+        )
+    }
+
+    DisposableEffect(dragState) {
+        onDispose { dragState.dispose() }
+    }
+
+    // Sync external queue into frozen local entries only when idle.
+    LaunchedEffect(playback.queue, playback.currentIndex) {
+        dragState.syncExternalQueue(playback.queue, playback.currentIndex)
+    }
 
     var hasInitialScrolled by remember { mutableStateOf(false) }
     var lastScrolledIndex by remember { mutableIntStateOf(-1) }
 
-    LaunchedEffect(playback.currentIndex, playback.queue.isNotEmpty()) {
-        if (playback.queue.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(playback.currentIndex, playback.queue.isNotEmpty(), dragState.isBusy) {
+        if (dragState.isBusy || playback.queue.isEmpty()) return@LaunchedEffect
         val targetIndex = playback.currentIndex.coerceIn(0, playback.queue.lastIndex)
         if (!hasInitialScrolled) {
             listState.scrollToItem(index = targetIndex, scrollOffset = 0)
@@ -92,7 +133,7 @@ fun QueueOverlay(
         } else if (targetIndex != lastScrolledIndex) {
             // Yield one frame so queue mutations settle before animating scroll
             withFrameNanos { }
-            if (!listState.isScrollInProgress) {
+            if (!listState.isScrollInProgress && !dragState.isBusy) {
                 listState.animateScrollToItem(index = targetIndex, scrollOffset = 0)
             }
             lastScrolledIndex = targetIndex
@@ -110,7 +151,8 @@ fun QueueOverlay(
             PlaybackScope.PLAYLIST -> "Playlist Only"
             else -> "Autoplay"
         }
-        val queueCount = playback.queue.size
+        val displayedQueue = dragState.entries
+        val queueCount = if (displayedQueue.isNotEmpty()) displayedQueue.size else playback.queue.size
         val countLabel = if (queueCount == 1) "1 track" else "$queueCount tracks"
 
         // Unified header: Up Next title + track count on left, Autoplay / Scope chip on right
@@ -188,29 +230,98 @@ fun QueueOverlay(
                 }
             }
         } else {
+            val latestDragState by rememberUpdatedState(dragState)
             LazyColumn(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
+                    .onGloballyPositioned { coords ->
+                        dragState.updateListRootOrigin(coords.positionInRoot())
+                    }
+                    // Single non-restarting list-level drag handler; captures strictly inside `≡` handle bounds.
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val hitKey = latestDragState.findHitHandleKey(down.position)
+                                ?: return@awaitEachGesture
+                            if (!latestDragState.startDrag(hitKey)) return@awaitEachGesture
+                            down.consume()
+                            val finishedNormally = drag(down.id) { change ->
+                                val dy = change.positionChange().y
+                                change.consume()
+                                latestDragState.onDragBy(dy)
+                            }
+                            if (finishedNormally) {
+                                latestDragState.onDragEnd()
+                            } else {
+                                latestDragState.onDragCancel()
+                            }
+                        }
+                    }
                     .testTag("queue_list"),
                 contentPadding = PaddingValues(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 itemsIndexed(
-                    items = playback.queue,
-                    key = { index, track -> "${index}_${track.id}" },
+                    items = displayedQueue,
+                    key = { _, entry -> entry.stableKey },
                     contentType = { _, _ -> "queue_item" }
-                ) { index, track ->
+                ) { index, entry ->
+                    val track = entry.track
                     val isPast = index < playback.currentIndex
                     val isCurrent = index == playback.currentIndex
                     val isUpcoming = index > playback.currentIndex
-                    var dragDelta by remember(index, playback.queue.size) { mutableFloatStateOf(0f) }
+                    val isDragged = entry.stableKey == dragState.draggingKey
 
-                    val rowModifier = Modifier
+                    DisposableEffect(entry.stableKey) {
+                        onDispose {
+                            dragState.removeHandleBounds(entry.stableKey)
+                        }
+                    }
+
+                    // Disable placement animation on the actively dragged row so Compose never
+                    // fights live graphicsLayer { translationY }; keep it smooth on neighbor rows.
+                    val placementModifier = if (isDragged) {
+                        Modifier.animateItem(
+                            fadeInSpec = null,
+                            placementSpec = null,
+                            fadeOutSpec = null
+                        )
+                    } else {
+                        Modifier.animateItem(
+                            placementSpec = spring(
+                                stiffness = Spring.StiffnessMediumLow,
+                                dampingRatio = Spring.DampingRatioNoBouncy
+                            )
+                        )
+                    }
+
+                    val rowModifier = placementModifier
                         .fillMaxWidth()
+                        .zIndex(if (isDragged) 1f else 0f)
+                        .graphicsLayer {
+                            if (isDragged) {
+                                val lift = dragState.liftFraction
+                                translationY = dragState.dragOffsetPx
+                                val scale = 1f + (0.03f * lift)
+                                scaleX = scale
+                                scaleY = scale
+                                shadowElevation = draggedElevationPx * lift
+                                shape = QueueRowShape
+                                clip = false
+                            } else {
+                                translationY = 0f
+                                scaleX = 1f
+                                scaleY = 1f
+                                shadowElevation = 0f
+                            }
+                        }
                         .clip(QueueRowShape)
                         .then(
                             when {
+                                isDragged -> Modifier
+                                    .background(draggedRowBg, QueueRowShape)
+                                    .border(0.75.dp, Color.White.copy(alpha = 0.28f), QueueRowShape)
                                 isCurrent && isDark -> Modifier
                                     .background(activeRowBg, QueueRowShape)
                                     .border(0.75.dp, activeRowBorder, QueueRowShape)
@@ -220,7 +331,7 @@ fun QueueOverlay(
                                 else -> Modifier
                             }
                         )
-                        .clickable { onJumpToIndex(index) }
+                        .clickable(enabled = !dragState.isBusy) { onJumpToIndex(index) }
                         .padding(
                             start = 8.dp,
                             end = if (isUpcoming) 0.dp else 12.dp,
@@ -283,42 +394,29 @@ fun QueueOverlay(
 
                         if (isUpcoming) {
                             IconButton(
-                                onClick = { onRemoveItem(index) }
+                                onClick = { if (!dragState.isBusy) onRemoveItem(index) },
+                                enabled = !dragState.isBusy
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
                                     contentDescription = "Remove from queue",
-                                    tint = Color.White.copy(alpha = 0.6f),
+                                    tint = Color.White.copy(alpha = if (dragState.isBusy) 0.25f else 0.6f),
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
-                            // Drag-to-reorder handle clamped strictly to upcoming items
+                            // 48dp drag handle bounds reported to the single list-level gesture handler.
                             Box(
                                 modifier = Modifier
                                     .size(48.dp)
-                                    .pointerInput(index, playback.queue.size, playback.currentIndex) {
-                                        detectVerticalDragGestures(
-                                            onDragStart = { dragDelta = 0f },
-                                            onDragEnd = { dragDelta = 0f },
-                                            onDragCancel = { dragDelta = 0f },
-                                            onVerticalDrag = { _, dragAmount ->
-                                                dragDelta += dragAmount
-                                                if (dragDelta > rowHeightPx * 0.7f && index < playback.queue.lastIndex) {
-                                                    onMoveItem(index, index + 1)
-                                                    dragDelta = 0f
-                                                } else if (dragDelta < -rowHeightPx * 0.7f && index > playback.currentIndex + 1) {
-                                                    onMoveItem(index, index - 1)
-                                                    dragDelta = 0f
-                                                }
-                                            }
-                                        )
+                                    .onGloballyPositioned { coords ->
+                                        dragState.updateHandleBounds(entry.stableKey, coords.boundsInRoot())
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.DragHandle,
                                     contentDescription = "Reorder track",
-                                    tint = Color.White.copy(alpha = 0.55f),
+                                    tint = Color.White.copy(alpha = if (isDragged) 0.95f else 0.55f),
                                     modifier = Modifier.size(22.dp)
                                 )
                             }

@@ -2,10 +2,12 @@ package com.cadence.music.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -114,6 +116,9 @@ import com.cadence.music.ui.components.SinglePlaylistCover
 import com.cadence.music.ui.components.TrackRowItem
 import com.cadence.music.ui.components.formatTime
 import com.cadence.music.ui.theme.LocalCadenceColors
+import com.cadence.music.ui.theme.MotionTokens
+import com.cadence.music.ui.theme.pressScale
+import com.cadence.music.ui.theme.rememberIsReducedMotion
 import com.cadence.music.util.ArtworkKind
 import com.cadence.music.util.AudioFormatHelper
 import com.cadence.music.util.PaletteCache
@@ -472,8 +477,14 @@ fun PlaylistDetailScreen(
 
     val targetTop = if (selectedTheme == PlaylistWallTheme.AUTO) autoTopColor else Color(selectedTheme.topHex).copy(alpha = 0.85f)
     val targetMid = if (selectedTheme == PlaylistWallTheme.AUTO) autoMidColor else Color(selectedTheme.midHex).copy(alpha = 0.50f)
-    val animTop by animateColorAsState(targetTop, tween(650), label = "pl_wall_top")
-    val animMid by animateColorAsState(targetMid, tween(650), label = "pl_wall_mid")
+    val isReducedMotion = rememberIsReducedMotion()
+    val tintSpec = if (isReducedMotion) {
+        snap()
+    } else {
+        tween<Color>(MotionTokens.AmbientTintDurationMs, easing = MotionTokens.StandardEaseOut)
+    }
+    val animTop by animateColorAsState(targetTop, tintSpec, label = "pl_wall_top")
+    val animMid by animateColorAsState(targetMid, tintSpec, label = "pl_wall_mid")
 
     val totalDurationMs = remember(state.tracks) { state.tracks.sumOf { it.durationMs.coerceAtLeast(0L) } }
     val totalMinutes = (totalDurationMs / 60_000L).coerceAtLeast(0L)
@@ -1578,23 +1589,44 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        val isReducedMotion = rememberIsReducedMotion()
+                        val chipColorSpec = if (isReducedMotion) {
+                            snap()
+                        } else {
+                            tween<Color>(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut)
+                        }
                         AppConfig.CROSSFADE_OPTIONS_SECONDS.forEach { seconds ->
                             val selected = prefs.crossfadeSeconds == seconds
+                            val chipInteraction = remember { MutableInteractionSource() }
+                            val containerColor by animateColorAsState(
+                                targetValue = if (selected) extras.accent else MaterialTheme.colorScheme.surfaceContainerHighest,
+                                animationSpec = chipColorSpec,
+                                label = "crossfade_chip_bg_$seconds"
+                            )
+                            val labelColor by animateColorAsState(
+                                targetValue = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
+                                animationSpec = chipColorSpec,
+                                label = "crossfade_chip_fg_$seconds"
+                            )
                             Surface(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
-                                    .clickable { onSelectCrossfadeSeconds(seconds) }
+                                    .pressScale(chipInteraction, pressedScale = 0.94f)
+                                    .clickable(
+                                        interactionSource = chipInteraction,
+                                        indication = androidx.compose.material3.ripple()
+                                    ) { onSelectCrossfadeSeconds(seconds) }
                                     .testTag("settings_crossfade_$seconds"),
                                 shape = RoundedCornerShape(10.dp),
-                                color = if (selected) extras.accent else MaterialTheme.colorScheme.surfaceContainerHighest
+                                color = containerColor
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Text(
                                         text = if (seconds == 0) "Off" else "${seconds}s",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
+                                        color = labelColor,
                                         maxLines = 1
                                     )
                                 }

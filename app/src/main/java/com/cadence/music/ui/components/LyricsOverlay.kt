@@ -1,7 +1,9 @@
 package com.cadence.music.ui.components
 
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -48,6 +50,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cadence.music.data.model.LyricsResult
 import com.cadence.music.player.PlaybackProgress
 import com.cadence.music.ui.theme.MotionTokens
+import com.cadence.music.ui.theme.rememberIsReducedMotion
 import kotlinx.coroutines.flow.StateFlow
 
 @Composable
@@ -58,203 +61,244 @@ fun LyricsOverlay(
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
     trackId: String? = null,
-    progressFlow: StateFlow<PlaybackProgress>? = null
+    progressFlow: StateFlow<PlaybackProgress>? = null,
+    positionMsProvider: (() -> Long)? = null
 ) {
+    val isReducedMotion = rememberIsReducedMotion()
+    // Key Crossfade strictly by display mode so progress ticks never cross-fade lyrics.
+    val displayState = if (isLoading) null else lyrics
+
     Box(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.Center
     ) {
-        when {
-            isLoading -> {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    CircularProgressIndicator(
-                        color = Color.White,
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(32.dp)
-                    )
-                    Text(
-                        text = "Searching synced lyrics…",
-                        color = Color.White.copy(alpha = 0.72f),
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                }
-            }
-
-            lyrics is LyricsResult.Synced -> {
-                val effectivePositionMs = if (progressFlow != null) {
-                    val snap by progressFlow.collectAsStateWithLifecycle()
-                    if (trackId == null || snap.trackId == trackId) snap.positionMs else 0L
-                } else {
-                    positionMs
-                }
-                val listState = rememberLazyListState()
-                val activeIndex by remember(lyrics.lines, effectivePositionMs) {
-                    derivedStateOf {
-                        val idx = lyrics.lines.indexOfLast { it.timeMs <= effectivePositionMs + 150L }
-                        idx.coerceAtLeast(0)
-                    }
-                }
-
-                // Smoothly center active lyric line inside the viewport
-                LaunchedEffect(activeIndex) {
-                    if (activeIndex in lyrics.lines.indices) {
-                        val viewportHeight = listState.layoutInfo.viewportSize.height
-                        val offset = if (viewportHeight > 0) -(viewportHeight / 3) else 0
-                        listState.animateScrollToItem(index = activeIndex, scrollOffset = offset)
-                    }
-                }
-
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 24.dp, vertical = 96.dp),
-                    verticalArrangement = Arrangement.spacedBy(20.dp)
-                ) {
-                    itemsIndexed(
-                        items = lyrics.lines,
-                        key = { idx, line -> "${idx}_${line.timeMs}" },
-                        contentType = { _, _ -> "lyric_line" }
-                    ) { idx, line ->
-                        val isActive = idx == activeIndex
-                        val distance = kotlin.math.abs(idx - activeIndex)
-                        val targetAlpha = when {
-                            isActive -> 1f
-                            distance == 1 -> 0.56f
-                            distance == 2 -> 0.34f
-                            else -> 0.19f
+        Crossfade(
+            targetState = displayState,
+            animationSpec = MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.ContentSwapDurationMs),
+            label = "lyrics_state_crossfade"
+        ) { target ->
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                when {
+                    target == null -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(32.dp)
+                            )
+                            Text(
+                                text = "Searching synced lyrics…",
+                                color = Color.White.copy(alpha = 0.72f),
+                                style = MaterialTheme.typography.bodyMedium
+                            )
                         }
-                        val alpha by animateFloatAsState(
-                            targetValue = targetAlpha,
-                            animationSpec = tween(260),
-                            label = "lyric_alpha"
-                        )
-                        val scale by animateFloatAsState(
-                            targetValue = if (isActive) 1.05f else 0.96f,
-                            animationSpec = MotionTokens.AppleSpringFluid,
-                            label = "lyric_scale"
-                        )
-                        val color by animateColorAsState(
-                            targetValue = if (isActive) Color.White else Color.White.copy(alpha = 0.85f),
-                            animationSpec = tween(260),
-                            label = "lyric_color"
-                        )
+                    }
 
-                        Text(
-                            text = line.text,
-                            style = TextStyle(
-                                color = color,
-                                fontSize = 25.sp,
-                                lineHeight = 33.sp,
-                                fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Bold,
-                                shadow = if (isActive) {
-                                    Shadow(
-                                        color = Color.White.copy(alpha = 0.38f),
-                                        offset = Offset.Zero,
-                                        blurRadius = 18f
-                                    )
-                                } else null
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .graphicsLayer {
-                                    this.alpha = alpha
-                                    scaleX = scale
-                                    scaleY = scale
-                                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0.5f)
+                    target is LyricsResult.Synced -> {
+                        val snapState = progressFlow?.collectAsStateWithLifecycle()
+                        val effectiveProvider: () -> Long = remember(trackId, positionMs, snapState, positionMsProvider) {
+                            positionMsProvider ?: {
+                                if (snapState != null) {
+                                    val snap = snapState.value
+                                    if (trackId == null || snap.trackId == trackId) snap.positionMs else 0L
+                                } else {
+                                    positionMs
                                 }
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { onSeek(line.timeMs) }
-                                .padding(vertical = 4.dp, horizontal = 4.dp)
+                            }
+                        }
+                        SyncedLyricsList(
+                            lyrics = target,
+                            positionMsProvider = effectiveProvider,
+                            isReducedMotion = isReducedMotion,
+                            onSeek = onSeek
                         )
                     }
-                    item {
-                        Spacer(modifier = Modifier.height(24.dp))
-                        Text(
-                            text = "Synced lyrics via ${lyrics.source}",
-                            color = Color.White.copy(alpha = 0.45f),
-                            style = MaterialTheme.typography.labelMedium
-                        )
+
+                    target is LyricsResult.Plain -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 24.dp, vertical = 32.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = target.text,
+                                color = Color.White.copy(alpha = 0.9f),
+                                fontSize = 20.sp,
+                                lineHeight = 30.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "Plain lyrics via ${target.source}",
+                                color = Color.White.copy(alpha = 0.48f),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+
+                    target is LyricsResult.Instrumental -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.padding(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MusicNote,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.7f),
+                                modifier = Modifier.size(44.dp)
+                            )
+                            Text(
+                                text = "Instrumental",
+                                color = Color.White,
+                                style = MaterialTheme.typography.headlineSmall
+                            )
+                            Text(
+                                text = "Enjoy the sound.",
+                                color = Color.White.copy(alpha = 0.65f),
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                    }
+
+                    target is LyricsResult.Unavailable -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.padding(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lyrics,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.55f),
+                                modifier = Modifier.size(44.dp)
+                            )
+                            Text(
+                                text = "No Lyrics Available",
+                                color = Color.White,
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = target.reason,
+                                color = Color.White.copy(alpha = 0.65f),
+                                style = MaterialTheme.typography.bodyMedium,
+                                textAlign = TextAlign.Center
+                            )
+                        }
                     }
                 }
             }
+        }
+    }
+}
 
-            lyrics is LyricsResult.Plain -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 24.dp, vertical = 32.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(
-                        text = lyrics.text,
-                        color = Color.White.copy(alpha = 0.9f),
-                        fontSize = 20.sp,
-                        lineHeight = 30.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Plain lyrics via ${lyrics.source}",
-                        color = Color.White.copy(alpha = 0.48f),
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
-            }
+@Composable
+private fun SyncedLyricsList(
+    lyrics: LyricsResult.Synced,
+    positionMsProvider: () -> Long,
+    isReducedMotion: Boolean,
+    onSeek: (Long) -> Unit
+) {
+    val listState = rememberLazyListState()
+    // Reads positionMsProvider() strictly inside derivedStateOf — never recreated on progress ticks!
+    val activeIndex by remember(lyrics) {
+        derivedStateOf {
+            val pos = positionMsProvider()
+            val idx = lyrics.lines.indexOfLast { it.timeMs <= pos + 150L }
+            idx.coerceAtLeast(0)
+        }
+    }
 
-            lyrics is LyricsResult.Instrumental -> {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.padding(32.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.MusicNote,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.7f),
-                        modifier = Modifier.size(44.dp)
-                    )
-                    Text(
-                        text = "Instrumental",
-                        color = Color.White,
-                        style = MaterialTheme.typography.headlineSmall
-                    )
-                    Text(
-                        text = "Enjoy the sound.",
-                        color = Color.White.copy(alpha = 0.65f),
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                }
+    // Smoothly center active lyric line inside the viewport
+    LaunchedEffect(activeIndex, isReducedMotion) {
+        if (activeIndex in lyrics.lines.indices) {
+            val viewportHeight = listState.layoutInfo.viewportSize.height
+            val offset = if (viewportHeight > 0) -(viewportHeight / 3) else 0
+            if (isReducedMotion) {
+                listState.scrollToItem(index = activeIndex, scrollOffset = offset)
+            } else {
+                listState.animateScrollToItem(index = activeIndex, scrollOffset = offset)
             }
+        }
+    }
 
-            lyrics is LyricsResult.Unavailable -> {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.padding(32.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Lyrics,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.55f),
-                        modifier = Modifier.size(44.dp)
-                    )
-                    Text(
-                        text = "No Lyrics Available",
-                        color = Color.White,
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Text(
-                        text = lyrics.reason,
-                        color = Color.White.copy(alpha = 0.65f),
-                        style = MaterialTheme.typography.bodyMedium,
-                        textAlign = TextAlign.Center
-                    )
-                }
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 24.dp, vertical = 96.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp)
+    ) {
+        itemsIndexed(
+            items = lyrics.lines,
+            key = { idx, line -> "${idx}_${line.timeMs}" },
+            contentType = { _, _ -> "lyric_line" }
+        ) { idx, line ->
+            val isActive = idx == activeIndex
+            val distance = kotlin.math.abs(idx - activeIndex)
+            val targetAlpha = when {
+                isActive -> 1f
+                distance == 1 -> 0.56f
+                distance == 2 -> 0.34f
+                else -> 0.19f
             }
+            val alphaState = animateFloatAsState(
+                targetValue = targetAlpha,
+                animationSpec = MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.ContentSwapDurationMs),
+                label = "lyric_alpha"
+            )
+            val scaleState = animateFloatAsState(
+                targetValue = if (isActive) 1.05f else 0.96f,
+                animationSpec = if (isReducedMotion) snap() else MotionTokens.SmoothLayoutSpring,
+                label = "lyric_scale"
+            )
+            val color by animateColorAsState(
+                targetValue = if (isActive) Color.White else Color.White.copy(alpha = 0.85f),
+                animationSpec = if (isReducedMotion) snap()
+                else tween(MotionTokens.ContentSwapDurationMs, easing = MotionTokens.StandardEaseOut),
+                label = "lyric_color"
+            )
+
+            Text(
+                text = line.text,
+                style = TextStyle(
+                    color = color,
+                    fontSize = 25.sp,
+                    lineHeight = 33.sp,
+                    fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Bold,
+                    shadow = if (isActive) {
+                        Shadow(
+                            color = Color.White.copy(alpha = 0.38f),
+                            offset = Offset.Zero,
+                            blurRadius = 18f
+                        )
+                    } else null
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer {
+                        this.alpha = alphaState.value
+                        val s = scaleState.value
+                        scaleX = s
+                        scaleY = s
+                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0.5f)
+                    }
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { onSeek(line.timeMs) }
+                    .padding(vertical = 4.dp, horizontal = 4.dp)
+            )
+        }
+        item {
+            Spacer(modifier = Modifier.height(24.dp))
+            Text(
+                text = "Synced lyrics via ${lyrics.source}",
+                color = Color.White.copy(alpha = 0.45f),
+                style = MaterialTheme.typography.labelMedium
+            )
         }
     }
 }

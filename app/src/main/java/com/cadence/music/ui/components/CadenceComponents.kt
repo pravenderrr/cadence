@@ -1,12 +1,20 @@
 package com.cadence.music.ui.components
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -97,8 +105,9 @@ import com.cadence.music.data.model.Track
 import com.cadence.music.ui.theme.LiveEqualizerBars
 import com.cadence.music.ui.theme.LocalCadenceColors
 import com.cadence.music.ui.theme.MotionTokens
-import com.cadence.music.ui.theme.applePressScale
+import com.cadence.music.ui.theme.pressScale
 import com.cadence.music.ui.theme.rememberIsAppResumed
+import com.cadence.music.ui.theme.rememberIsReducedMotion
 import com.cadence.music.util.ArtworkKind
 import com.cadence.music.util.ArtworkUrlResolver
 import java.io.File
@@ -240,7 +249,8 @@ fun ShimmerBox(
 ) {
     val extras = LocalCadenceColors.current
     val isResumed = rememberIsAppResumed()
-    if (!isResumed) {
+    val isReducedMotion = rememberIsReducedMotion()
+    if (!isResumed || isReducedMotion) {
         Box(modifier = modifier.clip(shape).background(extras.shimmerBase))
         return
     }
@@ -520,22 +530,27 @@ fun TrackRowItem(
     var menuExpanded by remember { mutableStateOf(false) }
     val rowInteraction = remember { MutableInteractionSource() }
     val dlStatus = downloadState?.let { DownloadStatus.fromName(it.status) }
-    var favBurst by remember(isFavorite) { mutableStateOf(isFavorite) }
+    val isReducedMotion = rememberIsReducedMotion()
     val favScaleAnim = remember { Animatable(1f) }
-    LaunchedEffect(isFavorite) {
-        if (isFavorite) {
+    LaunchedEffect(isFavorite, isReducedMotion) {
+        if (isFavorite && !isReducedMotion) {
             favScaleAnim.animateTo(1.26f, MotionTokens.AppleSpringColorBouncy)
             favScaleAnim.animateTo(1.0f, MotionTokens.AppleSpringSnappy)
         } else {
             favScaleAnim.snapTo(1f)
         }
     }
+    val favTint by animateColorAsState(
+        targetValue = if (isFavorite) extras.accent else extras.secondaryText,
+        animationSpec = if (isReducedMotion) snap() else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut),
+        label = "track_fav_tint"
+    )
 
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .applePressScale(rowInteraction, pressedScale = 0.985f)
+                .pressScale(rowInteraction, pressedScale = 0.985f)
                 .clickable(
                     interactionSource = rowInteraction,
                     indication = androidx.compose.material3.ripple()
@@ -592,32 +607,43 @@ fun TrackRowItem(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    when (dlStatus) {
-                        DownloadStatus.COMPLETED -> Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = "Downloaded",
-                            tint = extras.accent,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        DownloadStatus.QUEUED, DownloadStatus.DOWNLOADING -> CircularProgressIndicator(
-                            progress = { ((downloadState.progress).coerceIn(0, 100)) / 100f },
-                            modifier = Modifier.size(12.dp),
-                            color = extras.accent,
-                            strokeWidth = 1.5.dp
-                        )
-                        DownloadStatus.PAUSED -> Icon(
-                            imageVector = Icons.Rounded.PauseCircleOutline,
-                            contentDescription = "Download paused",
-                            tint = extras.secondaryText,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        DownloadStatus.FAILED -> Icon(
-                            imageVector = Icons.Rounded.ErrorOutline,
-                            contentDescription = "Download failed",
-                            tint = extras.accent,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        null -> {}
+                    AnimatedContent(
+                        targetState = dlStatus,
+                        transitionSpec = {
+                            (fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs)) +
+                                scaleIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs), initialScale = 0.72f)) togetherWith
+                                (fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs)) +
+                                    scaleOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs), targetScale = 0.72f))
+                        },
+                        label = "track_dl_status"
+                    ) { status ->
+                        when (status) {
+                            DownloadStatus.COMPLETED -> Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = "Downloaded",
+                                tint = extras.accent,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            DownloadStatus.QUEUED, DownloadStatus.DOWNLOADING -> CircularProgressIndicator(
+                                progress = { ((downloadState?.progress ?: 0).coerceIn(0, 100)) / 100f },
+                                modifier = Modifier.size(12.dp),
+                                color = extras.accent,
+                                strokeWidth = 1.5.dp
+                            )
+                            DownloadStatus.PAUSED -> Icon(
+                                imageVector = Icons.Rounded.PauseCircleOutline,
+                                contentDescription = "Download paused",
+                                tint = extras.secondaryText,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            DownloadStatus.FAILED -> Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = "Download failed",
+                                tint = extras.accent,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            null -> {}
+                        }
                     }
                     Text(
                         text = buildString {
@@ -658,7 +684,7 @@ fun TrackRowItem(
                 Icon(
                     imageVector = if (isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
                     contentDescription = if (isFavorite) "Remove ${track.title} from favorites" else "Favorite ${track.title}",
-                    tint = if (isFavorite) extras.accent else extras.secondaryText,
+                    tint = favTint,
                     modifier = Modifier
                         .size(20.dp)
                         .graphicsLayer {
@@ -1114,7 +1140,7 @@ fun formatTime(ms: Long): String {
     val totalSeconds = ms / 1000L
     val minutes = totalSeconds / 60L
     val seconds = totalSeconds % 60L
-    return String.format("%d:%02d", minutes, seconds)
+    return String.format(java.util.Locale.ROOT, "%d:%02d", minutes, seconds)
 }
 
 fun formatRemaining(positionMs: Long, durationMs: Long): String {

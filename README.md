@@ -57,9 +57,9 @@ Native Android music streaming and offline playback app built with Kotlin, Jetpa
 | --- | --- |
 | Language & UI | Kotlin `2.4.21`, Jetpack Compose (BOM `2026.06.01`), Material 3 |
 | Build & SDK | AGP `9.1.1`, KSP `2.3.14`, `minSdk 24`, `compileSdk / targetSdk 37`, Java 17 + Core Library Desugaring |
-| Streaming & Playback | `NewPipeExtractor v0.27.1`, Media3 (`exoplayer`, `session`, `ui`, `datasource-okhttp`) `1.6.1` |
+| Streaming & Playback | `NewPipeExtractor v0.27.1`, Media3 (`exoplayer`, `session`, `datasource-okhttp`) `1.6.1` |
 | Networking & Imaging | OkHttp `4.10.0`, Coil 3 (`3.1.0`), AndroidX Palette (`1.0.0`) |
-| Persistence & Storage | Room `2.7.0`, DataStore Preferences `1.1.7`, DocumentFile `1.0.1` |
+| Persistence & Storage | Room `2.7.0` (schema v5), DataStore Preferences `1.1.7`, DocumentFile `1.0.1` |
 | Lyrics | LRCLIB (`https://lrclib.net/api/get`, keyless) |
 
 ---
@@ -78,12 +78,34 @@ Native Android music streaming and offline playback app built with Kotlin, Jetpa
 
 ---
 
-## Building
+### Reliability & Performance Hardening
+- **Bounded Caches & Host-Scoped Cookies** — Quality-scoped LRU stream cache (`StreamCacheKey`), bounded mix/cursor caches, bounded LRU lyrics memory cache with HTTP `404`/blank negative caching (never caching `429`, `5xx`, or offline errors) cleared cleanly via Settings, and cookie injection scoped strictly to YouTube/GoogleVideo hosts with `CONSENT`/`SOCS` preservation.
+- **Race-Safe Lifecycle & Startup** — Async bounded cold-start restore of `contentSourceMode` and tab refresh states before initial Home/New loads, cancellation-safe search pagination cursors, atomic `ActiveNetworkTracker` handoff handling, repeat-boost gating on prior non-skip plays, and `Locale.ROOT` formatting for time/count labels.
+- **Memory, Battery & Recomposition** — Progress ticker parks while paused (with immediate syncs on pause, seek, and opening Now Playing), `LoudnessEnhancer` state caching, lazy scheme-aware `DataSource` with off-main-thread `SimpleCache` warmup, disk-only queue artwork preloading (`BlackholeDecoder`), safe owned-only `Bitmap.recycle()` in `PaletteCache`, batched `getDownloadsByIds` lookups, leaf-scoped high-frequency UI collectors, and narrowed ProGuard keeps.
 
-Open the project in Android Studio or build from the command line:
+---
+
+## APK Download
+
+A freshly built debug APK (`v1.0`, `versionCode 1`, ~28.7 MB) is included in the repository at:
+
+- [`releases/Cadence-v1.0-debug.apk`](releases/Cadence-v1.0-debug.apk)
+
+---
+
+## Building & Testing
+
+Open the project in Android Studio or run from the command line:
 
 ```bash
+# Build debug APK
 ./gradlew :app:assembleDebug
+
+# Run JVM & Robolectric unit tests (24 tests)
+./gradlew :app:testDebugUnitTest
 ```
 
+GitHub Actions (`.github/workflows/android-ci.yml`) automatically runs unit tests and builds/uploads `app-debug.apk` as a workflow artifact on pushes and pull requests to `main`.
+
 > **Note:** No API keys are required for core streaming or lyrics playback. Release signing configs are managed via environment variables (`KEYSTORE_PATH`, `STORE_PASSWORD`, `KEY_PASSWORD`).
+

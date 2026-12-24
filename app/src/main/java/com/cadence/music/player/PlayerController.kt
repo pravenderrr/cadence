@@ -160,6 +160,9 @@ class PlayerController(
         if (visible) {
             // Wake immediately with an accurate snapshot when NowPlaying opens.
             pushGuardedProgressSnapshot()
+            if (mediaController?.isPlaying == true && progressJob?.isActive != true) {
+                startProgressTicker()
+            }
         }
     }
 
@@ -199,6 +202,12 @@ class PlayerController(
                 )
             }
             pushGuardedProgressSnapshot()
+            if (isPlaying) {
+                startProgressTicker()
+            } else {
+                progressJob?.cancel()
+                progressJob = null
+            }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -313,7 +322,9 @@ class PlayerController(
         connectToService()
         observePreferences()
         observeConnectivity()
-        startProgressTicker()
+        if (mediaController?.isPlaying == true) {
+            startProgressTicker()
+        }
 
         playbackActionBridge.registerHandlers(
             onSkipNext = { skipToNext() },
@@ -335,7 +346,7 @@ class PlayerController(
         if (mediaController == null && !isConnectingController) {
             connectToService()
         }
-        if (progressJob?.isActive != true) {
+        if (mediaController?.isPlaying == true && progressJob?.isActive != true) {
             startProgressTicker()
         }
     }
@@ -578,6 +589,12 @@ class PlayerController(
                 positionTimestampMs = SystemClock.elapsedRealtime()
             )
         }
+        if (controller.isPlaying) {
+            startProgressTicker()
+        } else {
+            progressJob?.cancel()
+            progressJob = null
+        }
     }
 
     private fun resetProgressForTrack(track: Track) {
@@ -637,26 +654,29 @@ class PlayerController(
     }
 
     private fun startProgressTicker() {
-        progressJob?.cancel()
+        if (progressJob?.isActive == true) return
         progressJob = scope.launch {
             while (isActive) {
-                val controller = mediaController
+                val controller = mediaController ?: break
                 val activeTrack = _state.value.currentTrack
-                if (controller != null && activeTrack != null) {
-                    if (controller.isPlaying && controller.currentMediaItem?.mediaId == activeTrack.id) {
-                        val now = System.currentTimeMillis()
-                        if (lastTickTimeMs > 0L) {
-                            val delta = (now - lastTickTimeMs).coerceIn(0L, 1_500L)
-                            accumulatedListenMs += delta
-                        }
-                        lastTickTimeMs = now
-                        persistResumeSnapshotAsync(force = false)
+                if (!controller.isPlaying) {
+                    pushGuardedProgressSnapshot()
+                    break
+                }
+                if (activeTrack != null && controller.currentMediaItem?.mediaId == activeTrack.id) {
+                    val now = System.currentTimeMillis()
+                    if (lastTickTimeMs > 0L) {
+                        val delta = (now - lastTickTimeMs).coerceIn(0L, 1_500L)
+                        accumulatedListenMs += delta
                     }
+                    lastTickTimeMs = now
+                    persistResumeSnapshotAsync(force = false)
                     pushGuardedProgressSnapshot()
                 }
-                val intervalMs = if (isNowPlayingVisible && controller?.isPlaying == true) 120L else 400L
+                val intervalMs = if (isNowPlayingVisible) 120L else 400L
                 delay(intervalMs)
             }
+            progressJob = null
         }
     }
 

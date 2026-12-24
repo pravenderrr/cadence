@@ -1,5 +1,13 @@
 package com.cadence.music.ui.components
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
@@ -52,8 +60,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cadence.music.player.PlaybackProgress
 import com.cadence.music.player.PlaybackUiState
 import com.cadence.music.ui.theme.LocalCadenceColors
-import com.cadence.music.ui.theme.applePressScale
+import com.cadence.music.ui.theme.MotionTokens
 import com.cadence.music.ui.theme.artworkBackdropBlur
+import com.cadence.music.ui.theme.pressScale
+import com.cadence.music.ui.theme.rememberIsReducedMotion
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -79,13 +89,14 @@ fun MiniPlayer(
     val cardInteraction = remember { MutableInteractionSource() }
     var dragAccumulated by remember { mutableFloatStateOf(0f) }
 
+    val isReducedMotion = rememberIsReducedMotion()
     val shape = RoundedCornerShape(16.dp)
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp)
-            .applePressScale(cardInteraction, pressedScale = 0.985f)
+            .pressScale(cardInteraction, pressedScale = 0.985f)
             .clip(shape)
             .border(0.5.dp, extras.hairline, shape)
             .pointerInput(Unit) {
@@ -194,19 +205,48 @@ fun MiniPlayer(
                             },
                             modifier = Modifier.testTag("mini_play_pause_button")
                         ) {
-                            if (playback.isExtracting || playback.isBuffering) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(22.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = if (playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = if (playback.isPlaying) "Pause" else "Play",
-                                    tint = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.size(28.dp)
-                                )
+                            AnimatedContent(
+                                targetState = when {
+                                    playback.isExtracting || playback.isBuffering -> 0
+                                    playback.isPlaying -> 1
+                                    else -> 2
+                                },
+                                transitionSpec = {
+                                    (fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs)) +
+                                        scaleIn(
+                                            initialScale = 0.82f,
+                                            animationSpec = if (isReducedMotion) snap()
+                                            else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut)
+                                        )) togetherWith (
+                                        fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, 100)) +
+                                            scaleOut(
+                                                targetScale = 0.82f,
+                                                animationSpec = if (isReducedMotion) snap()
+                                                else tween(100, easing = MotionTokens.ExitEaseIn)
+                                            )
+                                        )
+                                },
+                                label = "mini_play_pause_icon"
+                            ) { state ->
+                                when (state) {
+                                    0 -> CircularProgressIndicator(
+                                        modifier = Modifier.size(22.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    1 -> Icon(
+                                        imageVector = Icons.Rounded.Pause,
+                                        contentDescription = "Pause",
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                    else -> Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = "Play",
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                }
                             }
                         }
                         IconButton(
@@ -248,21 +288,40 @@ private fun MiniPlayerProgressRail(
     railColor: Color,
     fillColor: Color
 ) {
-    val progressFraction = if (progressFlow != null) {
-        val snap by progressFlow.collectAsStateWithLifecycle()
-        if (snap.trackId == trackId && snap.durationMs > 0L) {
-            (snap.positionMs.toFloat() / snap.durationMs.toFloat()).coerceIn(0f, 1f)
-        } else 0f
-    } else if (fallbackDurationMs > 0L) {
-        (fallbackPositionMs.toFloat() / fallbackDurationMs.toFloat()).coerceIn(0f, 1f)
-    } else 0f
+    // Keep State un-delegated so reading `.value` inside drawBehind skips recomposition completely.
+    val snapState = progressFlow?.collectAsStateWithLifecycle()
+    val progressProvider: () -> Float = remember(trackId, fallbackPositionMs, fallbackDurationMs, snapState) {
+        {
+            if (snapState != null) {
+                val snap = snapState.value
+                if (snap.trackId == trackId && snap.durationMs > 0L) {
+                    (snap.positionMs.toFloat() / snap.durationMs.toFloat()).coerceIn(0f, 1f)
+                } else 0f
+            } else if (fallbackDurationMs > 0L) {
+                (fallbackPositionMs.toFloat() / fallbackDurationMs.toFloat()).coerceIn(0f, 1f)
+            } else 0f
+        }
+    }
+    MiniPlayerProgressRailBar(
+        progressProvider = progressProvider,
+        railColor = railColor,
+        fillColor = fillColor
+    )
+}
 
+@Composable
+private fun MiniPlayerProgressRailBar(
+    progressProvider: () -> Float,
+    railColor: Color,
+    fillColor: Color
+) {
     Spacer(
         modifier = Modifier
             .fillMaxWidth()
             .height(2.dp)
             .drawBehind {
                 drawRect(color = railColor)
+                val progressFraction = progressProvider().coerceIn(0f, 1f)
                 if (progressFraction > 0f) {
                     drawRect(
                         color = fillColor,

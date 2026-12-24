@@ -2,9 +2,10 @@ package com.cadence.music.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -29,6 +30,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -115,7 +117,9 @@ import com.cadence.music.ui.components.SectionHeader
 import com.cadence.music.ui.components.SinglePlaylistCover
 import com.cadence.music.ui.components.TrackRowItem
 import com.cadence.music.ui.theme.LocalCadenceColors
-import com.cadence.music.ui.theme.applePressScale
+import com.cadence.music.ui.theme.MotionTokens
+import com.cadence.music.ui.theme.pressScale
+import com.cadence.music.ui.theme.rememberIsReducedMotion
 import com.cadence.music.ui.viewmodel.LibraryFilter
 import com.cadence.music.util.ArtworkKind
 import com.cadence.music.util.AudioFormatHelper
@@ -189,6 +193,8 @@ fun LibraryScreen(
     var showSortMenu by remember { mutableStateOf(false) }
     val ptrState = rememberPullToRefreshState()
     val listState = rememberLazyListState()
+    val gridState = rememberLazyGridState()
+    val isReducedMotion = rememberIsReducedMotion()
     val collapseFraction by remember {
         derivedStateOf {
             when {
@@ -382,22 +388,33 @@ fun LibraryScreen(
                             },
                             interactionSource = toggleInteraction,
                             modifier = Modifier
-                                .applePressScale(toggleInteraction, pressedScale = 0.88f)
+                                .pressScale(toggleInteraction, pressedScale = 0.88f)
                                 .testTag("library_view_mode_toggle")
                         ) {
-                            Icon(
-                                imageVector = if (collectionViewMode == CollectionViewMode.GRID) {
-                                    Icons.Rounded.ViewList
-                                } else {
-                                    Icons.Rounded.GridView
+                            AnimatedContent(
+                                targetState = collectionViewMode,
+                                transitionSpec = {
+                                    (fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs)) +
+                                        scaleIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs), initialScale = 0.8f)) togetherWith
+                                        (fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs)) +
+                                            scaleOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs), targetScale = 0.8f))
                                 },
-                                contentDescription = if (collectionViewMode == CollectionViewMode.GRID) {
-                                    "Switch to list view"
-                                } else {
-                                    "Switch to grid view"
-                                },
-                                tint = extras.accent
-                            )
+                                label = "library_view_mode_icon"
+                            ) { mode ->
+                                Icon(
+                                    imageVector = if (mode == CollectionViewMode.GRID) {
+                                        Icons.Rounded.ViewList
+                                    } else {
+                                        Icons.Rounded.GridView
+                                    },
+                                    contentDescription = if (mode == CollectionViewMode.GRID) {
+                                        "Switch to list view"
+                                    } else {
+                                        "Switch to grid view"
+                                    },
+                                    tint = extras.accent
+                                )
+                            }
                         }
                     }
                     when {
@@ -466,12 +483,15 @@ fun LibraryScreen(
         AnimatedContent(
             targetState = Pair(filter, useGridContainer),
             transitionSpec = {
-                fadeIn(tween(170)) togetherWith fadeOut(tween(120))
+                (fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.ContentSwapDurationMs)) +
+                    scaleIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.ContentSwapDurationMs), initialScale = 0.985f)) togetherWith
+                    fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.ContentExitDurationMs))
             },
             label = "library_collection_layout"
         ) { (activeFilter, isGrid) ->
         if (isGrid) {
             LazyVerticalGrid(
+                state = gridState,
                 columns = GridCells.Fixed(2),
                 modifier = Modifier
                     .fillMaxSize()
@@ -574,12 +594,17 @@ fun LibraryScreen(
                                 previewArtworkUrls = previews
                             )
                             var menuOpen by remember { mutableStateOf(false) }
+                            val cardInteraction = remember { MutableInteractionSource() }
 
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .wrapContentHeight()
-                                    .clickable { onOpenPlaylist(summary) }
+                                    .pressScale(cardInteraction, pressedScale = 0.96f)
+                                    .clickable(
+                                        interactionSource = cardInteraction,
+                                        indication = androidx.compose.material3.ripple()
+                                    ) { onOpenPlaylist(summary) }
                                     .padding(bottom = 6.dp)
                             ) {
                                 Box(
@@ -707,12 +732,17 @@ fun LibraryScreen(
                                 isAlbum = true
                             )
                             var menuOpen by remember { mutableStateOf(false) }
+                            val albumInteraction = remember { MutableInteractionSource() }
 
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .wrapContentHeight()
-                                    .clickable { onOpenPlaylist(summary) }
+                                    .pressScale(albumInteraction, pressedScale = 0.96f)
+                                    .clickable(
+                                        interactionSource = albumInteraction,
+                                        indication = androidx.compose.material3.ripple()
+                                    ) { onOpenPlaylist(summary) }
                                     .padding(bottom = 6.dp)
                             ) {
                                 Box(
@@ -830,12 +860,17 @@ fun LibraryScreen(
                             contentType = { "artist_grid_card" }
                         ) { artist ->
                             var menuOpen by remember { mutableStateOf(false) }
+                            val artistInteraction = remember { MutableInteractionSource() }
 
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .wrapContentHeight()
-                                    .clickable { onOpenSavedArtist(artist) }
+                                    .pressScale(artistInteraction, pressedScale = 0.96f)
+                                    .clickable(
+                                        interactionSource = artistInteraction,
+                                        indication = androidx.compose.material3.ripple()
+                                    ) { onOpenSavedArtist(artist) }
                                     .padding(top = 4.dp, bottom = 6.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {

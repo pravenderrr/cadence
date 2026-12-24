@@ -56,6 +56,9 @@ class CadencePlaybackService : MediaSessionService() {
     private var exoPlayer: ExoPlayer? = null
     private var audioSessionListener: Player.Listener? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var activeEnhancerSessionId: Int = C.AUDIO_SESSION_ID_UNSET
+    private var activeEnhancerEnabled: Boolean = false
+    private var activeEnhancerGainMb: Int = 0
     private var normalizationEnabled: Boolean = AppConfig.DEFAULT_VOLUME_NORMALIZATION
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val isReleased = AtomicBoolean(false)
@@ -70,6 +73,10 @@ class CadencePlaybackService : MediaSessionService() {
         createNotificationChannel()
 
         val appContainer = (application as CadenceApp).container
+        // Warm SimpleCache off the main thread so playback DataSource construction stays non-blocking.
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching { appContainer.streamCacheProvider.getCache() }
+        }
         val dataSourceFactory = appContainer.streamCacheProvider.createPlaybackDataSourceFactory()
 
         val mediaSourceFactory = DefaultMediaSourceFactory(this)
@@ -234,14 +241,38 @@ class CadencePlaybackService : MediaSessionService() {
     }
 
     private fun reconfigureLoudnessEnhancer(audioSessionId: Int) {
+        val targetGainMb = AppConfig.NORMALIZATION_TARGET_GAIN_MB
+        val shouldEnable = normalizationEnabled &&
+            audioSessionId != C.AUDIO_SESSION_ID_UNSET &&
+            audioSessionId > 0
+        if (activeEnhancerSessionId == audioSessionId &&
+            activeEnhancerEnabled == shouldEnable &&
+            activeEnhancerGainMb == targetGainMb &&
+            (shouldEnable == (loudnessEnhancer != null))
+        ) {
+            return
+        }
         runCatching {
-            loudnessEnhancer?.release()
-            loudnessEnhancer = null
-            if (normalizationEnabled && audioSessionId != C.AUDIO_SESSION_ID_UNSET && audioSessionId > 0) {
+            if (!shouldEnable) {
+                loudnessEnhancer?.release()
+                loudnessEnhancer = null
+                activeEnhancerSessionId = C.AUDIO_SESSION_ID_UNSET
+                activeEnhancerEnabled = false
+                activeEnhancerGainMb = 0
+            } else if (loudnessEnhancer != null && activeEnhancerSessionId == audioSessionId) {
+                loudnessEnhancer?.setTargetGain(targetGainMb)
+                loudnessEnhancer?.enabled = true
+                activeEnhancerEnabled = true
+                activeEnhancerGainMb = targetGainMb
+            } else {
+                loudnessEnhancer?.release()
                 loudnessEnhancer = LoudnessEnhancer(audioSessionId).apply {
-                    setTargetGain(AppConfig.NORMALIZATION_TARGET_GAIN_MB)
+                    setTargetGain(targetGainMb)
                     enabled = true
                 }
+                activeEnhancerSessionId = audioSessionId
+                activeEnhancerEnabled = true
+                activeEnhancerGainMb = targetGainMb
             }
         }
     }
@@ -318,6 +349,9 @@ class CadencePlaybackService : MediaSessionService() {
         audioSessionListener = null
         runCatching { loudnessEnhancer?.release() }
         loudnessEnhancer = null
+        activeEnhancerSessionId = C.AUDIO_SESSION_ID_UNSET
+        activeEnhancerEnabled = false
+        activeEnhancerGainMb = 0
         runCatching {
             mediaSession?.release()
         }

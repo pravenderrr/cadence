@@ -1,5 +1,11 @@
 package com.cadence.music.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -67,7 +73,9 @@ import com.cadence.music.ui.components.SectionHeader
 import com.cadence.music.ui.components.TrackRowItem
 import com.cadence.music.ui.theme.CollapsingStickyHeader
 import com.cadence.music.ui.theme.LocalCadenceColors
-import com.cadence.music.ui.theme.applePressScale
+import com.cadence.music.ui.theme.MotionTokens
+import com.cadence.music.ui.theme.pressScale
+import com.cadence.music.ui.theme.rememberIsReducedMotion
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -106,6 +114,7 @@ fun HomeScreen(
     onConsumeReselectTick: (Int) -> Boolean = { true }
 ) {
     val extras = LocalCadenceColors.current
+    val isReducedMotion = rememberIsReducedMotion()
     val ptrState = rememberPullToRefreshState()
     LaunchedEffect(reselectTick) {
         if (reselectTick > 0 && onConsumeReselectTick(reselectTick)) {
@@ -188,11 +197,22 @@ fun HomeScreen(
                         onClick = onToggleTheme,
                         modifier = Modifier.testTag("home_theme_toggle_button")
                     ) {
-                        Icon(
-                            imageVector = if (extras.isDark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-                            contentDescription = "Toggle light or dark mode",
-                            tint = extras.accent
-                        )
+                        AnimatedContent(
+                            targetState = extras.isDark,
+                            transitionSpec = {
+                                (fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs)) +
+                                    scaleIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs), initialScale = 0.78f)) togetherWith
+                                    (fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs)) +
+                                        scaleOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs), targetScale = 0.78f))
+                            },
+                            label = "home_theme_icon"
+                        ) { dark ->
+                            Icon(
+                                imageVector = if (dark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                                contentDescription = "Toggle light or dark mode",
+                                tint = extras.accent
+                            )
+                        }
                     }
                     IconButton(
                         onClick = onOpenSettings,
@@ -236,8 +256,8 @@ fun HomeScreen(
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             itemsIndexed(
-                                items = feed.topPicks,
-                                key = { _, t -> "tp_${t.id}" },
+                                items = feed.topPicks.distinctBy { it.id },
+                                key = { _, t -> "home_tp_${t.id}" },
                                 contentType = { _, _ -> "top_pick_card" }
                             ) { _, track ->
                                 TopPickCard(
@@ -259,7 +279,10 @@ fun HomeScreen(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            itemsIndexed(feed.recentlyPlayed, key = { _, t -> "rp_${t.id}" }) { _, track ->
+                            itemsIndexed(
+                                items = feed.recentlyPlayed.distinctBy { it.id },
+                                key = { _, t -> "home_rp_${t.id}" }
+                            ) { _, track ->
                                 SquareTrackCard(
                                     track = track,
                                     isCurrent = track.id == currentTrackId,
@@ -274,7 +297,7 @@ fun HomeScreen(
             // 4-Row Swipeable Quick Picks Grid
             if (feed.quickPicks.isNotEmpty()) {
                 item(contentType = "shelf_quick_picks") {
-                    val columns = feed.quickPicks.chunked(4)
+                    val columns = feed.quickPicks.distinctBy { it.id }.chunked(4)
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         SectionHeader(
                             title = "Quick Picks",
@@ -285,30 +308,34 @@ fun HomeScreen(
                             contentPadding = PaddingValues(horizontal = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            items(columns.size, contentType = { "quick_pick_col" }) { colIndex ->
-                                val colTracks = columns[colIndex]
+                            items(
+                                items = columns,
+                                key = { col -> "home_qp_col_${col.joinToString("_") { it.id }}" },
+                                contentType = { "quick_pick_col" }
+                            ) { colTracks ->
                                 Column(modifier = Modifier.fillParentMaxWidth(0.92f)) {
                                     colTracks.forEachIndexed { rowIdx, track ->
-                                        val globalIdx = colIndex * 4 + rowIdx
-                                        TrackRowItem(
-                                            track = track,
-                                            isCurrent = track.id == currentTrackId,
-                                            isFavorite = track.id in favoriteIds,
-                                            onClick = { onPlaySingleTrack(track, "home_quick_picks") },
-                                            onPlayNext = { onPlayNext(track) },
-                                            onAddToQueue = { onAddToQueue(track) },
-                                            onToggleFavorite = { onToggleFavorite(track) },
-                                            onAddToPlaylist = { onAddToPlaylist(track) },
-                                            onDislike = { onDislike(track) },
-                                            onOpenArtist = { onOpenArtist(track) },
-                                            showDivider = rowIdx < colTracks.lastIndex,
-                                            downloadState = downloadMap[track.id],
-                                            onDownload = { onDownloadTrack(track) },
-                                            onCancelDownload = { onCancelDownload(track.id) },
-                                            onRetryDownload = { onRetryDownload(track.id) },
-                                            onDeleteDownload = { onDeleteDownload(track.id) },
-                                            isPlaying = isPlaying
-                                        )
+                                        androidx.compose.runtime.key("home_qp_${track.id}") {
+                                            TrackRowItem(
+                                                track = track,
+                                                isCurrent = track.id == currentTrackId,
+                                                isFavorite = track.id in favoriteIds,
+                                                onClick = { onPlaySingleTrack(track, "home_quick_picks") },
+                                                onPlayNext = { onPlayNext(track) },
+                                                onAddToQueue = { onAddToQueue(track) },
+                                                onToggleFavorite = { onToggleFavorite(track) },
+                                                onAddToPlaylist = { onAddToPlaylist(track) },
+                                                onDislike = { onDislike(track) },
+                                                onOpenArtist = { onOpenArtist(track) },
+                                                showDivider = rowIdx < colTracks.lastIndex,
+                                                downloadState = downloadMap[track.id],
+                                                onDownload = { onDownloadTrack(track) },
+                                                onCancelDownload = { onCancelDownload(track.id) },
+                                                onRetryDownload = { onRetryDownload(track.id) },
+                                                onDeleteDownload = { onDeleteDownload(track.id) },
+                                                isPlaying = isPlaying
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -326,7 +353,10 @@ fun HomeScreen(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            itemsIndexed(feed.listenAgain, key = { _, t -> "la_${t.id}" }) { _, track ->
+                            itemsIndexed(
+                                items = feed.listenAgain.distinctBy { it.id },
+                                key = { _, t -> "home_la_${t.id}" }
+                            ) { _, track ->
                                 SquareTrackCard(
                                     track = track,
                                     isCurrent = track.id == currentTrackId,
@@ -347,7 +377,10 @@ fun HomeScreen(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            itemsIndexed(feed.forgottenFavorites, key = { _, t -> "ff_${t.id}" }) { _, track ->
+                            itemsIndexed(
+                                items = feed.forgottenFavorites.distinctBy { it.id },
+                                key = { _, t -> "home_ff_${t.id}" }
+                            ) { _, track ->
                                 SquareTrackCard(
                                     track = track,
                                     isCurrent = track.id == currentTrackId,
@@ -472,7 +505,7 @@ private fun TopPickCard(
     Column(
         modifier = Modifier
             .width(236.dp)
-            .applePressScale(interaction, pressedScale = 0.96f)
+            .pressScale(interaction, pressedScale = 0.96f)
             .clickable(
                 interactionSource = interaction,
                 indication = androidx.compose.material3.ripple(),
@@ -555,7 +588,7 @@ private fun SquareTrackCard(
         modifier = Modifier
             .width(152.dp)
             .wrapContentHeight()
-            .applePressScale(interaction, pressedScale = 0.96f)
+            .pressScale(interaction, pressedScale = 0.96f)
             .clickable(
                 interactionSource = interaction,
                 indication = androidx.compose.material3.ripple(),

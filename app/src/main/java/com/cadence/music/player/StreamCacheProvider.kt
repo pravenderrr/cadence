@@ -85,41 +85,51 @@ class StreamCacheProvider(
     fun createPlaybackDataSourceFactory(): DataSource.Factory {
         val okHttpFactory = buildOkHttpUpstreamFactory()
         val localDefaultFactory = DefaultDataSource.Factory(appContext, okHttpFactory)
-        val cacheFactory = CacheDataSource.Factory()
-            .setCache(getCache())
-            .setUpstreamDataSourceFactory(okHttpFactory)
-            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        val cacheFactoryProvider = {
+            CacheDataSource.Factory()
+                .setCache(getCache())
+                .setUpstreamDataSourceFactory(okHttpFactory)
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        }
 
         return DataSource.Factory {
-            val localDataSource = localDefaultFactory.createDataSource()
-            val cacheDataSource = cacheFactory.createDataSource()
             object : DataSource {
-                private var active: DataSource = cacheDataSource
+                private val transferListeners = mutableListOf<TransferListener>()
+                private var active: DataSource? = null
 
                 override fun addTransferListener(transferListener: TransferListener) {
-                    localDataSource.addTransferListener(transferListener)
-                    cacheDataSource.addTransferListener(transferListener)
+                    transferListeners.add(transferListener)
+                    active?.addTransferListener(transferListener)
                 }
 
                 override fun open(dataSpec: DataSpec): Long {
-                    val scheme = dataSpec.uri.scheme?.lowercase()
-                    active = if (scheme == "content" || scheme == "file") {
-                        localDataSource
-                    } else {
-                        cacheDataSource
+                    active?.let { prev ->
+                        runCatching { prev.close() }
+                        active = null
                     }
-                    return active.open(dataSpec)
+                    val scheme = dataSpec.uri.scheme?.lowercase()
+                    val created = if (scheme == "content" || scheme == "file") {
+                        localDefaultFactory.createDataSource()
+                    } else {
+                        cacheFactoryProvider().createDataSource()
+                    }
+                    transferListeners.forEach { created.addTransferListener(it) }
+                    active = created
+                    return created.open(dataSpec)
                 }
 
                 override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
-                    active.read(buffer, offset, length)
+                    active?.read(buffer, offset, length) ?: -1
 
-                override fun getUri(): Uri? = active.uri
+                override fun getUri(): Uri? = active?.uri
 
-                override fun getResponseHeaders(): Map<String, List<String>> = active.responseHeaders
+                override fun getResponseHeaders(): Map<String, List<String>> =
+                    active?.responseHeaders.orEmpty()
 
                 override fun close() {
-                    active.close()
+                    val toClose = active
+                    active = null
+                    toClose?.close()
                 }
             }
         }

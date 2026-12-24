@@ -1,15 +1,23 @@
 package com.cadence.music.ui.theme
 
+import android.database.ContentObserver
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -63,31 +72,115 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
  *    `Canvas { }` / `drawWithCache { }` so animations bypass Composition completely.
  */
 object MotionTokens {
+    // ── Curves ──
+    val StandardEaseOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+    val ExitEaseIn = CubicBezierEasing(0.4f, 0f, 1f, 1f)
+
+    // ── Duration Bands ──
+    const val MicroDurationMs = 140
+    const val ContentSwapDurationMs = 220
+    const val ContentExitDurationMs = 160
+    const val TransitionDurationMs = 280
+    const val TransitionExitDurationMs = 210
+    const val AmbientTintDurationMs = 520
+
+    // ── Tactile Springs ──
+    val SnappySpring = spring<Float>(
+        dampingRatio = 0.85f,
+        stiffness = Spring.StiffnessMedium
+    )
+
+    val SmoothLayoutSpring = spring<Float>(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMediumLow
+    )
+
+    val SettleSpring = spring<Float>(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMediumLow
+    )
+
+    val SettleSpringIntOffset = spring<IntOffset>(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMediumLow
+    )
+
+    // ── Existing Aliases (preserved for full backward compatibility) ──
     val AppleSpringSnappy = spring<Float>(
         dampingRatio = 0.72f,
         stiffness = Spring.StiffnessMedium
     )
 
-    val AppleSpringFluid = spring<Float>(
-        dampingRatio = Spring.DampingRatioNoBouncy,
-        stiffness = Spring.StiffnessMediumLow
-    )
+    val AppleSpringFluid = SmoothLayoutSpring
 
-    val AppleSpringGentle = spring<Float>(
-        dampingRatio = Spring.DampingRatioNoBouncy,
-        stiffness = Spring.StiffnessMediumLow
-    )
+    val AppleSpringGentle = SmoothLayoutSpring
 
-    val AppleSpringIntOffset = spring<IntOffset>(
-        dampingRatio = Spring.DampingRatioNoBouncy,
-        stiffness = Spring.StiffnessMediumLow
-    )
+    val AppleSpringIntOffset = SettleSpringIntOffset
 
     val AppleSpringColorBouncy = spring<Float>(
         dampingRatio = 0.58f,
         stiffness = Spring.StiffnessMedium
     )
+
+    fun enterTweenFloat(reducedMotion: Boolean, durationMs: Int = ContentSwapDurationMs) =
+        if (reducedMotion) snap<Float>() else tween<Float>(durationMs, easing = StandardEaseOut)
+
+    fun exitTweenFloat(reducedMotion: Boolean, durationMs: Int = ContentExitDurationMs) =
+        if (reducedMotion) snap<Float>() else tween<Float>(durationMs, easing = ExitEaseIn)
+
+    fun enterTweenIntOffset(reducedMotion: Boolean, durationMs: Int = TransitionDurationMs) =
+        if (reducedMotion) snap<IntOffset>() else tween<IntOffset>(durationMs, easing = StandardEaseOut)
+
+    fun exitTweenIntOffset(reducedMotion: Boolean, durationMs: Int = TransitionExitDurationMs) =
+        if (reducedMotion) snap<IntOffset>() else tween<IntOffset>(durationMs, easing = ExitEaseIn)
 }
+
+/**
+ * Reads system `ANIMATOR_DURATION_SCALE` live via a lifecycle-aware [ContentObserver]
+ * (and refreshes on every ON_RESUME), never caching once or touching non-public Compose locals.
+ */
+@Composable
+fun rememberAnimatorDurationScale(): Float {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    fun readScale(): Float = runCatching {
+        Settings.Global.getFloat(
+            context.contentResolver,
+            Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f
+        )
+    }.getOrDefault(1f).coerceAtLeast(0f)
+
+    var scale by remember(context) { mutableFloatStateOf(readScale()) }
+
+    DisposableEffect(context, lifecycleOwner) {
+        val resolver = context.contentResolver
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                scale = readScale()
+            }
+        }
+        val uri = Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE)
+        if (uri != null) {
+            runCatching { resolver.registerContentObserver(uri, false, observer) }
+        }
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                scale = readScale()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
+        onDispose {
+            runCatching { resolver.unregisterContentObserver(observer) }
+            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
+        }
+    }
+    return scale
+}
+
+@Composable
+fun rememberIsReducedMotion(): Boolean = rememberAnimatorDurationScale() <= 0f
 
 /**
  * Tracks whether the host Lifecycle is currently RESUMED so infinite animations
@@ -117,20 +210,29 @@ fun rememberIsAppResumed(): Boolean {
 
 /**
  * Zero-recomposition tactile spring press-scale.
- * Holds an `Animatable` inside the modifier and reads `.value` strictly inside
- * `graphicsLayer { }`, never triggering recomposition of card or button subtrees.
+ * Requires the exact [MutableInteractionSource] shared with the element's `.clickable()`
+ * or `.combinedClickable()` so presses always animate reliably.
+ * Reads `.value` strictly inside `graphicsLayer { }` and checks `MotionDurationScale`
+ * inside the coroutine context (never dividing by `0f`).
  */
-fun Modifier.applePressScale(
+fun Modifier.pressScale(
     interactionSource: MutableInteractionSource,
     pressedScale: Float = 0.96f
 ): Modifier = composed {
     val isPressed by interactionSource.collectIsPressedAsState()
+    val isReducedMotion = rememberIsReducedMotion()
     val scaleAnim = remember { Animatable(1f) }
-    LaunchedEffect(isPressed, pressedScale) {
-        scaleAnim.animateTo(
-            targetValue = if (isPressed) pressedScale else 1f,
-            animationSpec = MotionTokens.AppleSpringSnappy
-        )
+    LaunchedEffect(isPressed, pressedScale, isReducedMotion) {
+        val target = if (isPressed) pressedScale else 1f
+        val ctxScale = coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
+        if (isReducedMotion || ctxScale <= 0f) {
+            scaleAnim.snapTo(target)
+        } else {
+            scaleAnim.animateTo(
+                targetValue = target,
+                animationSpec = MotionTokens.SnappySpring
+            )
+        }
     }
     this.graphicsLayer {
         val s = scaleAnim.value
@@ -138,6 +240,14 @@ fun Modifier.applePressScale(
         scaleY = s
     }
 }
+
+/**
+ * Backward-compatible alias delegating to [pressScale].
+ */
+fun Modifier.applePressScale(
+    interactionSource: MutableInteractionSource,
+    pressedScale: Float = 0.96f
+): Modifier = pressScale(interactionSource = interactionSource, pressedScale = pressedScale)
 
 /**
  * Apply GPU-accelerated `RenderEffect` blur (Android 12+) strictly to a
@@ -271,7 +381,8 @@ fun LiveEqualizerBars(
     modifier: Modifier = Modifier
 ) {
     val isResumed = rememberIsAppResumed()
-    val shouldAnimate = isPlaying && isResumed
+    val isReducedMotion = rememberIsReducedMotion()
+    val shouldAnimate = isPlaying && isResumed && !isReducedMotion
 
     if (!shouldAnimate) {
         Canvas(modifier = modifier) {

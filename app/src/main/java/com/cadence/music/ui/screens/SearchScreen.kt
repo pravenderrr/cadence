@@ -1,11 +1,16 @@
 package com.cadence.music.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -96,6 +102,9 @@ import com.cadence.music.ui.components.SectionHeader
 import com.cadence.music.ui.components.TrackRowItem
 import com.cadence.music.ui.theme.CollapsingStickyHeader
 import com.cadence.music.ui.theme.LocalCadenceColors
+import com.cadence.music.ui.theme.MotionTokens
+import com.cadence.music.ui.theme.pressScale
+import com.cadence.music.ui.theme.rememberIsReducedMotion
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -460,17 +469,22 @@ fun SearchScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     pair.forEach { mood ->
+                        val moodInteraction = remember(mood.title) { MutableInteractionSource() }
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(98.dp)
+                                .pressScale(moodInteraction, pressedScale = 0.96f)
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(
                                     Brush.linearGradient(
                                         listOf(Color(mood.startHex), Color(mood.endHex))
                                     )
                                 )
-                                .clickable { onSelectMood(mood) }
+                                .clickable(
+                                    interactionSource = moodInteraction,
+                                    indication = androidx.compose.material3.ripple()
+                                ) { onSelectMood(mood) }
                                 .padding(14.dp),
                             contentAlignment = Alignment.BottomStart
                         ) {
@@ -708,21 +722,51 @@ fun SearchScreen(
         modifier = Modifier.align(Alignment.TopCenter)
     )
 
-    // Sleek frosted-glass scroll-to-top button clearing bottom nav, Mini-Player & IME
+    // Sleek frosted-glass scroll-to-top button clearing bottom nav, Mini-Player & IME.
+    // Reading WindowInsets.ime.getBottom(this) inside offset {} runs strictly in layout phase
+    // so keyboard animation frames never recompose SearchScreen or CadenceRoot.
+    val isReducedMotion = rememberIsReducedMotion()
+    val density = LocalDensity.current
+    val imeInsets = WindowInsets.ime
+    val fourteenDpPx = remember(density) { with(density) { 14.dp.roundToPx() } }
+    val baseChromePx = remember(density, scrollToTopBottomPadding) {
+        (with(density) { scrollToTopBottomPadding.coerceAtLeast(0.dp).roundToPx() } - fourteenDpPx)
+            .coerceAtLeast(0)
+    }
+
     AnimatedVisibility(
         visible = showScrollToTop,
-        enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.85f, animationSpec = tween(180)),
-        exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.85f, animationSpec = tween(150)),
+        enter = fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.ContentSwapDurationMs)) +
+            scaleIn(
+                initialScale = 0.85f,
+                animationSpec = if (isReducedMotion) snap()
+                else tween(MotionTokens.ContentSwapDurationMs, easing = MotionTokens.StandardEaseOut)
+            ),
+        exit = fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.ContentExitDurationMs)) +
+            scaleOut(
+                targetScale = 0.85f,
+                animationSpec = if (isReducedMotion) snap()
+                else tween(MotionTokens.ContentExitDurationMs, easing = MotionTokens.ExitEaseIn)
+            ),
         modifier = Modifier
             .align(Alignment.BottomEnd)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.End))
-            .padding(end = 16.dp, bottom = scrollToTopBottomPadding)
+            .padding(end = 16.dp, bottom = 14.dp)
+            .offset {
+                val imePx = imeInsets.getBottom(this).coerceAtLeast(0)
+                IntOffset(x = 0, y = -maxOf(baseChromePx, imePx))
+            }
     ) {
+        val scrollTopInteraction = remember { MutableInteractionSource() }
         Box(
             modifier = Modifier
                 .size(48.dp)
+                .pressScale(scrollTopInteraction, pressedScale = 0.90f)
                 .clip(CircleShape)
-                .clickable {
+                .clickable(
+                    interactionSource = scrollTopInteraction,
+                    indication = androidx.compose.material3.ripple()
+                ) {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     coroutineScope.launch {
                         if (listState.firstVisibleItemIndex > 25) {

@@ -55,8 +55,8 @@ class RecommendationEngine(
             completionRatio < AppConfig.FULL_LISTEN_RATIO
         val wasFullListen = completionRatio >= AppConfig.FULL_LISTEN_RATIO
 
-        val recentPlays = dao.countPlaysSince(track.id, now - AppConfig.REPEAT_WINDOW_MS)
-        val isRepeat = recentPlays >= 1 && !wasEarlySkip
+        val recentNonSkipPlays = dao.countCompletedPlaysSince(track.id, now - AppConfig.REPEAT_WINDOW_MS)
+        val isRepeat = shouldAwardRepeatBoost(recentNonSkipPlays, wasEarlySkip)
 
         dao.upsertLatestHistory(
             PlayHistoryEntity(
@@ -204,6 +204,89 @@ class RecommendationEngine(
         if (count > AppConfig.MAX_CANDIDATE_POOL) {
             dao.trimOldCandidates(count - AppConfig.MAX_CANDIDATE_POOL)
         }
+    }
+
+    /**
+     * Persists newly discovered filtered tracks into the separate `candidate_pool` table
+     * (never touches `track_stats` or `artist_affinity`), refreshing `discoveredAt` so
+     * `trimOldCandidates` always evicts oldest entries rather than newly fetched songs.
+     */
+    suspend fun ingestDiscoveryCandidates(
+        tracks: List<Track>,
+        seedLabel: String = "discovery"
+    ) = withContext(Dispatchers.IO) {
+        val clean = tracks.filter { it.id.isNotBlank() }.distinctBy { it.id }
+        if (clean.isEmpty()) return@withContext
+        val now = System.currentTimeMillis()
+        val entities = clean.map { item ->
+            CandidatePoolEntity(
+                trackId = item.id,
+                title = item.title,
+                artist = item.artist,
+                artworkUrl = item.artworkUrl,
+                streamPageUrl = item.streamPageUrl,
+                durationMs = item.durationMs,
+                seedTrackId = seedLabel,
+                seedArtist = item.artist,
+                discoveredAt = now
+            )
+        }
+        dao.upsertCandidates(entities)
+
+        val count = dao.countCandidates()
+        if (count > AppConfig.MAX_CANDIDATE_POOL) {
+            dao.trimOldCandidates(count - AppConfig.MAX_CANDIDATE_POOL)
+        }
+    }
+
+    suspend fun getTopArtistNames(limit: Int = 8): List<String> = withContext(Dispatchers.IO) {
+        val fromAffinity = dao.getAllArtistAffinities()
+            .sortedByDescending { it.affinityScore }
+            .map { it.artistName.trim() }
+            .filter { it.isNotBlank() && !it.equals("Unknown Artist", ignoreCase = true) }
+        val fromFavorites = dao.getFavorites()
+            .map { it.artist.trim() }
+            .filter { it.isNotBlank() && !it.equals("Unknown Artist", ignoreCase = true) }
+        (fromAffinity + fromFavorites)
+            .map { it.removeSuffix(" - Topic").trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+            .take(limit)
+    }
+
+    suspend fun getCandidateTracks(
+        contentSourceMode: ContentSourceMode = ContentSourceMode.OFFICIAL_MUSIC_ONLY,
+        limit: Int = AppConfig.MAX_CANDIDATE_POOL
+    ): List<Track> = withContext(Dispatchers.IO) {
+        val dislikedIds = dao.getDislikedTracks().map { it.trackId }.toSet()
+        val raw = dao.getCandidates(limit).map { it.toTrack() }
+        TrackContentFilter.filterTracksWithStats(
+            railName = "candidate_pool_fallback",
+            tracks = raw,
+            mode = contentSourceMode,
+            isCacheRead = true
+        ).tracks.filter { it.id !in dislikedIds }
+    }
+
+    suspend fun getTrackBaseScores(tracks: List<Track>): Map<String, Double> = withContext(Dispatchers.IO) {
+        if (tracks.isEmpty()) return@withContext emptyMap()
+        val now = System.currentTimeMillis()
+        val bucket = currentBucket().name
+        val artistMap = dao.getAllArtistAffinities().associateBy { it.artistName.lowercase() }
+        val statsMap = dao.getAllActiveTrackStats().associateBy { it.trackId }
+        tracks.associate { track ->
+            track.id to computeScore(
+                track = track,
+                stat = statsMap[track.id],
+                artistAffinity = artistMap[track.artist.lowercase()],
+                bucket = bucket,
+                now = now
+            )
+        }
+    }
+
+    suspend fun getDislikedTrackIds(): Set<String> = withContext(Dispatchers.IO) {
+        dao.getDislikedTracks().map { it.trackId }.toSet()
     }
 
     /**
@@ -361,10 +444,11 @@ class RecommendationEngine(
      */
     suspend fun getHomeSeedTracks(
         limit: Int = 3,
-        contentSourceMode: ContentSourceMode = ContentSourceMode.OFFICIAL_MUSIC_ONLY
+        contentSourceMode: ContentSourceMode = ContentSourceMode.OFFICIAL_MUSIC_ONLY,
+        refreshGeneration: Int = 0
     ): List<Track> = withContext(Dispatchers.IO) {
         val dislikedIds = dao.getDislikedTracks().map { it.trackId }.toSet()
-        val recent = dao.getRecentHistory(20)
+        val recent = dao.getRecentHistory(30)
             .filter { !it.wasSkippedEarly && it.trackId !in dislikedIds }
             .distinctBy { it.trackId }
             .map {
@@ -397,16 +481,35 @@ class RecommendationEngine(
                 ).tracks
             }
 
-        val seeds = mutableListOf<Track>()
-        recent.firstOrNull()?.let { seeds.add(it) }
-        favorites.firstOrNull { f -> seeds.none { it.id == f.id } }?.let { seeds.add(it) }
-        recent.drop(1).forEach { r ->
-            if (seeds.size < limit && seeds.none { it.id == r.id }) seeds.add(r)
+        // Interleave recent & favorite tracks so rotation hits diverse artists across pulls.
+        val combined = mutableListOf<Track>()
+        val maxLen = maxOf(recent.size, favorites.size)
+        for (i in 0 until maxLen) {
+            recent.getOrNull(i)?.let { r -> if (combined.none { it.id == r.id }) combined.add(r) }
+            favorites.getOrNull(i)?.let { f -> if (combined.none { it.id == f.id }) combined.add(f) }
         }
-        favorites.forEach { f ->
-            if (seeds.size < limit && seeds.none { it.id == f.id }) seeds.add(f)
+        if (combined.isEmpty()) return@withContext emptyList()
+        if (refreshGeneration <= 0) return@withContext combined.take(limit)
+
+        val offset = ((refreshGeneration * 2) % combined.size + combined.size) % combined.size
+        val rotated = mutableListOf<Track>()
+        val usedArtists = mutableSetOf<String>()
+        // Prefer distinct artists for stronger mix variety on manual refreshes.
+        for (i in combined.indices) {
+            if (rotated.size >= limit) break
+            val cand = combined[(offset + i) % combined.size]
+            val artistKey = cand.artist.trim().lowercase()
+            if (artistKey !in usedArtists) {
+                rotated.add(cand)
+                usedArtists.add(artistKey)
+            }
         }
-        seeds.take(limit)
+        for (i in combined.indices) {
+            if (rotated.size >= limit) break
+            val cand = combined[(offset + i) % combined.size]
+            if (rotated.none { it.id == cand.id }) rotated.add(cand)
+        }
+        rotated.take(limit)
     }
 
     /**
@@ -510,3 +613,9 @@ class RecommendationEngine(
         streamPageUrl = streamPageUrl
     )
 }
+
+internal fun shouldAwardRepeatBoost(
+    priorNonSkipPlays: Int,
+    wasCurrentEarlySkip: Boolean
+): Boolean = priorNonSkipPlays >= 1 && !wasCurrentEarlySkip
+

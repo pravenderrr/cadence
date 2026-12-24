@@ -21,8 +21,8 @@
 -keep class com.cadence.music.data.local.** { *; }
 -dontwarn androidx.room.**
 
-# Media3 / ExoPlayer & MediaSession
--keep class androidx.media3.** { *; }
+# Media3 / ExoPlayer & MediaSession (AARs bundle consumer ProGuard rules)
+-keepclassmembers class * extends androidx.media3.session.MediaSessionService { public <init>(); }
 -dontwarn androidx.media3.**
 
 # OkHttp & Okio
@@ -31,12 +31,13 @@
 -keepnames class okhttp3.internal.publicsuffix.PublicSuffixDatabase
 -keepattributes RuntimeVisibleAnnotations,AnnotationDefault
 
-# Coil 3
--keep class coil3.** { *; }
+# Coil 3 (AARs bundle consumer rules; retain factory names used via reflection/config)
+-keepnames class coil3.network.okhttp.OkHttpNetworkFetcherFactory
+-keepnames class coil3.decode.BlackholeDecoder$Factory
 -dontwarn coil3.**
 
 # Android Palette & Coroutines
--keep class androidx.palette.** { *; }
+-keepnames class androidx.palette.graphics.Palette
 -dontwarn kotlinx.coroutines.**
 
 # Persisted string enums stored in Room & DataStore (e.g., DownloadStatus, AudioQualityPreset)

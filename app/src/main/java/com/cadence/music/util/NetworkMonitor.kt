@@ -12,6 +12,27 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Thread-safe active-network identity tracker.
+ * Atomically marks a network available and clears ONLY when the lost network
+ * matches the currently tracked active network, preventing stale `onLost` callbacks
+ * from suppressing reconnect recovery events.
+ */
+internal class ActiveNetworkTracker<T : Any> {
+    private val active = AtomicReference<T?>(null)
+
+    fun onAvailable(network: T): Boolean {
+        val previous = active.getAndSet(network)
+        return previous != network
+    }
+
+    fun onLost(network: T): Boolean =
+        active.compareAndSet(network, null)
+
+    fun current(): T? = active.get()
+}
 
 /**
  * Lightweight [ConnectivityManager.NetworkCallback] monitor exposing real-time
@@ -33,13 +54,11 @@ class NetworkMonitor(context: Context) {
     private val _networkChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val networkChanges: SharedFlow<Unit> = _networkChanges.asSharedFlow()
 
-    private var lastNetworkId: String? = null
+    private val activeNetworkTracker = ActiveNetworkTracker<Network>()
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            val id = network.toString()
-            val changed = id != lastNetworkId
-            lastNetworkId = id
+            val changed = activeNetworkTracker.onAvailable(network)
             updateSnapshot()
             if (changed) {
                 _networkChanges.tryEmit(Unit)
@@ -51,6 +70,7 @@ class NetworkMonitor(context: Context) {
         }
 
         override fun onLost(network: Network) {
+            activeNetworkTracker.onLost(network)
             updateSnapshot()
         }
     }

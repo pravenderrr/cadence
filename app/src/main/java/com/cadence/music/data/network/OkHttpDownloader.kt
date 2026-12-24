@@ -39,12 +39,10 @@ class OkHttpDownloader private constructor(
     }
 
     fun getCookies(url: String): String {
+        val host = runCatching { java.net.URI(url).host.orEmpty() }.getOrDefault("")
+        if (!isYouTubeHost(host)) return ""
         val parts = mutableListOf(AppConfig.YOUTUBE_CONSENT_COOKIE)
-        if (url.contains("youtube.com", ignoreCase = true) ||
-            url.contains("googlevideo.com", ignoreCase = true)
-        ) {
-            dynamicCookies.values.forEach { if (it.isNotBlank()) parts.add(it) }
-        }
+        dynamicCookies.values.forEach { if (it.isNotBlank()) parts.add(it) }
         return parts.joinToString("; ")
     }
 
@@ -67,26 +65,6 @@ class OkHttpDownloader private constructor(
         val builder = okhttp3.Request.Builder()
             .method(httpMethod, requestBody)
             .url(url)
-
-        val hasUserAgent = headers.keys.any { it.equals("User-Agent", ignoreCase = true) }
-        if (!hasUserAgent) {
-            builder.header("User-Agent", AppConfig.USER_AGENT)
-        }
-        val hasAcceptLanguage = headers.keys.any { it.equals("Accept-Language", ignoreCase = true) }
-        if (!hasAcceptLanguage) {
-            builder.header("Accept-Language", AppConfig.ACCEPT_LANGUAGE)
-        }
-
-        val hasCookie = headers.keys.any { it.equals("Cookie", ignoreCase = true) }
-        if (!hasCookie) {
-            val cookieHeader = getCookies(url)
-            if (cookieHeader.isNotBlank() &&
-                (url.contains("youtube.com", ignoreCase = true) ||
-                    url.contains("googlevideo.com", ignoreCase = true))
-            ) {
-                builder.header("Cookie", cookieHeader)
-            }
-        }
 
         headers.forEach { (headerName, headerValues) ->
             builder.removeHeader(headerName)
@@ -114,24 +92,53 @@ class OkHttpDownloader private constructor(
     }
 
     companion object {
+        private const val MAX_COOKIE_HOSTS = 32
+        private const val MAX_COOKIES_PER_HOST = 40
+        private val PROTECTED_COOKIE_NAMES = setOf("CONSENT", "SOCS")
+
+        internal fun isYouTubeHost(host: String): Boolean {
+            if (host.isBlank()) return false
+            val h = host.lowercase()
+            return h == "youtube.com" || h.endsWith(".youtube.com") ||
+                h == "googlevideo.com" || h.endsWith(".googlevideo.com") ||
+                h == "youtu.be" || h.endsWith(".youtu.be")
+        }
+
         fun createShared(): OkHttpDownloader {
             val memoryCookies = ConcurrentHashMap<String, MutableList<Cookie>>()
+            val dynamicCookiesRef = java.util.concurrent.atomic.AtomicReference<ConcurrentHashMap<String, String>?>(null)
+
             val cookieJar = object : CookieJar {
                 override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-                    val existing = memoryCookies.getOrPut(url.host) { mutableListOf() }
+                    val host = url.host
+                    if (memoryCookies.size >= MAX_COOKIE_HOSTS && !memoryCookies.containsKey(host)) {
+                        val evictKey = memoryCookies.keys.firstOrNull { !isYouTubeHost(it) }
+                        if (evictKey != null) memoryCookies.remove(evictKey)
+                    }
+                    val existing = memoryCookies.getOrPut(host) { mutableListOf() }
                     synchronized(existing) {
                         cookies.forEach { incoming ->
                             existing.removeAll { it.name == incoming.name }
                             existing.add(incoming)
                         }
+                        if (existing.size > MAX_COOKIES_PER_HOST) {
+                            val protected = existing.filter { it.name in PROTECTED_COOKIE_NAMES }
+                            val others = existing
+                                .filterNot { it.name in PROTECTED_COOKIE_NAMES }
+                                .takeLast((MAX_COOKIES_PER_HOST - protected.size).coerceAtLeast(0))
+                            existing.clear()
+                            existing.addAll(protected)
+                            existing.addAll(others)
+                        }
                     }
                 }
 
                 override fun loadForRequest(url: HttpUrl): List<Cookie> {
+                    if (!isYouTubeHost(url.host)) return emptyList()
                     val now = System.currentTimeMillis()
                     return memoryCookies[url.host]?.let { list ->
                         synchronized(list) {
-                            list.removeAll { it.expiresAt < now }
+                            list.removeAll { it.expiresAt < now && it.name !in PROTECTED_COOKIE_NAMES }
                             list.toList()
                         }
                     } ?: emptyList()
@@ -155,18 +162,20 @@ class OkHttpDownloader private constructor(
                     if (original.header("Accept-Language") == null) {
                         reqBuilder.header("Accept-Language", AppConfig.ACCEPT_LANGUAGE)
                     }
+                    // Single source of truth: cookies are injected strictly for YouTube/GoogleVideo hosts.
                     val host = original.url.host
-                    if (original.header("Cookie") == null &&
-                        (host.contains("youtube.com", ignoreCase = true) ||
-                            host.contains("googlevideo.com", ignoreCase = true))
-                    ) {
-                        reqBuilder.header("Cookie", AppConfig.YOUTUBE_CONSENT_COOKIE)
+                    if (original.header("Cookie") == null && isYouTubeHost(host)) {
+                        val parts = mutableListOf(AppConfig.YOUTUBE_CONSENT_COOKIE)
+                        dynamicCookiesRef.get()?.values?.forEach { if (it.isNotBlank()) parts.add(it) }
+                        reqBuilder.header("Cookie", parts.joinToString("; "))
                     }
                     chain.proceed(reqBuilder.build())
                 }
                 .build()
 
-            return OkHttpDownloader(client)
+            return OkHttpDownloader(client).also {
+                dynamicCookiesRef.set(it.dynamicCookies)
+            }
         }
 
         /**

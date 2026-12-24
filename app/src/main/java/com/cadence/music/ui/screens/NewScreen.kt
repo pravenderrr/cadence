@@ -2,6 +2,7 @@ package com.cadence.music.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,6 +54,7 @@ import com.cadence.music.ui.components.SectionHeader
 import com.cadence.music.ui.components.TrackRowItem
 import com.cadence.music.ui.theme.CollapsingStickyHeader
 import com.cadence.music.ui.theme.LocalCadenceColors
+import com.cadence.music.ui.theme.pressScale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -161,12 +163,20 @@ fun NewScreen(
                         contentPadding = PaddingValues(horizontal = 20.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        itemsIndexed(feed.featuredBanners, key = { _, t -> "hero_${t.id}" }) { _, track ->
+                        itemsIndexed(
+                            items = feed.featuredBanners.distinctBy { it.id },
+                            key = { _, t -> "new_hero_${t.id}" }
+                        ) { _, track ->
+                            val heroInteraction = remember { MutableInteractionSource() }
                             Column(
                                 modifier = Modifier
                                     .width(300.dp)
                                     .wrapContentHeight()
-                                    .clickable { onPlaySingleTrack(track, "new_featured") }
+                                    .pressScale(heroInteraction, pressedScale = 0.96f)
+                                    .clickable(
+                                        interactionSource = heroInteraction,
+                                        indication = androidx.compose.material3.ripple()
+                                    ) { onPlaySingleTrack(track, "new_featured") }
                                     .padding(bottom = 4.dp)
                             ) {
                                 Text(
@@ -204,36 +214,40 @@ fun NewScreen(
             // 3-row horizontal Latest Songs
             if (feed.latestSongs.isNotEmpty()) {
                 item {
-                    val columns = feed.latestSongs.chunked(3)
+                    val columns = feed.latestSongs.distinctBy { it.id }.chunked(3)
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         SectionHeader(title = "Latest Songs")
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            items(columns.size) { colIdx ->
-                                val col = columns[colIdx]
+                            items(
+                                items = columns,
+                                key = { col -> "new_latest_col_${col.joinToString("_") { it.id }}" }
+                            ) { col ->
                                 Column(modifier = Modifier.fillParentMaxWidth(0.92f)) {
                                     col.forEachIndexed { rowIdx, track ->
-                                        TrackRowItem(
-                                            track = track,
-                                            isCurrent = track.id == currentTrackId,
-                                            isFavorite = track.id in favoriteIds,
-                                            onClick = { onPlaySingleTrack(track, "new_latest") },
-                                            onPlayNext = { onPlayNext(track) },
-                                            onAddToQueue = { onAddToQueue(track) },
-                                            onToggleFavorite = { onToggleFavorite(track) },
-                                            onAddToPlaylist = { onAddToPlaylist(track) },
-                                            onDislike = { onDislike(track) },
-                                            onOpenArtist = { onOpenArtist(track) },
-                                            showDivider = rowIdx < col.lastIndex,
-                                            downloadState = downloadMap[track.id],
-                                            onDownload = { onDownloadTrack(track) },
-                                            onCancelDownload = { onCancelDownload(track.id) },
-                                            onRetryDownload = { onRetryDownload(track.id) },
-                                            onDeleteDownload = { onDeleteDownload(track.id) },
-                                            isPlaying = isPlaying
-                                        )
+                                        androidx.compose.runtime.key("new_latest_${track.id}") {
+                                            TrackRowItem(
+                                                track = track,
+                                                isCurrent = track.id == currentTrackId,
+                                                isFavorite = track.id in favoriteIds,
+                                                onClick = { onPlaySingleTrack(track, "new_latest") },
+                                                onPlayNext = { onPlayNext(track) },
+                                                onAddToQueue = { onAddToQueue(track) },
+                                                onToggleFavorite = { onToggleFavorite(track) },
+                                                onAddToPlaylist = { onAddToPlaylist(track) },
+                                                onDislike = { onDislike(track) },
+                                                onOpenArtist = { onOpenArtist(track) },
+                                                showDivider = rowIdx < col.lastIndex,
+                                                downloadState = downloadMap[track.id],
+                                                onDownload = { onDownloadTrack(track) },
+                                                onCancelDownload = { onCancelDownload(track.id) },
+                                                onRetryDownload = { onRetryDownload(track.id) },
+                                                onDeleteDownload = { onDeleteDownload(track.id) },
+                                                isPlaying = isPlaying
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -256,17 +270,22 @@ fun NewScreen(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 pair.forEach { mood ->
+                                    val moodInteraction = remember { MutableInteractionSource() }
                                     Box(
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(74.dp)
+                                            .pressScale(moodInteraction, pressedScale = 0.95f)
                                             .clip(RoundedCornerShape(14.dp))
                                             .background(
                                                 Brush.linearGradient(
                                                     listOf(Color(mood.startHex), Color(mood.endHex))
                                                 )
                                             )
-                                            .clickable { onSelectMood(mood) }
+                                            .clickable(
+                                                interactionSource = moodInteraction,
+                                                indication = androidx.compose.material3.ripple()
+                                            ) { onSelectMood(mood) }
                                             .padding(14.dp),
                                         contentAlignment = Alignment.BottomStart
                                     ) {
@@ -295,8 +314,8 @@ fun NewScreen(
                     )
                 }
                 itemsIndexed(
-                    items = feed.topCharts,
-                    key = { _, t -> "chart_${t.id}" },
+                    items = feed.topCharts.distinctBy { it.id },
+                    key = { _, t -> "new_chart_${t.id}" },
                     contentType = { _, _ -> "track_row" }
                 ) { idx, track ->
                     TrackRowItem(

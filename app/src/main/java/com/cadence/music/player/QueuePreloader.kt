@@ -7,6 +7,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.cache.CacheWriter
 import coil3.SingletonImageLoader
+import coil3.decode.BlackholeDecoder
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import com.cadence.music.config.AppConfig
 import com.cadence.music.data.local.CadenceDao
@@ -62,6 +64,9 @@ class QueuePreloader(
     @Volatile
     private var lastSignature: String = ""
 
+    @Volatile
+    private var lastCompletedSignature: String = ""
+
     fun preloadNext(queue: List<Track>, currentIndex: Int) {
         if (queue.isEmpty() || currentIndex < 0) {
             cancelAll()
@@ -76,15 +81,19 @@ class QueuePreloader(
             return
         }
 
-        val signature = upcoming.joinToString("|") { it.id }
-        if (signature == lastSignature && activeJob?.isActive == true) {
+        val queueKey = upcoming.joinToString("|") { it.id }
+        if (queueKey == lastSignature && (activeJob?.isActive == true)) {
             return
         }
-        lastSignature = signature
+        lastSignature = queueKey
 
         activeJob?.cancel()
         activeJob = scope.launch {
             val quality = preferencesManager.preferences.first().streamingQuality
+            val fullSignature = "$queueKey#${quality.preferOpus}#${quality.maxBitrateKbps}"
+            if (fullSignature == lastCompletedSignature) {
+                return@launch
+            }
             val tasks = upcoming.map { track ->
                 async {
                     semaphore.withPermit {
@@ -94,6 +103,9 @@ class QueuePreloader(
                 }
             }
             tasks.awaitAll()
+            if (isActive) {
+                lastCompletedSignature = fullSignature
+            }
         }
     }
 
@@ -170,6 +182,9 @@ class QueuePreloader(
         runCatching {
             val request = ImageRequest.Builder(appContext)
                 .data(if (urlOrPath.startsWith("/")) File(urlOrPath) else urlOrPath)
+                .memoryCachePolicy(CachePolicy.DISABLED)
+                .diskCachePolicy(CachePolicy.ENABLED)
+                .decoderFactory(BlackholeDecoder.Factory())
                 .build()
             SingletonImageLoader.get(appContext).enqueue(request)
         }
@@ -177,6 +192,7 @@ class QueuePreloader(
 
     fun cancelAll() {
         lastSignature = ""
+        lastCompletedSignature = ""
         activeJob?.cancel()
         activeJob = null
     }

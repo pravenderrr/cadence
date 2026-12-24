@@ -8,6 +8,13 @@ import java.util.Locale
  */
 object AudioFormatHelper {
 
+    private val whitespaceRegex = Regex("\\s+")
+    private val nonDigitRegex = Regex("[^0-9]")
+    private val illegalFileCharRegex = Regex("[\\\\/:*?\"<>|\\p{Cntrl}]")
+    private val unsafeIdRegex = Regex("[^A-Za-z0-9_-]")
+
+    fun sanitizeId(raw: String): String = raw.replace(unsafeIdRegex, "_")
+
     fun normalizeCodec(rawCodec: String?, mimeType: String? = null): String {
         val codec = rawCodec.orEmpty().trim().lowercase(Locale.ROOT)
         val mime = mimeType.orEmpty().trim().lowercase(Locale.ROOT)
@@ -42,9 +49,9 @@ object AudioFormatHelper {
     fun formatExistingLabel(label: String?): String {
         val clean = label.orEmpty().trim()
         if (clean.isEmpty()) return ""
-        val parts = clean.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val parts = clean.split(whitespaceRegex).filter { it.isNotBlank() }
         val codec = normalizeCodec(parts.firstOrNull())
-        val kbpsRaw = parts.getOrNull(1)?.replace(Regex("[^0-9]"), "")?.toIntOrNull() ?: 0
+        val kbpsRaw = parts.getOrNull(1)?.replace(nonDigitRegex, "")?.toIntOrNull() ?: 0
         return if (kbpsRaw > 0) {
             "$codec ${roundBitrate(kbpsRaw)}K".uppercase(Locale.ROOT)
         } else {
@@ -85,13 +92,13 @@ object AudioFormatHelper {
     fun sanitizeFileBaseName(title: String, artist: String, fallbackId: String): String {
         val joined = if (artist.isNotBlank()) "$title - $artist" else title
         val cleaned = joined
-            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
-            .replace(Regex("\\s+"), " ")
+            .replace(illegalFileCharRegex, "_")
+            .replace(whitespaceRegex, " ")
             .trim()
             .trimEnd('.')
             .take(80)
         return cleaned.ifBlank {
-            fallbackId.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "cadence_track" }
+            sanitizeId(fallbackId).ifBlank { "cadence_track" }
         }
     }
 
@@ -100,13 +107,13 @@ object AudioFormatHelper {
      */
     fun sanitizeFolderName(rawTitle: String, fallback: String = "Collection"): String {
         val cleaned = rawTitle
-            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
-            .replace(Regex("\\s+"), " ")
+            .replace(illegalFileCharRegex, "_")
+            .replace(whitespaceRegex, " ")
             .trim()
             .trimEnd('.', ' ')
             .take(64)
         return cleaned.ifBlank {
-            fallback.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "Collection" }
+            sanitizeId(fallback).ifBlank { "Collection" }
         }
     }
 

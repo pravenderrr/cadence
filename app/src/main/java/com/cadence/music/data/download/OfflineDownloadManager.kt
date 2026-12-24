@@ -239,9 +239,14 @@ class OfflineDownloadManager(
             return
         }
         scope.launch {
+            val uniqueTracks = tracks.distinctBy { it.id }
+            val existingById = uniqueTracks.map { it.id }
+                .chunked(500)
+                .flatMap { batch -> dao.getDownloadsByIds(batch) }
+                .associateBy { it.trackId }
             var queuedAny = false
-            tracks.distinctBy { it.id }.forEach { track ->
-                val existing = dao.getDownloadById(track.id)
+            uniqueTracks.forEach { track ->
+                val existing = existingById[track.id]
                 if (existing != null && existing.status == DownloadStatus.COMPLETED.name &&
                     LocalAudioStorage.exists(appContext, existing.localAudioPath)
                 ) {
@@ -1142,7 +1147,7 @@ class OfflineDownloadManager(
     }
 
     private fun sanitizeId(raw: String): String =
-        raw.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        AudioFormatHelper.sanitizeId(raw)
 
     private fun startForegroundServiceSafe() {
         runCatching {

@@ -12,14 +12,23 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.EnterExitState
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -59,7 +68,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -93,7 +101,8 @@ import com.cadence.music.ui.screens.SettingsScreen
 import com.cadence.music.ui.theme.CadenceTheme
 import com.cadence.music.ui.theme.LocalCadenceColors
 import com.cadence.music.ui.theme.MotionTokens
-import com.cadence.music.ui.theme.applePressScale
+import com.cadence.music.ui.theme.pressScale
+import com.cadence.music.ui.theme.rememberIsReducedMotion
 import com.cadence.music.ui.viewmodel.CadenceTab
 import com.cadence.music.ui.viewmodel.LibraryFilter
 import com.cadence.music.ui.viewmodel.MainViewModel
@@ -112,7 +121,7 @@ class MainActivity : ComponentActivity() {
 
             CadenceTheme(darkTheme = prefs.isDarkMode) {
                 val view = LocalView.current
-                SideEffect {
+                LaunchedEffect(prefs.isDarkMode) {
                     val window = this@MainActivity.window
                     val insetsController = WindowCompat.getInsetsController(window, view)
                     insetsController.isAppearanceLightStatusBars = !prefs.isDarkMode
@@ -191,7 +200,6 @@ private fun CadenceRoot(viewModel: MainViewModel) {
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val searchSuggestions by viewModel.searchSuggestions.collectAsStateWithLifecycle()
     val searchFilter by viewModel.searchFilter.collectAsStateWithLifecycle()
-    val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
     val isSearching by viewModel.isSearching.collectAsStateWithLifecycle()
     val isLoadingMoreSearch by viewModel.isLoadingMoreSearch.collectAsStateWithLifecycle()
     val hasMoreSearch by viewModel.hasMoreSearch.collectAsStateWithLifecycle()
@@ -210,9 +218,6 @@ private fun CadenceRoot(viewModel: MainViewModel) {
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
 
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
-    val downloads by viewModel.downloads.collectAsStateWithLifecycle()
-    val downloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
-    val downloadTelemetry by viewModel.activeDownloadTelemetry.collectAsStateWithLifecycle()
     val totalDownloadBytes by viewModel.totalDownloadBytes.collectAsStateWithLifecycle()
     val downloadMigrationState by viewModel.downloadMigrationState.collectAsStateWithLifecycle()
     val recentSearches by viewModel.recentSearches.collectAsStateWithLifecycle()
@@ -254,13 +259,14 @@ private fun CadenceRoot(viewModel: MainViewModel) {
     val newListState = rememberLazyListState()
     val searchListState = rememberLazyListState()
 
+    val isReducedMotion = rememberIsReducedMotion()
     val navBarBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val chromeBottomPadding = navBarBottomPadding + 62.dp +
         (if (playback.currentTrack != null) 74.dp else 0.dp)
-    val imeBottomPadding = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
-    // Root shell uses adjustResize + edge-to-edge without consuming WindowInsets.ime
-    val searchScrollTopBottomPadding = maxOf(chromeBottomPadding, imeBottomPadding) + 14.dp
-    val bottomContentPadding = chromeBottomPadding + 32.dp
+    // IME clearance is handled strictly inside SearchScreen's ↑ button layout-phase offset {}
+    // so keyboard animation frames never recompose CadenceRoot or inactive tabs.
+    val searchScrollTopBottomPadding = (chromeBottomPadding + 14.dp).coerceAtLeast(0.dp)
+    val bottomContentPadding = (chromeBottomPadding + 32.dp).coerceAtLeast(0.dp)
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -274,7 +280,19 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                 .fillMaxSize()
                 .windowInsetsPadding(WindowInsets.statusBars)
         ) {
-            AnimatedVisibility(visible = !isOnline) {
+            AnimatedVisibility(
+                visible = !isOnline,
+                enter = fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.ContentSwapDurationMs)) +
+                    expandVertically(MotionTokens.enterTweenIntOffset(isReducedMotion, MotionTokens.ContentSwapDurationMs).let {
+                        if (isReducedMotion) androidx.compose.animation.core.snap()
+                        else tween(MotionTokens.ContentSwapDurationMs, easing = MotionTokens.StandardEaseOut)
+                    }),
+                exit = fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.ContentExitDurationMs)) +
+                    shrinkVertically(
+                        if (isReducedMotion) androidx.compose.animation.core.snap()
+                        else tween(MotionTokens.ContentExitDurationMs, easing = MotionTokens.ExitEaseIn)
+                    )
+            ) {
                 OfflinePillBanner(
                     onOpenDownloads = {
                         viewModel.selectTab(CadenceTab.LIBRARY, resetLibraryRoot = false)
@@ -286,82 +304,97 @@ private fun CadenceRoot(viewModel: MainViewModel) {
             AnimatedContent(
                 targetState = activeTab,
                 transitionSpec = {
-                    fadeIn(tween(150)) togetherWith fadeOut(tween(110))
+                    val enterFade = fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.ContentSwapDurationMs))
+                    val enterScale = if (isReducedMotion) {
+                        enterFade
+                    } else {
+                        enterFade + scaleIn(
+                            initialScale = 0.985f,
+                            animationSpec = tween(MotionTokens.ContentSwapDurationMs, easing = MotionTokens.StandardEaseOut)
+                        )
+                    }
+                    enterScale togetherWith fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.ContentExitDurationMs))
                 },
                 label = "main_tab_transition"
             ) { tab ->
             when (tab) {
-                CadenceTab.HOME -> HomeScreen(
-                    feed = homeFeed,
-                    isLoading = isLoadingHome,
-                    errorMessage = homeError,
-                    currentTrackId = playback.currentTrack?.id,
-                    favoriteIds = favoriteIds,
-                    bottomContentPadding = bottomContentPadding,
-                    onRetry = viewModel::loadHomeFeed,
-                    onOpenRadio = { viewModel.selectTab(CadenceTab.RADIO) },
-                    onOpenSettings = viewModel::openSettings,
-                    onToggleTheme = viewModel::toggleDarkMode,
-                    onPlayTracks = { list, idx, src ->
-                        viewModel.playerController.playTracks(list, idx, src)
-                    },
-                    onPlayNext = viewModel.playerController::enqueueNext,
-                    onAddToQueue = viewModel.playerController::addToQueue,
-                    onToggleFavorite = viewModel::toggleFavorite,
-                    onAddToPlaylist = viewModel::requestAddToPlaylist,
-                    onDislike = viewModel::dislikeTrack,
-                    onOpenArtist = { t -> viewModel.openArtist(t.artist, t.uploaderUrl) },
-                    onOpenPlaylist = viewModel::openPlaylist,
-                    onPlayStation = viewModel::playRadioStation,
-                    downloadMap = downloadMap,
-                    isRefreshing = isRefreshingHome,
-                    onRefresh = viewModel::refreshHome,
-                    onDownloadTrack = { t -> viewModel.downloadTrack(t) },
-                    onCancelDownload = viewModel::cancelDownload,
-                    onRetryDownload = viewModel::retryDownload,
-                    onDeleteDownload = viewModel::deleteDownload,
-                    isPlaying = playback.isPlaying,
-                    onPlaySingleTrack = { track, src ->
-                        viewModel.playerController.playSingleTrack(track, src)
-                    },
-                    listState = homeListState,
-                    reselectTick = homeReselectTick,
-                    onConsumeReselectTick = viewModel::shouldConsumeHomeReselect
-                )
+                CadenceTab.HOME -> {
+                    val homeDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
+                    HomeScreen(
+                        feed = homeFeed,
+                        isLoading = isLoadingHome,
+                        errorMessage = homeError,
+                        currentTrackId = playback.currentTrack?.id,
+                        favoriteIds = favoriteIds,
+                        bottomContentPadding = bottomContentPadding,
+                        onRetry = viewModel::loadHomeFeed,
+                        onOpenRadio = { viewModel.selectTab(CadenceTab.RADIO) },
+                        onOpenSettings = viewModel::openSettings,
+                        onToggleTheme = viewModel::toggleDarkMode,
+                        onPlayTracks = { list, idx, src ->
+                            viewModel.playerController.playTracks(list, idx, src)
+                        },
+                        onPlayNext = viewModel.playerController::enqueueNext,
+                        onAddToQueue = viewModel.playerController::addToQueue,
+                        onToggleFavorite = viewModel::toggleFavorite,
+                        onAddToPlaylist = viewModel::requestAddToPlaylist,
+                        onDislike = viewModel::dislikeTrack,
+                        onOpenArtist = { t -> viewModel.openArtist(t.artist, t.uploaderUrl) },
+                        onOpenPlaylist = viewModel::openPlaylist,
+                        onPlayStation = viewModel::playRadioStation,
+                        downloadMap = homeDownloadMap,
+                        isRefreshing = isRefreshingHome,
+                        onRefresh = viewModel::refreshHome,
+                        onDownloadTrack = { t -> viewModel.downloadTrack(t) },
+                        onCancelDownload = viewModel::cancelDownload,
+                        onRetryDownload = viewModel::retryDownload,
+                        onDeleteDownload = viewModel::deleteDownload,
+                        isPlaying = playback.isPlaying,
+                        onPlaySingleTrack = { track, src ->
+                            viewModel.playerController.playSingleTrack(track, src)
+                        },
+                        listState = homeListState,
+                        reselectTick = homeReselectTick,
+                        onConsumeReselectTick = viewModel::shouldConsumeHomeReselect
+                    )
+                }
 
-                CadenceTab.NEW -> NewScreen(
-                    feed = newFeed,
-                    isLoading = isLoadingNew,
-                    errorMessage = newError,
-                    currentTrackId = playback.currentTrack?.id,
-                    favoriteIds = favoriteIds,
-                    bottomContentPadding = bottomContentPadding,
-                    onRetry = viewModel::loadNewFeed,
-                    onPlayTracks = { list, idx, src ->
-                        viewModel.playerController.playTracks(list, idx, src)
-                    },
-                    onPlayNext = viewModel.playerController::enqueueNext,
-                    onAddToQueue = viewModel.playerController::addToQueue,
-                    onToggleFavorite = viewModel::toggleFavorite,
-                    onAddToPlaylist = viewModel::requestAddToPlaylist,
-                    onDislike = viewModel::dislikeTrack,
-                    onOpenArtist = { t -> viewModel.openArtist(t.artist, t.uploaderUrl) },
-                    onSelectMood = viewModel::playMoodGenre,
-                    downloadMap = downloadMap,
-                    isRefreshing = isRefreshingNew,
-                    onRefresh = viewModel::refreshNew,
-                    onDownloadTrack = { t -> viewModel.downloadTrack(t) },
-                    onCancelDownload = viewModel::cancelDownload,
-                    onRetryDownload = viewModel::retryDownload,
-                    onDeleteDownload = viewModel::deleteDownload,
-                    isPlaying = playback.isPlaying,
-                    onPlaySingleTrack = { track, src ->
-                        viewModel.playerController.playSingleTrack(track, src)
-                    },
-                    listState = newListState,
-                    reselectTick = newReselectTick,
-                    onConsumeReselectTick = viewModel::shouldConsumeNewReselect
-                )
+                CadenceTab.NEW -> {
+                    val newDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
+                    NewScreen(
+                        feed = newFeed,
+                        isLoading = isLoadingNew,
+                        errorMessage = newError,
+                        currentTrackId = playback.currentTrack?.id,
+                        favoriteIds = favoriteIds,
+                        bottomContentPadding = bottomContentPadding,
+                        onRetry = viewModel::loadNewFeed,
+                        onPlayTracks = { list, idx, src ->
+                            viewModel.playerController.playTracks(list, idx, src)
+                        },
+                        onPlayNext = viewModel.playerController::enqueueNext,
+                        onAddToQueue = viewModel.playerController::addToQueue,
+                        onToggleFavorite = viewModel::toggleFavorite,
+                        onAddToPlaylist = viewModel::requestAddToPlaylist,
+                        onDislike = viewModel::dislikeTrack,
+                        onOpenArtist = { t -> viewModel.openArtist(t.artist, t.uploaderUrl) },
+                        onSelectMood = viewModel::playMoodGenre,
+                        downloadMap = newDownloadMap,
+                        isRefreshing = isRefreshingNew,
+                        onRefresh = viewModel::refreshNew,
+                        onDownloadTrack = { t -> viewModel.downloadTrack(t) },
+                        onCancelDownload = viewModel::cancelDownload,
+                        onRetryDownload = viewModel::retryDownload,
+                        onDeleteDownload = viewModel::deleteDownload,
+                        isPlaying = playback.isPlaying,
+                        onPlaySingleTrack = { track, src ->
+                            viewModel.playerController.playSingleTrack(track, src)
+                        },
+                        listState = newListState,
+                        reselectTick = newReselectTick,
+                        onConsumeReselectTick = viewModel::shouldConsumeNewReselect
+                    )
+                }
 
                 CadenceTab.RADIO -> RadioScreen(
                     stations = radioStations,
@@ -372,236 +405,267 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     onRefresh = viewModel::refreshRadio
                 )
 
-                CadenceTab.LIBRARY -> LibraryScreen(
-                    filter = libraryFilter,
-                    favorites = favorites,
-                    recentHistory = recentHistory,
-                    savedArtists = savedArtists,
-                    savedAlbums = savedAlbums,
-                    playlists = localPlaylists,
-                    playlistTrackCounts = playlistTrackCounts,
-                    playlistPreviews = playlistPreviews,
-                    playlistListSort = playlistListSort,
-                    currentTrackId = playback.currentTrack?.id,
-                    favoriteIds = favoriteIds,
-                    bottomContentPadding = bottomContentPadding,
-                    onSelectFilter = viewModel::setLibraryFilter,
-                    onSelectPlaylistSort = viewModel::setPlaylistListSort,
-                    onCreatePlaylist = { name -> viewModel.createPlaylist(name, null) },
-                    onTogglePinPlaylist = viewModel::togglePinPlaylist,
-                    onRenamePlaylist = viewModel::renamePlaylist,
-                    onDeletePlaylist = viewModel::deletePlaylist,
-                    onTogglePinAlbum = viewModel::togglePinAlbum,
-                    onRemoveSavedAlbum = viewModel::removeSavedAlbum,
-                    onRemoveSavedArtist = viewModel::removeSavedArtist,
-                    onClearHistory = viewModel::clearHistorySelectively,
-                    onOpenPlaylist = viewModel::openPlaylist,
-                    onOpenSavedArtist = { artist ->
-                        viewModel.openArtist(artist.name, artist.channelUrl, artist.avatarUrl)
-                    },
-                    onPlayTracks = { list, idx, src ->
-                        viewModel.playerController.playTracks(list, idx, src)
-                    },
-                    onPlayNext = viewModel.playerController::enqueueNext,
-                    onAddToQueue = viewModel.playerController::addToQueue,
-                    onToggleFavorite = viewModel::toggleFavorite,
-                    onAddToPlaylist = viewModel::requestAddToPlaylist,
-                    onDislike = viewModel::dislikeTrack,
-                    onOpenArtistByName = { name -> viewModel.openArtist(name) },
-                    downloads = downloads,
-                    downloadMap = downloadMap,
-                    downloadTelemetry = downloadTelemetry,
-                    totalDownloadBytes = totalDownloadBytes,
-                    isRefreshing = isRefreshingLibrary,
-                    onRefresh = viewModel::refreshLibrary,
-                    onDownloadTrack = { t -> viewModel.downloadTrack(t) },
-                    onCancelDownload = viewModel::cancelDownload,
-                    onRetryDownload = viewModel::retryDownload,
-                    onResumeDownload = viewModel::resumeDownload,
-                    onResumeAllDownloads = viewModel::resumeAllPausedDownloads,
-                    onDeleteDownload = viewModel::deleteDownload,
-                    onDeleteCollectionDownloads = viewModel::deleteCollectionDownloads,
-                    onDeleteAllDownloads = viewModel::deleteAllDownloads,
-                    onOpenDownloadedCollection = viewModel::openDownloadedCollection,
-                    onOpenSettings = viewModel::openSettings,
-                    collectionViewMode = prefs.collectionViewMode,
-                    onToggleCollectionViewMode = viewModel::toggleCollectionViewMode
-                )
+                CadenceTab.LIBRARY -> {
+                    val libraryDownloads by viewModel.downloads.collectAsStateWithLifecycle()
+                    val libraryDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
+                    val libraryDownloadTelemetry by viewModel.activeDownloadTelemetry.collectAsStateWithLifecycle()
+                    LibraryScreen(
+                        filter = libraryFilter,
+                        favorites = favorites,
+                        recentHistory = recentHistory,
+                        savedArtists = savedArtists,
+                        savedAlbums = savedAlbums,
+                        playlists = localPlaylists,
+                        playlistTrackCounts = playlistTrackCounts,
+                        playlistPreviews = playlistPreviews,
+                        playlistListSort = playlistListSort,
+                        currentTrackId = playback.currentTrack?.id,
+                        favoriteIds = favoriteIds,
+                        bottomContentPadding = bottomContentPadding,
+                        onSelectFilter = viewModel::setLibraryFilter,
+                        onSelectPlaylistSort = viewModel::setPlaylistListSort,
+                        onCreatePlaylist = { name -> viewModel.createPlaylist(name, null) },
+                        onTogglePinPlaylist = viewModel::togglePinPlaylist,
+                        onRenamePlaylist = viewModel::renamePlaylist,
+                        onDeletePlaylist = viewModel::deletePlaylist,
+                        onTogglePinAlbum = viewModel::togglePinAlbum,
+                        onRemoveSavedAlbum = viewModel::removeSavedAlbum,
+                        onRemoveSavedArtist = viewModel::removeSavedArtist,
+                        onClearHistory = viewModel::clearHistorySelectively,
+                        onOpenPlaylist = viewModel::openPlaylist,
+                        onOpenSavedArtist = { artist ->
+                            viewModel.openArtist(artist.name, artist.channelUrl, artist.avatarUrl)
+                        },
+                        onPlayTracks = { list, idx, src ->
+                            viewModel.playerController.playTracks(list, idx, src)
+                        },
+                        onPlayNext = viewModel.playerController::enqueueNext,
+                        onAddToQueue = viewModel.playerController::addToQueue,
+                        onToggleFavorite = viewModel::toggleFavorite,
+                        onAddToPlaylist = viewModel::requestAddToPlaylist,
+                        onDislike = viewModel::dislikeTrack,
+                        onOpenArtistByName = { name -> viewModel.openArtist(name) },
+                        downloads = libraryDownloads,
+                        downloadMap = libraryDownloadMap,
+                        downloadTelemetry = libraryDownloadTelemetry,
+                        totalDownloadBytes = totalDownloadBytes,
+                        isRefreshing = isRefreshingLibrary,
+                        onRefresh = viewModel::refreshLibrary,
+                        onDownloadTrack = { t -> viewModel.downloadTrack(t) },
+                        onCancelDownload = viewModel::cancelDownload,
+                        onRetryDownload = viewModel::retryDownload,
+                        onResumeDownload = viewModel::resumeDownload,
+                        onResumeAllDownloads = viewModel::resumeAllPausedDownloads,
+                        onDeleteDownload = viewModel::deleteDownload,
+                        onDeleteCollectionDownloads = viewModel::deleteCollectionDownloads,
+                        onDeleteAllDownloads = viewModel::deleteAllDownloads,
+                        onOpenDownloadedCollection = viewModel::openDownloadedCollection,
+                        onOpenSettings = viewModel::openSettings,
+                        collectionViewMode = prefs.collectionViewMode,
+                        onToggleCollectionViewMode = viewModel::toggleCollectionViewMode
+                    )
+                }
 
-                CadenceTab.SEARCH -> SearchScreen(
-                    query = searchQuery,
-                    suggestions = searchSuggestions,
-                    filter = searchFilter,
-                    results = searchResults,
-                    isSearching = isSearching,
-                    hasSearched = hasSearched,
-                    errorMessage = searchError,
-                    moods = newFeed.moodsAndGenres,
-                    currentTrackId = playback.currentTrack?.id,
-                    favoriteIds = favoriteIds,
-                    bottomContentPadding = bottomContentPadding,
-                    onQueryChange = viewModel::onSearchQueryChanged,
-                    onSubmitSearch = viewModel::executeSearch,
-                    onClearSearch = viewModel::clearSearch,
-                    onSelectFilter = viewModel::setSearchFilter,
-                    onSelectMood = viewModel::playMoodGenre,
-                    onPlayTracks = { list, idx, src ->
-                        viewModel.playerController.playTracks(list, idx, src)
-                    },
-                    onPlayNext = viewModel.playerController::enqueueNext,
-                    onAddToQueue = viewModel.playerController::addToQueue,
-                    onToggleFavorite = viewModel::toggleFavorite,
-                    onAddToPlaylist = viewModel::requestAddToPlaylist,
-                    onDislike = viewModel::dislikeTrack,
-                    onOpenArtist = { a -> viewModel.openArtist(a.name, a.channelUrl, a.avatarUrl) },
-                    onOpenArtistByName = { name -> viewModel.openArtist(name) },
-                    onOpenPlaylist = viewModel::openPlaylist,
-                    recentSearches = recentSearches,
-                    onDeleteRecentSearch = viewModel::deleteSearchHistory,
-                    onClearRecentSearches = viewModel::clearSearchHistory,
-                    downloadMap = downloadMap,
-                    isRefreshing = isRefreshingSearch,
-                    onRefresh = viewModel::refreshSearch,
-                    onDownloadTrack = { t -> viewModel.downloadTrack(t) },
-                    onCancelDownload = viewModel::cancelDownload,
-                    onRetryDownload = viewModel::retryDownload,
-                    onDeleteDownload = viewModel::deleteDownload,
-                    isLoadingMore = isLoadingMoreSearch,
-                    hasMore = hasMoreSearch,
-                    onLoadMore = viewModel::loadMoreSearchResults,
-                    clearFocusTick = searchFocusClearTick,
-                    isPlaying = playback.isPlaying,
-                    contentSourceMode = prefs.contentSourceMode,
-                    onPlaySingleTrack = { track, src ->
-                        viewModel.playerController.playSingleTrack(track, src)
-                    },
-                    listState = searchListState,
-                    scrollToTopBottomPadding = searchScrollTopBottomPadding
-                )
+                CadenceTab.SEARCH -> {
+                    val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
+                    val searchDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
+                    SearchScreen(
+                        query = searchQuery,
+                        suggestions = searchSuggestions,
+                        filter = searchFilter,
+                        results = searchResults,
+                        isSearching = isSearching,
+                        hasSearched = hasSearched,
+                        errorMessage = searchError,
+                        moods = newFeed.moodsAndGenres,
+                        currentTrackId = playback.currentTrack?.id,
+                        favoriteIds = favoriteIds,
+                        bottomContentPadding = bottomContentPadding,
+                        onQueryChange = viewModel::onSearchQueryChanged,
+                        onSubmitSearch = viewModel::executeSearch,
+                        onClearSearch = viewModel::clearSearch,
+                        onSelectFilter = viewModel::setSearchFilter,
+                        onSelectMood = viewModel::playMoodGenre,
+                        onPlayTracks = { list, idx, src ->
+                            viewModel.playerController.playTracks(list, idx, src)
+                        },
+                        onPlayNext = viewModel.playerController::enqueueNext,
+                        onAddToQueue = viewModel.playerController::addToQueue,
+                        onToggleFavorite = viewModel::toggleFavorite,
+                        onAddToPlaylist = viewModel::requestAddToPlaylist,
+                        onDislike = viewModel::dislikeTrack,
+                        onOpenArtist = { a -> viewModel.openArtist(a.name, a.channelUrl, a.avatarUrl) },
+                        onOpenArtistByName = { name -> viewModel.openArtist(name) },
+                        onOpenPlaylist = viewModel::openPlaylist,
+                        recentSearches = recentSearches,
+                        onDeleteRecentSearch = viewModel::deleteSearchHistory,
+                        onClearRecentSearches = viewModel::clearSearchHistory,
+                        downloadMap = searchDownloadMap,
+                        isRefreshing = isRefreshingSearch,
+                        onRefresh = viewModel::refreshSearch,
+                        onDownloadTrack = { t -> viewModel.downloadTrack(t) },
+                        onCancelDownload = viewModel::cancelDownload,
+                        onRetryDownload = viewModel::retryDownload,
+                        onDeleteDownload = viewModel::deleteDownload,
+                        isLoadingMore = isLoadingMoreSearch,
+                        hasMore = hasMoreSearch,
+                        onLoadMore = viewModel::loadMoreSearchResults,
+                        clearFocusTick = searchFocusClearTick,
+                        isPlaying = playback.isPlaying,
+                        contentSourceMode = prefs.contentSourceMode,
+                        onPlaySingleTrack = { track, src ->
+                            viewModel.playerController.playSingleTrack(track, src)
+                        },
+                        listState = searchListState,
+                        scrollToTopBottomPadding = searchScrollTopBottomPadding
+                    )
+                }
             }
             }
             }
         }
 
-        // Secondary overlays: Artist Detail, Playlist Detail, Settings
+        // Secondary overlays: directional horizontal parallax slide + fade with exit tap-blocking
+        val overlayEnter = fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.TransitionDurationMs)) +
+            slideInHorizontally(
+                animationSpec = MotionTokens.enterTweenIntOffset(isReducedMotion, MotionTokens.TransitionDurationMs),
+                initialOffsetX = { it / 7 }
+            )
+        val overlayExit = fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.TransitionExitDurationMs)) +
+            slideOutHorizontally(
+                animationSpec = MotionTokens.exitTweenIntOffset(isReducedMotion, MotionTokens.TransitionExitDurationMs),
+                targetOffsetX = { it / 7 }
+            )
+
         AnimatedVisibility(
             visible = playlistDetail != null,
-            enter = fadeIn() + slideInVertically { it / 6 },
-            exit = fadeOut() + slideOutVertically { it / 6 }
+            enter = overlayEnter,
+            exit = overlayExit
         ) {
-            playlistDetail?.let { detail ->
-                PlaylistDetailScreen(
-                    state = detail,
-                    currentTrackId = playback.currentTrack?.id,
-                    favoriteIds = favoriteIds,
-                    suggestedTracks = playlistSuggestions,
-                    isLoadingSuggestions = isLoadingSuggestions,
-                    addMusicQuery = addMusicQuery,
-                    addMusicResults = addMusicResults,
-                    isSearchingAddMusic = isSearchingAddMusic,
-                    isSavedAlbum = detail.summary.url in savedAlbumUrls,
-                    isPinnedAlbum = detail.summary.url in pinnedAlbumUrls,
-                    onToggleSaveAlbum = viewModel::toggleSaveAlbum,
-                    onTogglePinAlbum = viewModel::togglePinAlbum,
-                    onBack = viewModel::closePlaylist,
-                    onTogglePinPlaylist = viewModel::togglePinPlaylist,
-                    onRenamePlaylist = viewModel::renamePlaylist,
-                    onSelectWallTheme = viewModel::setPlaylistCoverTheme,
-                    onDeletePlaylist = viewModel::deletePlaylist,
-                    onChangeTrackSort = viewModel::setPlaylistTrackSort,
-                    onMoveTrack = viewModel::moveTrackInPlaylist,
-                    onRemoveTrack = viewModel::removeTrackFromLocalPlaylist,
-                    onAddMusicQueryChange = viewModel::onAddMusicQueryChanged,
-                    onSubmitAddMusicSearch = viewModel::executeAddMusicSearch,
-                    onClearAddMusicSearch = viewModel::clearAddMusicSearch,
-                    onQuickAddTrack = viewModel::addTrackToOpenPlaylist,
-                    onRefreshSuggestions = { viewModel.loadPlaylistSuggestions(forceRefresh = true) },
-                    onPlayTracks = { list, idx, src ->
-                        viewModel.playerController.playTracks(list, idx, src)
-                    },
-                    onPlayNext = viewModel.playerController::enqueueNext,
-                    onAddToQueue = viewModel.playerController::addToQueue,
-                    onToggleFavorite = viewModel::toggleFavorite,
-                    onAddToPlaylist = viewModel::requestAddToPlaylist,
-                    onDislike = viewModel::dislikeTrack,
-                    onOpenArtist = { t -> viewModel.openArtist(t.artist, t.uploaderUrl) },
-                    downloadMap = downloadMap,
-                    isRefreshing = isRefreshingPlaylist,
-                    onRefresh = viewModel::refreshPlaylist,
-                    onDownloadTrack = { t, colId, colTitle -> viewModel.downloadTrack(t, colId, colTitle) },
-                    onDownloadAll = { tracks, colId, colTitle -> viewModel.downloadCollection(tracks, colId, colTitle) },
-                    onDeleteCollectionDownloads = viewModel::deleteCollectionDownloads,
-                    onCancelDownload = viewModel::cancelDownload,
-                    onRetryDownload = viewModel::retryDownload,
-                    onDeleteDownload = viewModel::deleteDownload
-                )
+            Box(modifier = Modifier.fillMaxSize()) {
+                playlistDetail?.let { detail ->
+                    val playlistDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
+                    PlaylistDetailScreen(
+                        state = detail,
+                        currentTrackId = playback.currentTrack?.id,
+                        favoriteIds = favoriteIds,
+                        suggestedTracks = playlistSuggestions,
+                        isLoadingSuggestions = isLoadingSuggestions,
+                        addMusicQuery = addMusicQuery,
+                        addMusicResults = addMusicResults,
+                        isSearchingAddMusic = isSearchingAddMusic,
+                        isSavedAlbum = detail.summary.url in savedAlbumUrls,
+                        isPinnedAlbum = detail.summary.url in pinnedAlbumUrls,
+                        onToggleSaveAlbum = viewModel::toggleSaveAlbum,
+                        onTogglePinAlbum = viewModel::togglePinAlbum,
+                        onBack = viewModel::closePlaylist,
+                        onTogglePinPlaylist = viewModel::togglePinPlaylist,
+                        onRenamePlaylist = viewModel::renamePlaylist,
+                        onSelectWallTheme = viewModel::setPlaylistCoverTheme,
+                        onDeletePlaylist = viewModel::deletePlaylist,
+                        onChangeTrackSort = viewModel::setPlaylistTrackSort,
+                        onMoveTrack = viewModel::moveTrackInPlaylist,
+                        onRemoveTrack = viewModel::removeTrackFromLocalPlaylist,
+                        onAddMusicQueryChange = viewModel::onAddMusicQueryChanged,
+                        onSubmitAddMusicSearch = viewModel::executeAddMusicSearch,
+                        onClearAddMusicSearch = viewModel::clearAddMusicSearch,
+                        onQuickAddTrack = viewModel::addTrackToOpenPlaylist,
+                        onRefreshSuggestions = { viewModel.loadPlaylistSuggestions(forceRefresh = true) },
+                        onPlayTracks = { list, idx, src ->
+                            viewModel.playerController.playTracks(list, idx, src)
+                        },
+                        onPlayNext = viewModel.playerController::enqueueNext,
+                        onAddToQueue = viewModel.playerController::addToQueue,
+                        onToggleFavorite = viewModel::toggleFavorite,
+                        onAddToPlaylist = viewModel::requestAddToPlaylist,
+                        onDislike = viewModel::dislikeTrack,
+                        onOpenArtist = { t -> viewModel.openArtist(t.artist, t.uploaderUrl) },
+                        downloadMap = playlistDownloadMap,
+                        isRefreshing = isRefreshingPlaylist,
+                        onRefresh = viewModel::refreshPlaylist,
+                        onDownloadTrack = { t, colId, colTitle -> viewModel.downloadTrack(t, colId, colTitle) },
+                        onDownloadAll = { tracks, colId, colTitle -> viewModel.downloadCollection(tracks, colId, colTitle) },
+                        onDeleteCollectionDownloads = viewModel::deleteCollectionDownloads,
+                        onCancelDownload = viewModel::cancelDownload,
+                        onRetryDownload = viewModel::retryDownload,
+                        onDeleteDownload = viewModel::deleteDownload
+                    )
+                }
+                this@AnimatedVisibility.ExitInputBlocker()
             }
         }
 
         AnimatedVisibility(
             visible = artistDetail != null,
-            enter = fadeIn() + slideInVertically { it / 6 },
-            exit = fadeOut() + slideOutVertically { it / 6 }
+            enter = overlayEnter,
+            exit = overlayExit
         ) {
-            artistDetail?.let { detail ->
-                ArtistDetailScreen(
-                    state = detail,
-                    currentTrackId = playback.currentTrack?.id,
-                    favoriteIds = favoriteIds,
-                    isSaved = detail.artist.name.trim().lowercase() in savedArtistKeys,
-                    onToggleSaveArtist = { viewModel.toggleSaveArtist(detail.artist) },
-                    onBack = viewModel::closeArtist,
-                    onPlayTracks = { list, idx, src ->
-                        viewModel.playerController.playTracks(list, idx, src)
-                    },
-                    onPlayNext = viewModel.playerController::enqueueNext,
-                    onAddToQueue = viewModel.playerController::addToQueue,
-                    onToggleFavorite = viewModel::toggleFavorite,
-                    onAddToPlaylist = viewModel::requestAddToPlaylist,
-                    onDislike = viewModel::dislikeTrack,
-                    downloadMap = downloadMap,
-                    isRefreshing = isRefreshingArtist,
-                    onRefresh = viewModel::refreshArtist,
-                    onDownloadTrack = { t -> viewModel.downloadTrack(t) },
-                    onCancelDownload = viewModel::cancelDownload,
-                    onRetryDownload = viewModel::retryDownload,
-                    onDeleteDownload = viewModel::deleteDownload
-                )
+            Box(modifier = Modifier.fillMaxSize()) {
+                artistDetail?.let { detail ->
+                    val artistDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
+                    ArtistDetailScreen(
+                        state = detail,
+                        currentTrackId = playback.currentTrack?.id,
+                        favoriteIds = favoriteIds,
+                        isSaved = detail.artist.name.trim().lowercase() in savedArtistKeys,
+                        onToggleSaveArtist = { viewModel.toggleSaveArtist(detail.artist) },
+                        onBack = viewModel::closeArtist,
+                        onPlayTracks = { list, idx, src ->
+                            viewModel.playerController.playTracks(list, idx, src)
+                        },
+                        onPlayNext = viewModel.playerController::enqueueNext,
+                        onAddToQueue = viewModel.playerController::addToQueue,
+                        onToggleFavorite = viewModel::toggleFavorite,
+                        onAddToPlaylist = viewModel::requestAddToPlaylist,
+                        onDislike = viewModel::dislikeTrack,
+                        downloadMap = artistDownloadMap,
+                        isRefreshing = isRefreshingArtist,
+                        onRefresh = viewModel::refreshArtist,
+                        onDownloadTrack = { t -> viewModel.downloadTrack(t) },
+                        onCancelDownload = viewModel::cancelDownload,
+                        onRetryDownload = viewModel::retryDownload,
+                        onDeleteDownload = viewModel::deleteDownload
+                    )
+                }
+                this@AnimatedVisibility.ExitInputBlocker()
             }
         }
 
         AnimatedVisibility(
             visible = showSettings,
-            enter = fadeIn() + slideInVertically { it / 6 },
-            exit = fadeOut() + slideOutVertically { it / 6 }
+            enter = overlayEnter,
+            exit = overlayExit
         ) {
-            SettingsScreen(
-                prefs = prefs,
-                currentOutputName = playback.currentOutputName,
-                onBack = viewModel::closeSettings,
-                onToggleDarkMode = viewModel::toggleDarkMode,
-                onToggleAutoplay = viewModel.playerController::toggleAutoplay,
-                onSelectStreamingQuality = viewModel::setStreamingQuality,
-                onSelectDownloadQuality = viewModel::setDownloadQuality,
-                onToggleWifiOnlyDownloads = viewModel::setWifiOnlyDownloads,
-                onChooseDownloadFolder = { folderPickerLauncher.launch(null) },
-                onResetDownloadFolder = viewModel::resetDownloadLocation,
-                onSelectCrossfadeSeconds = viewModel::setCrossfadeSeconds,
-                onToggleVolumeNormalization = viewModel::setVolumeNormalization,
-                onToggleSkipSilence = viewModel::setSkipSilence,
-                onToggleShowQualityBadge = viewModel::setShowQualityBadge,
-                onToggleAutoFetchLyrics = viewModel::setAutoFetchLyrics,
-                onSelectCooldownHours = viewModel::setCooldownHours,
-                onSelectRegion = viewModel::setCountryCode,
-                onOpenOutputPicker = { viewModel.openAudioOutputPicker(context) },
-                onClearStreamCache = viewModel::clearStreamCache,
-                onClearLyricsCache = viewModel::clearLyricsCache,
-                onClearCandidatePool = viewModel::clearCandidatePool,
-                onClearHistorySelectively = viewModel::clearHistorySelectively,
-                migrationState = downloadMigrationState,
-                onMigrateDownloads = viewModel::migrateExistingDownloads,
-                onSelectContentSource = viewModel::setContentSourceMode
-            )
+            Box(modifier = Modifier.fillMaxSize()) {
+                SettingsScreen(
+                    prefs = prefs,
+                    currentOutputName = playback.currentOutputName,
+                    onBack = viewModel::closeSettings,
+                    onToggleDarkMode = viewModel::toggleDarkMode,
+                    onToggleAutoplay = viewModel.playerController::toggleAutoplay,
+                    onSelectStreamingQuality = viewModel::setStreamingQuality,
+                    onSelectDownloadQuality = viewModel::setDownloadQuality,
+                    onToggleWifiOnlyDownloads = viewModel::setWifiOnlyDownloads,
+                    onChooseDownloadFolder = { folderPickerLauncher.launch(null) },
+                    onResetDownloadFolder = viewModel::resetDownloadLocation,
+                    onSelectCrossfadeSeconds = viewModel::setCrossfadeSeconds,
+                    onToggleVolumeNormalization = viewModel::setVolumeNormalization,
+                    onToggleSkipSilence = viewModel::setSkipSilence,
+                    onToggleShowQualityBadge = viewModel::setShowQualityBadge,
+                    onToggleAutoFetchLyrics = viewModel::setAutoFetchLyrics,
+                    onSelectCooldownHours = viewModel::setCooldownHours,
+                    onSelectRegion = viewModel::setCountryCode,
+                    onOpenOutputPicker = { viewModel.openAudioOutputPicker(context) },
+                    onClearStreamCache = viewModel::clearStreamCache,
+                    onClearLyricsCache = viewModel::clearLyricsCache,
+                    onClearCandidatePool = viewModel::clearCandidatePool,
+                    onClearHistorySelectively = viewModel::clearHistorySelectively,
+                    migrationState = downloadMigrationState,
+                    onMigrateDownloads = viewModel::migrateExistingDownloads,
+                    onSelectContentSource = viewModel::setContentSourceMode
+                )
+                this@AnimatedVisibility.ExitInputBlocker()
+            }
         }
 
         // Bottom Chrome: Floating Mini-Player + Translucent 5-Tab Bottom Navigation
@@ -625,8 +689,14 @@ private fun CadenceRoot(viewModel: MainViewModel) {
 
             AnimatedVisibility(
                 visible = playback.currentTrack != null && !showNowPlaying && !showSettings,
-                enter = slideInVertically { it } + fadeIn(),
-                exit = slideOutVertically { it } + fadeOut()
+                enter = slideInVertically(
+                    animationSpec = MotionTokens.enterTweenIntOffset(isReducedMotion, MotionTokens.ContentSwapDurationMs),
+                    initialOffsetY = { it }
+                ) + fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.ContentSwapDurationMs)),
+                exit = slideOutVertically(
+                    animationSpec = MotionTokens.exitTweenIntOffset(isReducedMotion, MotionTokens.ContentExitDurationMs),
+                    targetOffsetY = { it }
+                ) + fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.ContentExitDurationMs))
             ) {
                 Box(modifier = Modifier.padding(bottom = 8.dp)) {
                     MiniPlayer(
@@ -647,18 +717,19 @@ private fun CadenceRoot(viewModel: MainViewModel) {
             )
         }
 
-        // Full-Screen Now Playing Sheet with Spring Expansion
+        // Full-Screen Now Playing Sheet with single-driver spring expansion
         AnimatedVisibility(
             visible = showNowPlaying && playback.currentTrack != null,
             enter = slideInVertically(
                 initialOffsetY = { it },
-                animationSpec = MotionTokens.AppleSpringIntOffset
-            ) + fadeIn(tween(160)),
+                animationSpec = if (isReducedMotion) androidx.compose.animation.core.snap() else MotionTokens.SettleSpringIntOffset
+            ) + fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.ContentSwapDurationMs)),
             exit = slideOutVertically(
                 targetOffsetY = { it },
-                animationSpec = MotionTokens.AppleSpringIntOffset
-            ) + fadeOut(tween(140))
+                animationSpec = if (isReducedMotion) androidx.compose.animation.core.snap() else MotionTokens.SettleSpringIntOffset
+            ) + fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.ContentExitDurationMs))
         ) {
+            val nowPlayingDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
             NowPlayingSheet(
                 playback = playback,
                 isFavorite = playback.currentTrack?.id in favoriteIds,
@@ -683,7 +754,7 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                 onRemoveQueueItem = viewModel.playerController::removeFromQueue,
                 onPlayHistoryTrack = { t -> viewModel.playerController.playSingleTrack(t, "history") },
                 showQualityBadge = prefs.showQualityBadge,
-                downloadState = playback.currentTrack?.id?.let { downloadMap[it] },
+                downloadState = playback.currentTrack?.id?.let { nowPlayingDownloadMap[it] },
                 onDownloadTrack = { t -> viewModel.downloadTrack(t) },
                 onDeleteDownload = viewModel::deleteDownload,
                 onSetSleepTimerMinutes = viewModel::setSleepTimerMinutes,
@@ -764,14 +835,21 @@ private fun TranslucentBottomNavBar(
                         CadenceTab.LIBRARY -> if (selected) Icons.Rounded.LibraryMusic else Icons.Outlined.LibraryMusic
                         CadenceTab.RADIO -> Icons.Rounded.Home
                     }
-                    val tint = if (selected) extras.accent else extras.secondaryText
+                    val isReducedMotion = rememberIsReducedMotion()
+                    val targetTint = if (selected) extras.accent else extras.secondaryText
+                    val tint by animateColorAsState(
+                        targetValue = targetTint,
+                        animationSpec = if (isReducedMotion) androidx.compose.animation.core.snap()
+                        else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut),
+                        label = "nav_tab_tint"
+                    )
                     val interaction = remember { MutableInteractionSource() }
 
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .height(54.dp)
-                            .applePressScale(interaction, pressedScale = 0.90f)
+                            .pressScale(interaction, pressedScale = 0.90f)
                             .clip(RoundedCornerShape(12.dp))
                             .clickable(
                                 interactionSource = interaction,
@@ -781,12 +859,32 @@ private fun TranslucentBottomNavBar(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = tab.label,
-                            tint = tint,
-                            modifier = Modifier.size(24.dp)
-                        )
+                        AnimatedContent(
+                            targetState = icon,
+                            transitionSpec = {
+                                (fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs)) +
+                                    scaleIn(
+                                        initialScale = 0.86f,
+                                        animationSpec = if (isReducedMotion) androidx.compose.animation.core.snap()
+                                        else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut)
+                                    )) togetherWith (
+                                    fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, 100)) +
+                                        scaleOut(
+                                            targetScale = 0.86f,
+                                            animationSpec = if (isReducedMotion) androidx.compose.animation.core.snap()
+                                            else tween(100, easing = MotionTokens.ExitEaseIn)
+                                        )
+                                    )
+                            },
+                            label = "nav_tab_icon"
+                        ) { iconVector ->
+                            Icon(
+                                imageVector = iconVector,
+                                contentDescription = tab.label,
+                                tint = tint,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
                         Text(
                             text = tab.label,
                             style = MaterialTheme.typography.labelSmall,
@@ -798,5 +896,27 @@ private fun TranslucentBottomNavBar(
                 }
             }
         }
+    }
+}
+
+/**
+ * Blocks stray taps and drags on nested overlays during their exit animation window
+ * so users cannot accidentally double-navigate or trigger stale callbacks.
+ */
+@Composable
+private fun AnimatedVisibilityScope.ExitInputBlocker() {
+    if (transition.targetState == EnterExitState.PostExit) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            event.changes.forEach { it.consume() }
+                        }
+                    }
+                }
+        )
     }
 }

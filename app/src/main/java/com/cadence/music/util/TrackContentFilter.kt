@@ -51,6 +51,8 @@ object TrackContentFilter {
     @Volatile
     var debugLoggingEnabled: Boolean = false
 
+    private val whitespaceCollapseRegex = Regex("""\s+""")
+
     // Uses non-word lookarounds instead of \b so "(MV)", "[MV]", "M/V" match reliably.
     private val videoTitleRegex = Regex(
         pattern = """(?<!\w)(?:official\s+music\s+video|official\s+video|music\s+video|full\s+video(?:\s+song)?|video\s+song|lyric(?:al|s)?\s+video|official\s+visualizer|visualizer|performance\s+video|dance\s+practice|4k\s+video|hd\s+video|m/v|\(\s*mv\s*\)|\[\s*mv\s*\])(?!\w)""",
@@ -311,7 +313,7 @@ object TrackContentFilter {
     }
 
     fun buildCleanAudioQuery(title: String, artist: String): String {
-        val cleanTitle = title.replace(videoNoiseStripRegex, " ").replace(Regex("""\s+"""), " ").trim()
+        val cleanTitle = title.replace(videoNoiseStripRegex, " ").replace(whitespaceCollapseRegex, " ").trim()
         val cleanArtist = artist
             .replace(topicSuffixRegex, "")
             .replace(vevoSuffixRegex, "")

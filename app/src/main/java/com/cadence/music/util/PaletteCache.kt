@@ -11,7 +11,10 @@ import coil3.request.allowHardware
 import coil3.toBitmap
 import com.cadence.music.config.AppConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 
 data class PaletteColors(
     val vibrant: Int,
@@ -25,6 +28,7 @@ data class PaletteColors(
  */
 object PaletteCache {
     private val cache = LruCache<String, PaletteColors>(AppConfig.PALETTE_LRU_CACHE_SIZE)
+    private val inFlightLocks = ConcurrentHashMap<String, Mutex>()
 
     suspend fun extractFor(
         context: Context,
@@ -36,39 +40,65 @@ object PaletteCache {
         if (artworkUrl.isBlank()) return null
         cache.get(artworkUrl)?.let { return it }
 
-        val candidates = ArtworkUrlHelper.candidates(artworkUrl)
-        val loader = SingletonImageLoader.get(context)
-        var bitmap: Bitmap? = null
+        val mutex = inFlightLocks.computeIfAbsent(artworkUrl) { Mutex() }
+        return mutex.withLock {
+            try {
+                cache.get(artworkUrl)?.let { return@withLock it }
 
-        for (candidate in candidates) {
-            val request = ImageRequest.Builder(context)
-                .data(candidate)
-                .size(AppConfig.PALETTE_MAX_BITMAP_DIM, AppConfig.PALETTE_MAX_BITMAP_DIM)
-                .allowHardware(false)
-                .build()
-            val result = runCatching { loader.execute(request) }.getOrNull()
-            if (result is SuccessResult) {
-                bitmap = result.image.toBitmap()
-                break
-            }
-        }
+                val candidates = ArtworkUrlHelper.candidates(artworkUrl)
+                val loader = SingletonImageLoader.get(context)
+                var bitmap: Bitmap? = null
 
-        val raw = bitmap ?: return null
-        return withContext(Dispatchers.Default) {
-            val safe = if (raw.config == Bitmap.Config.ARGB_8888) {
-                raw
-            } else {
-                raw.copy(Bitmap.Config.ARGB_8888, false)
+                for (candidate in candidates) {
+                    val request = ImageRequest.Builder(context)
+                        .data(candidate)
+                        .size(AppConfig.PALETTE_MAX_BITMAP_DIM, AppConfig.PALETTE_MAX_BITMAP_DIM)
+                        .allowHardware(false)
+                        .build()
+                    val result = runCatching { loader.execute(request) }.getOrNull()
+                    if (result is SuccessResult) {
+                        bitmap = result.image.toBitmap()
+                        break
+                    }
+                }
+
+                val raw = bitmap ?: return@withLock null
+                withContext(Dispatchers.Default) {
+                    var copied: Bitmap? = null
+                    var scaled: Bitmap? = null
+                    try {
+                        val safe = if (raw.config == Bitmap.Config.ARGB_8888) {
+                            raw
+                        } else {
+                            raw.copy(Bitmap.Config.ARGB_8888, false).also { copied = it }
+                        }
+                        val target = downsampleIfNeeded(safe, AppConfig.PALETTE_MAX_BITMAP_DIM)
+                        if (target !== safe && target !== raw) {
+                            scaled = target
+                        }
+                        val palette = Palette.from(target).clearFilters().generate()
+                        val colors = PaletteColors(
+                            vibrant = palette.getVibrantColor(palette.getDominantColor(defaultVibrant)),
+                            darkVibrant = palette.getDarkVibrantColor(palette.getDarkMutedColor(defaultDarkVibrant)),
+                            darkMuted = palette.getDarkMutedColor(defaultDarkMuted)
+                        )
+                        cache.put(artworkUrl, colors)
+                        colors
+                    } finally {
+                        // Never recycle `raw` (owned by Coil's memory cache).
+                        val ownedScaled = scaled
+                        if (ownedScaled != null && ownedScaled !== raw && ownedScaled !== copied && !ownedScaled.isRecycled) {
+                            ownedScaled.recycle()
+                        }
+                        val ownedCopy = copied
+                        if (ownedCopy != null && ownedCopy !== raw && !ownedCopy.isRecycled) {
+                            ownedCopy.recycle()
+                        }
+                    }
+                }
+            } finally {
+                inFlightLocks.remove(artworkUrl, mutex)
             }
-            val scaled = downsampleIfNeeded(safe, AppConfig.PALETTE_MAX_BITMAP_DIM)
-            val palette = Palette.from(scaled).clearFilters().generate()
-            val colors = PaletteColors(
-                vibrant = palette.getVibrantColor(palette.getDominantColor(defaultVibrant)),
-                darkVibrant = palette.getDarkVibrantColor(palette.getDarkMutedColor(defaultDarkVibrant)),
-                darkMuted = palette.getDarkMutedColor(defaultDarkMuted)
-            )
-            cache.put(artworkUrl, colors)
-            colors
         }
     }
 

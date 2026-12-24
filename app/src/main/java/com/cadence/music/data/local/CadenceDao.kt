@@ -55,6 +55,9 @@ interface CadenceDao {
     @Query("SELECT COUNT(*) FROM play_history WHERE trackId = :trackId AND timestamp >= :since")
     suspend fun countPlaysSince(trackId: String, since: Long): Int
 
+    @Query("SELECT COUNT(*) FROM play_history WHERE trackId = :trackId AND timestamp >= :since AND wasSkippedEarly = 0")
+    suspend fun countCompletedPlaysSince(trackId: String, since: Long): Int
+
     @Query("SELECT DISTINCT trackId FROM play_history WHERE timestamp >= :since")
     suspend fun getTrackIdsPlayedSince(since: Long): List<String>
 
@@ -266,6 +269,9 @@ interface CadenceDao {
 
     @Query("SELECT * FROM downloads WHERE trackId = :trackId LIMIT 1")
     suspend fun getDownloadById(trackId: String): DownloadEntity?
+
+    @Query("SELECT * FROM downloads WHERE trackId IN (:trackIds)")
+    suspend fun getDownloadsByIds(trackIds: List<String>): List<DownloadEntity>
 
     @Query("SELECT * FROM downloads WHERE trackId = :trackId AND status = 'COMPLETED' LIMIT 1")
     suspend fun getCompletedDownload(trackId: String): DownloadEntity?

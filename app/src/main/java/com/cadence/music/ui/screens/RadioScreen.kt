@@ -2,6 +2,7 @@ package com.cadence.music.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +28,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.testTag
 import com.cadence.music.data.model.RadioStation
 import com.cadence.music.ui.theme.LocalCadenceColors
+import com.cadence.music.ui.theme.pressScale
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -109,17 +112,22 @@ fun RadioScreen(
         val featured = stations.firstOrNull()
         if (featured != null) {
             item {
+                val featuredInteraction = remember { MutableInteractionSource() }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(176.dp)
+                        .pressScale(featuredInteraction, pressedScale = 0.97f)
                         .clip(RoundedCornerShape(20.dp))
                         .background(
                             Brush.linearGradient(
                                 listOf(Color(featured.accentHex), Color(featured.secondaryHex))
                             )
                         )
-                        .clickable { onPlayStation(featured) }
+                        .clickable(
+                            interactionSource = featuredInteraction,
+                            indication = androidx.compose.material3.ripple()
+                        ) { onPlayStation(featured) }
                         .padding(20.dp)
                 ) {
                     Icon(
@@ -164,17 +172,22 @@ fun RadioScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 pair.forEach { station ->
+                    val stationInteraction = remember { MutableInteractionSource() }
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .height(142.dp)
+                            .pressScale(stationInteraction, pressedScale = 0.96f)
                             .clip(RoundedCornerShape(18.dp))
                             .background(
                                 Brush.linearGradient(
                                     listOf(Color(station.accentHex), Color(station.secondaryHex))
                                 )
                             )
-                            .clickable { onPlayStation(station) }
+                            .clickable(
+                                interactionSource = stationInteraction,
+                                indication = androidx.compose.material3.ripple()
+                            ) { onPlayStation(station) }
                             .padding(16.dp)
                     ) {
                         Icon(

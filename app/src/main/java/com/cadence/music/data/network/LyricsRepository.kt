@@ -12,37 +12,65 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
-import java.util.concurrent.ConcurrentHashMap
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.regex.Pattern
 
 /**
  * Integrates the free, keyless LRCLIB REST API (https://lrclib.net/api/get)
- * using the shared OkHttpClient, caches results in memory + Room, and parses
+ * using the shared OkHttpClient, caches results in bounded LRU memory + Room, and parses
  * [mm:ss.xx] synced LRC timestamps into sorted LyricLine entries.
  */
 class LyricsRepository(
     private val okHttpClient: OkHttpClient,
-    private val dao: CadenceDao
+    private val dao: CadenceDao,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
-    private val memoryCache = ConcurrentHashMap<String, LyricsResult>()
-    private val lrcLinePattern = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:[.:](\\d{1,3}))?](.*)")
-    private val titleCleanPattern =
-        Pattern.compile("\\s*[(\\[](official|lyric|audio|video|hd|4k|hq|mv|visualizer|music video|feat\\.?[^)\\]]*)[)\\]]", Pattern.CASE_INSENSITIVE)
+    private val cacheLock = Any()
+    private val memoryCache: MutableMap<String, LyricsResult> =
+        Collections.synchronizedMap(object : LinkedHashMap<String, LyricsResult>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LyricsResult>?): Boolean =
+                size > MAX_MEMORY_CACHE_ENTRIES
+        })
+    private val negativeCache: MutableMap<String, Long> =
+        Collections.synchronizedMap(object : LinkedHashMap<String, Long>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
+                size > MAX_NEGATIVE_CACHE_ENTRIES
+        })
+
+    fun clearMemoryCache() {
+        synchronized(cacheLock) {
+            memoryCache.clear()
+            negativeCache.clear()
+        }
+    }
 
     suspend fun getLyrics(track: Track): LyricsResult = withContext(Dispatchers.IO) {
         val cleanTitle = cleanTrackTitle(track.title)
         val cleanArtist = cleanArtistName(track.artist)
         val cacheKey = "${cleanArtist.lowercase()}::${cleanTitle.lowercase()}"
+        val now = clockMs()
 
-        memoryCache[cacheKey]?.let { return@withContext it }
+        synchronized(cacheLock) {
+            memoryCache[cacheKey]?.let { return@withContext it }
+            val negAt = negativeCache[cacheKey]
+            if (negAt != null) {
+                if ((now - negAt) < NEGATIVE_CACHE_TTL_MS) {
+                    return@withContext LyricsResult.Unavailable("No matching lyrics found on LRCLIB.")
+                } else {
+                    negativeCache.remove(cacheKey)
+                }
+            }
+        }
 
         // Check persistent Room cache
         val cached = dao.getCachedLyrics(cacheKey)
-        val now = System.currentTimeMillis()
         if (cached != null && (now - cached.fetchedAt) < AppConfig.LYRICS_CACHE_TTL_MS) {
             val result = decodeLyrics(cached.syncedLyrics, cached.plainLyrics, cached.isInstrumental)
-            memoryCache[cacheKey] = result
-            return@withContext result
+            if (result !is LyricsResult.Unavailable) {
+                synchronized(cacheLock) { memoryCache[cacheKey] = result }
+                return@withContext result
+            }
         }
 
         // Fetch from keyless LRCLIB endpoint
@@ -65,22 +93,32 @@ class LyricsRepository(
             .get()
             .build()
 
+        var shouldNegativeCache = false
         val result = runCatching {
             okHttpClient.newCall(request).execute().use { response ->
                 if (response.code == 404) {
+                    shouldNegativeCache = true
                     return@use LyricsResult.Unavailable("No matching lyrics found on LRCLIB.")
                 }
                 if (!response.isSuccessful) {
+                    // Never negative-cache 429 or 5xx transient failures.
                     return@use LyricsResult.Unavailable("Lyrics service temporarily unavailable (${response.code}).")
                 }
                 val body = response.body?.string().orEmpty()
                 if (body.isBlank()) {
+                    shouldNegativeCache = true
                     return@use LyricsResult.Unavailable()
                 }
                 val json = JSONObject(body)
                 val isInstrumental = json.optBoolean("instrumental", false)
                 val synced = json.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
                 val plain = json.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
+
+                val decoded = decodeLyrics(synced, plain, isInstrumental)
+                if (decoded is LyricsResult.Unavailable) {
+                    shouldNegativeCache = true
+                    return@use decoded
+                }
 
                 dao.upsertCachedLyrics(
                     CachedLyricsEntity(
@@ -92,14 +130,20 @@ class LyricsRepository(
                         fetchedAt = now
                     )
                 )
-                decodeLyrics(synced, plain, isInstrumental)
+                decoded
             }
         }.getOrElse {
+            // Never negative-cache offline or IO exceptions.
             LyricsResult.Unavailable("Couldn't load lyrics offline.")
         }
 
-        if (result !is LyricsResult.Unavailable) {
-            memoryCache[cacheKey] = result
+        synchronized(cacheLock) {
+            if (result !is LyricsResult.Unavailable) {
+                negativeCache.remove(cacheKey)
+                memoryCache[cacheKey] = result
+            } else if (shouldNegativeCache) {
+                negativeCache[cacheKey] = now
+            }
         }
         result
     }
@@ -146,7 +190,6 @@ class LyricsRepository(
 
     private fun cleanTrackTitle(raw: String): String {
         var cleaned = raw.trim()
-        // Strip leading "Artist - Title" if uploader format is embedded
         if (cleaned.contains(" - ")) {
             val parts = cleaned.split(" - ", limit = 2)
             if (parts.size == 2 && parts[1].length >= 2) {
@@ -159,9 +202,23 @@ class LyricsRepository(
 
     private fun cleanArtistName(raw: String): String {
         return raw
-            .replace(Regex("\\s*-\\s*Topic$", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\s*VEVO$", RegexOption.IGNORE_CASE), "")
+            .replace(topicSuffixRegex, "")
+            .replace(vevoSuffixRegex, "")
             .trim()
             .ifBlank { raw.trim() }
+    }
+
+    companion object {
+        const val MAX_MEMORY_CACHE_ENTRIES = 100
+        const val MAX_NEGATIVE_CACHE_ENTRIES = 120
+        const val NEGATIVE_CACHE_TTL_MS = 6L * 60 * 60 * 1000L
+
+        private val lrcLinePattern = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:[.:](\\d{1,3}))?](.*)")
+        private val titleCleanPattern = Pattern.compile(
+            "\\s*[(\\[](official|lyric|audio|video|hd|4k|hq|mv|visualizer|music video|feat\\.?[^)\\]]*)[)\\]]",
+            Pattern.CASE_INSENSITIVE
+        )
+        private val topicSuffixRegex = Regex("\\s*-\\s*Topic$", RegexOption.IGNORE_CASE)
+        private val vevoSuffixRegex = Regex("\\s*VEVO$", RegexOption.IGNORE_CASE)
     }
 }

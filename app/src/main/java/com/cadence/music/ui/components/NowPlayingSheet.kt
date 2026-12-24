@@ -2,18 +2,24 @@ package com.cadence.music.ui.components
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -112,9 +118,10 @@ import com.cadence.music.data.model.Track
 import com.cadence.music.player.PlaybackProgress
 import com.cadence.music.player.PlaybackUiState
 import com.cadence.music.ui.theme.MotionTokens
-import com.cadence.music.ui.theme.applePressScale
 import com.cadence.music.ui.theme.artworkBackdropBlur
+import com.cadence.music.ui.theme.pressScale
 import com.cadence.music.ui.theme.rememberIsAppResumed
+import com.cadence.music.ui.theme.rememberIsReducedMotion
 import com.cadence.music.util.PaletteCache
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -228,13 +235,16 @@ fun NowPlayingSheet(
         }
     }
 
-    val animA by animateColorAsState(colorA, tween(600), label = "meshA")
-    val animB by animateColorAsState(colorB, tween(600), label = "meshB")
-    val animC by animateColorAsState(colorC, tween(600), label = "meshC")
+    val isReducedMotion = rememberIsReducedMotion()
+    val tintSpec = if (isReducedMotion) snap<Color>()
+        else tween(MotionTokens.AmbientTintDurationMs, easing = MotionTokens.StandardEaseOut)
+    val animA by animateColorAsState(colorA, tintSpec, label = "meshA")
+    val animB by animateColorAsState(colorB, tintSpec, label = "meshB")
+    val animC by animateColorAsState(colorC, tintSpec, label = "meshC")
 
-    // Pause infinite mesh drift automatically when paused or backgrounded
+    // Pause infinite mesh drift automatically when paused, backgrounded, or reduced motion
     val isResumed = rememberIsAppResumed()
-    val shouldDriftMesh = playback.isPlaying && isResumed
+    val shouldDriftMesh = playback.isPlaying && isResumed && !isReducedMotion
     val phaseState = if (shouldDriftMesh) {
         val driftTransition = rememberInfiniteTransition(label = "mesh_drift")
         driftTransition.animateFloat(
@@ -252,21 +262,28 @@ fun NowPlayingSheet(
     val dismissOffsetY = remember { Animatable(0f) }
 
     val favScaleAnim = remember { Animatable(1f) }
-    LaunchedEffect(isFavorite) {
-        if (isFavorite) {
+    LaunchedEffect(isFavorite, isReducedMotion) {
+        val ctxScale = coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
+        if (isFavorite && !isReducedMotion && ctxScale > 0f) {
             favScaleAnim.animateTo(1.30f, MotionTokens.AppleSpringColorBouncy)
-            favScaleAnim.animateTo(1.0f, MotionTokens.AppleSpringSnappy)
+            favScaleAnim.animateTo(1.0f, MotionTokens.SnappySpring)
         } else {
             favScaleAnim.snapTo(1f)
         }
     }
 
     val artScaleAnim = remember { Animatable(if (playback.isPlaying) 1f else 0.88f) }
-    LaunchedEffect(playback.isPlaying) {
-        artScaleAnim.animateTo(
-            targetValue = if (playback.isPlaying) 1f else 0.88f,
-            animationSpec = MotionTokens.AppleSpringFluid
-        )
+    LaunchedEffect(playback.isPlaying, isReducedMotion) {
+        val target = if (playback.isPlaying) 1f else 0.88f
+        val ctxScale = coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
+        if (isReducedMotion || ctxScale <= 0f) {
+            artScaleAnim.snapTo(target)
+        } else {
+            artScaleAnim.animateTo(
+                targetValue = target,
+                animationSpec = MotionTokens.SmoothLayoutSpring
+            )
+        }
     }
 
     Box(
@@ -513,7 +530,18 @@ fun NowPlayingSheet(
             ) {
                 AnimatedContent(
                     targetState = overlayMode,
-                    transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(200)) },
+                    transitionSpec = {
+                        val enter = if (isReducedMotion) {
+                            fadeIn(snap())
+                        } else {
+                            fadeIn(MotionTokens.enterTweenFloat(false, MotionTokens.ContentSwapDurationMs)) +
+                                scaleIn(
+                                    initialScale = 0.985f,
+                                    animationSpec = tween(MotionTokens.ContentSwapDurationMs, easing = MotionTokens.StandardEaseOut)
+                                )
+                        }
+                        enter togetherWith fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.ContentExitDurationMs))
+                    },
                     label = "np_overlay_mode"
                 ) { mode ->
                     when (mode) {
@@ -616,7 +644,25 @@ fun NowPlayingSheet(
             }
 
             // Track Info Row (shown in Artwork mode)
-            if (overlayMode == NowPlayingOverlayMode.ARTWORK) {
+            AnimatedVisibility(
+                visible = overlayMode == NowPlayingOverlayMode.ARTWORK,
+                enter = fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.ContentSwapDurationMs)) +
+                    expandVertically(
+                        if (isReducedMotion) snap()
+                        else tween(MotionTokens.ContentSwapDurationMs, easing = MotionTokens.StandardEaseOut)
+                    ),
+                exit = fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.ContentExitDurationMs)) +
+                    shrinkVertically(
+                        if (isReducedMotion) snap()
+                        else tween(MotionTokens.ContentExitDurationMs, easing = MotionTokens.ExitEaseIn)
+                    )
+            ) {
+                val npFavTint by animateColorAsState(
+                    targetValue = if (isFavorite) Color(0xFFFF2D55) else Color.White,
+                    animationSpec = if (isReducedMotion) snap()
+                    else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut),
+                    label = "np_fav_tint"
+                )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -687,7 +733,7 @@ fun NowPlayingSheet(
                             Icon(
                                 imageVector = if (isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
                                 contentDescription = if (isFavorite) "Remove favorite" else "Favorite track",
-                                tint = if (isFavorite) Color(0xFFFF2D55) else Color.White,
+                                tint = npFavTint,
                                 modifier = Modifier
                                     .size(20.dp)
                                     .graphicsLayer {
@@ -745,6 +791,27 @@ fun NowPlayingSheet(
             val crimson = Color(0xFFFF2D55)
             val isRepeatActive = playback.repeatMode != CadenceRepeatMode.OFF
 
+            val shuffleBg by animateColorAsState(
+                targetValue = if (playback.shuffleEnabled) crimson.copy(alpha = 0.22f) else Color.Transparent,
+                animationSpec = if (isReducedMotion) snap() else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut),
+                label = "np_shuffle_bg"
+            )
+            val shuffleTint by animateColorAsState(
+                targetValue = if (playback.shuffleEnabled) crimson else Color.White.copy(alpha = 0.56f),
+                animationSpec = if (isReducedMotion) snap() else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut),
+                label = "np_shuffle_tint"
+            )
+            val repeatBg by animateColorAsState(
+                targetValue = if (isRepeatActive) crimson.copy(alpha = 0.22f) else Color.Transparent,
+                animationSpec = if (isReducedMotion) snap() else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut),
+                label = "np_repeat_bg"
+            )
+            val repeatTint by animateColorAsState(
+                targetValue = if (isRepeatActive) crimson else Color.White.copy(alpha = 0.56f),
+                animationSpec = if (isReducedMotion) snap() else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut),
+                label = "np_repeat_tint"
+            )
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -760,23 +827,20 @@ fun NowPlayingSheet(
                     interactionSource = shuffleInteraction,
                     modifier = Modifier
                         .size(48.dp)
-                        .applePressScale(shuffleInteraction, pressedScale = 0.88f)
+                        .pressScale(shuffleInteraction, pressedScale = 0.88f)
                         .testTag("now_playing_shuffle_button")
                 ) {
                     Box(
                         modifier = Modifier
                             .size(40.dp)
                             .clip(CircleShape)
-                            .background(
-                                if (playback.shuffleEnabled) crimson.copy(alpha = 0.22f)
-                                else Color.Transparent
-                            ),
+                            .background(shuffleBg),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Shuffle,
                             contentDescription = if (playback.shuffleEnabled) "Shuffle on" else "Shuffle off",
-                            tint = if (playback.shuffleEnabled) crimson else Color.White.copy(alpha = 0.56f),
+                            tint = shuffleTint,
                             modifier = Modifier.size(22.dp)
                         )
                     }
@@ -789,7 +853,7 @@ fun NowPlayingSheet(
                     interactionSource = prevInteraction,
                     modifier = Modifier
                         .size(58.dp)
-                        .applePressScale(prevInteraction, pressedScale = 0.88f)
+                        .pressScale(prevInteraction, pressedScale = 0.88f)
                         .testTag("now_playing_prev_button")
                 ) {
                     Icon(
@@ -807,22 +871,51 @@ fun NowPlayingSheet(
                     interactionSource = playInteraction,
                     modifier = Modifier
                         .size(72.dp)
-                        .applePressScale(playInteraction, pressedScale = 0.88f)
+                        .pressScale(playInteraction, pressedScale = 0.88f)
                         .testTag("now_playing_play_pause_button")
                 ) {
-                    if (playback.isExtracting || playback.isBuffering) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 3.dp,
-                            modifier = Modifier.size(40.dp)
-                        )
-                    } else {
-                        Icon(
-                            imageVector = if (playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = if (playback.isPlaying) "Pause" else "Play",
-                            tint = Color.White,
-                            modifier = Modifier.size(54.dp)
-                        )
+                    AnimatedContent(
+                        targetState = when {
+                            playback.isExtracting || playback.isBuffering -> 0
+                            playback.isPlaying -> 1
+                            else -> 2
+                        },
+                        transitionSpec = {
+                            (fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs)) +
+                                scaleIn(
+                                    initialScale = 0.82f,
+                                    animationSpec = if (isReducedMotion) snap()
+                                    else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut)
+                                )) togetherWith (
+                                fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, 100)) +
+                                    scaleOut(
+                                        targetScale = 0.82f,
+                                        animationSpec = if (isReducedMotion) snap()
+                                        else tween(100, easing = MotionTokens.ExitEaseIn)
+                                    )
+                                )
+                        },
+                        label = "np_play_pause_icon"
+                    ) { state ->
+                        when (state) {
+                            0 -> CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 3.dp,
+                                modifier = Modifier.size(40.dp)
+                            )
+                            1 -> Icon(
+                                imageVector = Icons.Rounded.Pause,
+                                contentDescription = "Pause",
+                                tint = Color.White,
+                                modifier = Modifier.size(54.dp)
+                            )
+                            else -> Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = "Play",
+                                tint = Color.White,
+                                modifier = Modifier.size(54.dp)
+                            )
+                        }
                     }
                 }
                 IconButton(
@@ -833,7 +926,7 @@ fun NowPlayingSheet(
                     interactionSource = nextInteraction,
                     modifier = Modifier
                         .size(58.dp)
-                        .applePressScale(nextInteraction, pressedScale = 0.88f)
+                        .pressScale(nextInteraction, pressedScale = 0.88f)
                         .testTag("now_playing_next_button")
                 ) {
                     Icon(
@@ -851,31 +944,48 @@ fun NowPlayingSheet(
                     interactionSource = repeatInteraction,
                     modifier = Modifier
                         .size(48.dp)
-                        .applePressScale(repeatInteraction, pressedScale = 0.88f)
+                        .pressScale(repeatInteraction, pressedScale = 0.88f)
                         .testTag("now_playing_repeat_button")
                 ) {
                     Box(
                         modifier = Modifier
                             .size(40.dp)
                             .clip(CircleShape)
-                            .background(
-                                if (isRepeatActive) crimson.copy(alpha = 0.22f)
-                                else Color.Transparent
-                            ),
+                            .background(repeatBg),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = if (playback.repeatMode == CadenceRepeatMode.ONE) {
-                                Icons.Rounded.RepeatOne
-                            } else Icons.Rounded.Repeat,
-                            contentDescription = when (playback.repeatMode) {
-                                CadenceRepeatMode.OFF -> "Repeat off"
-                                CadenceRepeatMode.ALL -> "Repeat all"
-                                CadenceRepeatMode.ONE -> "Repeat one"
+                        AnimatedContent(
+                            targetState = playback.repeatMode,
+                            transitionSpec = {
+                                (fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs)) +
+                                    scaleIn(
+                                        initialScale = 0.82f,
+                                        animationSpec = if (isReducedMotion) snap()
+                                        else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut)
+                                    )) togetherWith (
+                                    fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, 100)) +
+                                        scaleOut(
+                                            targetScale = 0.82f,
+                                            animationSpec = if (isReducedMotion) snap()
+                                            else tween(100, easing = MotionTokens.ExitEaseIn)
+                                        )
+                                    )
                             },
-                            tint = if (isRepeatActive) crimson else Color.White.copy(alpha = 0.56f),
-                            modifier = Modifier.size(22.dp)
-                        )
+                            label = "np_repeat_icon"
+                        ) { mode ->
+                            Icon(
+                                imageVector = if (mode == CadenceRepeatMode.ONE) {
+                                    Icons.Rounded.RepeatOne
+                                } else Icons.Rounded.Repeat,
+                                contentDescription = when (mode) {
+                                    CadenceRepeatMode.OFF -> "Repeat off"
+                                    CadenceRepeatMode.ALL -> "Repeat all"
+                                    CadenceRepeatMode.ONE -> "Repeat one"
+                                },
+                                tint = repeatTint,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -987,18 +1097,34 @@ private fun NowPlayingModeButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    IconButton(onClick = onClick, modifier = modifier) {
+    val isReducedMotion = rememberIsReducedMotion()
+    val bgColor by animateColorAsState(
+        targetValue = if (active) Color.White else Color.Transparent,
+        animationSpec = if (isReducedMotion) snap() else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut),
+        label = "np_mode_bg"
+    )
+    val tint by animateColorAsState(
+        targetValue = if (active) Color.Black else Color.White.copy(alpha = 0.85f),
+        animationSpec = if (isReducedMotion) snap() else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut),
+        label = "np_mode_tint"
+    )
+    val interaction = remember { MutableInteractionSource() }
+    IconButton(
+        onClick = onClick,
+        interactionSource = interaction,
+        modifier = modifier.pressScale(interaction, pressedScale = 0.90f)
+    ) {
         Box(
             modifier = Modifier
                 .size(38.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(if (active) Color.White else Color.Transparent),
+                .background(bgColor),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
-                tint = if (active) Color.Black else Color.White.copy(alpha = 0.85f),
+                tint = tint,
                 modifier = Modifier.size(22.dp)
             )
         }

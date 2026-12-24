@@ -127,6 +127,10 @@ class PreferencesManager(private val context: Context) {
         val COLLECTION_VIEW_MODE = stringPreferencesKey("collection_view_mode")
         val HOME_CACHE_PRUNED_OFFICIAL_V1 = booleanPreferencesKey("home_cache_pruned_official_v1")
         val RESUME_PLAYBACK_SNAPSHOT = stringPreferencesKey("resume_playback_snapshot_v1")
+        val HOME_REFRESH_GEN = intPreferencesKey("home_refresh_gen_v1")
+        val HOME_RECENT_SHOWN_IDS = stringPreferencesKey("home_recent_shown_ids_v1")
+        val NEW_REFRESH_GEN = intPreferencesKey("new_refresh_gen_v1")
+        val NEW_RECENT_SHOWN_IDS = stringPreferencesKey("new_recent_shown_ids_v1")
     }
 
     val preferences: Flow<UserPreferences> = context.cadenceDataStore.data.map { prefs ->
@@ -265,5 +269,41 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun clearResumePlaybackSnapshot() {
         context.cadenceDataStore.edit { it.remove(Keys.RESUME_PLAYBACK_SNAPSHOT) }
+    }
+
+    suspend fun saveTabRefreshState(
+        tabKey: String,
+        generation: Int,
+        serializedIds: String
+    ) {
+        runCatching {
+            context.cadenceDataStore.edit { prefs ->
+                if (tabKey == "home") {
+                    prefs[Keys.HOME_REFRESH_GEN] = generation
+                    prefs[Keys.HOME_RECENT_SHOWN_IDS] = serializedIds
+                } else {
+                    prefs[Keys.NEW_REFRESH_GEN] = generation
+                    prefs[Keys.NEW_RECENT_SHOWN_IDS] = serializedIds
+                }
+            }
+        }
+    }
+
+    suspend fun readTabRefreshState(tabKey: String): Pair<Int, List<String>> = runCatching {
+        val prefs = context.cadenceDataStore.data.first()
+        val gen = if (tabKey == "home") prefs[Keys.HOME_REFRESH_GEN] ?: 0 else prefs[Keys.NEW_REFRESH_GEN] ?: 0
+        val raw = if (tabKey == "home") prefs[Keys.HOME_RECENT_SHOWN_IDS] else prefs[Keys.NEW_RECENT_SHOWN_IDS]
+        gen to com.cadence.music.data.recommender.BoundedIdRingBuffer.deserialize(raw)
+    }.getOrDefault(0 to emptyList())
+
+    suspend fun clearTabRefreshStates() {
+        runCatching {
+            context.cadenceDataStore.edit { prefs ->
+                prefs.remove(Keys.HOME_REFRESH_GEN)
+                prefs.remove(Keys.HOME_RECENT_SHOWN_IDS)
+                prefs.remove(Keys.NEW_REFRESH_GEN)
+                prefs.remove(Keys.NEW_RECENT_SHOWN_IDS)
+            }
+        }
     }
 }

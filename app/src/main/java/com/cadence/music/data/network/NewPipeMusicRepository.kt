@@ -12,15 +12,20 @@ import com.cadence.music.data.model.RadioStation
 import com.cadence.music.data.model.SearchFilter
 import com.cadence.music.data.model.SearchResultsState
 import com.cadence.music.data.model.Track
+import com.cadence.music.data.recommender.LruPageCache
 import com.cadence.music.util.ArtworkKind
 import com.cadence.music.util.ArtworkUrlResolver
 import com.cadence.music.util.MusicContentFilter
 import com.cadence.music.util.TrackContentFilter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.schabi.newpipe.extractor.Image
 import org.schabi.newpipe.extractor.InfoItem
 import org.schabi.newpipe.extractor.MediaFormat
@@ -31,6 +36,7 @@ import org.schabi.newpipe.extractor.StreamingService
 import org.schabi.newpipe.extractor.channel.ChannelInfo
 import org.schabi.newpipe.extractor.channel.ChannelInfoItem
 import org.schabi.newpipe.extractor.localization.Localization
+import org.schabi.newpipe.extractor.kiosk.KioskInfo
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem
 import org.schabi.newpipe.extractor.search.SearchInfo
@@ -40,22 +46,113 @@ import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.io.IOException
+import java.util.Calendar
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.regex.Pattern
+
+data class DiscoveryFetchResult(
+    val tracks: List<Track>,
+    val seedsUsed: List<String>,
+    val usedContinuationPage: Boolean,
+    val rawFetched: Int,
+    val uploadDatesMs: Map<String, Long> = emptyMap(),
+    val fromMusicSongsEndpoint: Boolean = false
+)
+
+data class NewFeedFetchResult(
+    val latest: List<Track>,
+    val charts: List<Track>,
+    val uploadDatesMs: Map<String, Long>,
+    val seedsUsed: List<String>,
+    val usedContinuationPage: Boolean,
+    val rawFetched: Int
+)
 
 /**
  * Real NewPipeExtractor music engine backed by YouTube / YouTube Music search,
  * stream extraction, relatedItems radio graphs, and autocomplete suggestions.
  * Zero mock catalogs or fake stream URLs.
  */
+internal data class StreamCacheKey(
+    val trackId: String,
+    val preferOpus: Boolean,
+    val maxBitrateKbps: Int
+)
+
+internal class BoundedLruMap<K, V>(
+    private val maxEntries: Int
+) {
+    private val lock = Any()
+    private val delegate = object : LinkedHashMap<K, V>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean {
+            return size > maxEntries
+        }
+    }
+
+    operator fun get(key: K): V? = synchronized(lock) { delegate[key] }
+
+    operator fun set(key: K, value: V) {
+        synchronized(lock) { delegate[key] = value }
+    }
+
+    fun remove(key: K): V? = synchronized(lock) { delegate.remove(key) }
+
+    fun removeIf(predicate: (K, V) -> Boolean) {
+        synchronized(lock) {
+            val iterator = delegate.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (predicate(entry.key, entry.value)) {
+                    iterator.remove()
+                }
+            }
+        }
+    }
+
+    fun firstMatchingValue(predicate: (K, V) -> Boolean): V? = synchronized(lock) {
+        delegate.entries.firstOrNull { predicate(it.key, it.value) }?.value
+    }
+
+    fun clear() = synchronized(lock) { delegate.clear() }
+
+    val size: Int get() = synchronized(lock) { delegate.size }
+}
+
+internal inline fun <K, R> executeLoadMoreCursor(
+    key: K,
+    removeCursor: (K) -> Unit,
+    block: () -> R
+): Result<R> {
+    return try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        removeCursor(key)
+        Result.failure(e)
+    }
+}
+
+internal fun formatCompactCount(count: Long): String = when {
+    count >= 1_000_000 -> String.format(Locale.ROOT, "%.1fM", count / 1_000_000.0)
+    count >= 1_000 -> String.format(Locale.ROOT, "%.1fK", count / 1_000.0)
+    else -> count.toString()
+}
+
 class NewPipeMusicRepository(
     downloader: OkHttpDownloader
 ) {
     private val service: StreamingService = ServiceList.YouTube
-    private val streamCache = ConcurrentHashMap<String, ExtractedStream>()
-    private val mixCache = ConcurrentHashMap<String, RadioMixResult>()
-    private val mixCursors = ConcurrentHashMap<String, MixCursor>()
+    private val streamCache = BoundedLruMap<StreamCacheKey, ExtractedStream>(maxEntries = 80)
+    private val mixCache = BoundedLruMap<String, RadioMixResult>(maxEntries = 40)
+    private val mixCursors = BoundedLruMap<String, MixCursor>(maxEntries = 40)
     private val searchCursors = ConcurrentHashMap<SearchFilter, SearchCursor>()
+    // Bounded LRU of continuation Page tokens across Home & New rotated seeds (max 40 seeds).
+    private val discoveryPageCache = LruPageCache<Page>(maxEntries = 40)
+    private val discoverySemaphore = Semaphore(2)
+    @Volatile
+    private var lastKioskUrl: String = ""
     private val videoIdPattern = Pattern.compile("(?:v=|youtu\\.be/|shorts/)([A-Za-z0-9_-]{11})")
     @Volatile
     var contentSourceMode: ContentSourceMode = ContentSourceMode.fromKey(AppConfig.DEFAULT_CONTENT_SOURCE_KEY)
@@ -84,18 +181,26 @@ class NewPipeMusicRepository(
     }
 
     fun clearStreamCache(trackId: String? = null) {
-        if (trackId == null) streamCache.clear() else streamCache.remove(trackId)
+        if (trackId == null) {
+            streamCache.clear()
+        } else {
+            streamCache.removeIf { key, _ -> key.trackId == trackId }
+        }
     }
 
     fun clearDiscoveryCaches() {
         mixCache.clear()
         mixCursors.clear()
+        discoveryPageCache.clear()
+        lastKioskUrl = ""
     }
 
     fun clearAllCaches() {
         streamCache.clear()
         mixCache.clear()
         mixCursors.clear()
+        discoveryPageCache.clear()
+        lastKioskUrl = ""
     }
 
     suspend fun getSuggestions(query: String): List<String> = withContext(Dispatchers.IO) {
@@ -412,17 +517,24 @@ class NewPipeMusicRepository(
         mode: ContentSourceMode = contentSourceMode
     ): Result<SearchResultsState> =
         withContext(Dispatchers.IO) {
-            runCatching {
-                val clean = query.trim()
-                val effectiveFilter = if (filter == SearchFilter.ALL) SearchFilter.SONGS else filter
-                val cursor = searchCursors[effectiveFilter]
-                    ?: return@runCatching SearchResultsState()
-                if (!cursor.query.equals(clean, ignoreCase = true) || !Page.isValid(cursor.nextPage)) {
-                    return@runCatching SearchResultsState()
-                }
+            val clean = query.trim()
+            val effectiveFilter = if (filter == SearchFilter.ALL) SearchFilter.SONGS else filter
+            val cursor = searchCursors[effectiveFilter]
+                ?: return@withContext Result.success(SearchResultsState())
+            if (!cursor.query.equals(clean, ignoreCase = true) || !Page.isValid(cursor.nextPage)) {
+                return@withContext Result.success(SearchResultsState())
+            }
+            executeLoadMoreCursor(
+                key = effectiveFilter,
+                removeCursor = { searchCursors.remove(it) }
+            ) {
                 val qh = service.searchQHFactory.fromQuery(cursor.effectiveQuery, cursor.contentFilter, "")
                 val more = SearchInfo.getMoreItems(service, qh, cursor.nextPage)
-                searchCursors[effectiveFilter] = cursor.copy(nextPage = more.nextPage)
+                if (Page.isValid(more.nextPage)) {
+                    searchCursors[effectiveFilter] = cursor.copy(nextPage = more.nextPage)
+                } else {
+                    searchCursors.remove(effectiveFilter)
+                }
 
                 when (effectiveFilter) {
                     SearchFilter.SONGS, SearchFilter.ALL -> SearchResultsState(
@@ -474,8 +586,9 @@ class NewPipeMusicRepository(
         maxBitrateKbps: Int = AppConfig.DEFAULT_MAX_BITRATE_KBPS
     ): Result<ExtractedStream> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
+        val cacheKey = StreamCacheKey(track.id, preferOpus, maxBitrateKbps)
         if (!forceRefresh) {
-            val cached = streamCache[track.id]
+            val cached = streamCache[cacheKey]
             if (cached != null && (now - cached.extractedAtMs) < AppConfig.STREAM_CACHE_TTL_MS) {
                 return@withContext Result.success(cached)
             }
@@ -518,7 +631,7 @@ class NewPipeMusicRepository(
                 itag = chosen.itag,
                 totalBytesHint = runCatching { chosen.itagItem?.contentLength ?: -1L }.getOrDefault(-1L)
             )
-            streamCache[track.id] = extracted
+            streamCache[cacheKey] = extracted
             extracted
         }
     }
@@ -554,7 +667,9 @@ class NewPipeMusicRepository(
         } else if (mode == ContentSourceMode.OFFICIAL_MUSIC_ONLY) {
             resolveOfficialAudioFallback(track)
         } else {
-            streamCache[track.id]?.relatedTracks
+            streamCache.firstMatchingValue { key, value ->
+                key.trackId == track.id && value.relatedTracks.isNotEmpty()
+            }?.relatedTracks
                 ?.filter { it.id != track.id }
                 ?.distinctBy { it.id }
                 .orEmpty()
@@ -632,7 +747,9 @@ class NewPipeMusicRepository(
             }
 
             // Final fallback: StreamInfo.relatedItems
-            val related = streamCache[seedTrack.id]?.relatedTracks
+            val related = streamCache.firstMatchingValue { key, value ->
+                key.trackId == seedTrack.id && value.relatedTracks.isNotEmpty()
+            }?.relatedTracks
                 ?.takeIf { it.isNotEmpty() }
                 ?: extractStream(seedTrack).getOrNull()?.relatedTracks.orEmpty()
             RadioMixResult(
@@ -655,9 +772,18 @@ class NewPipeMusicRepository(
                     ?: return@runCatching RadioMixResult(seedTrackId, "", emptyList(), hasMore = false)
                 val page = cursor.nextPage
                 if (!Page.isValid(page)) {
+                    mixCursors.remove(seedTrackId)
                     return@runCatching RadioMixResult(seedTrackId, cursor.playlistUrl, emptyList(), hasMore = false)
                 }
-                val more = PlaylistInfo.getMoreItems(service, cursor.playlistUrl, page)
+                val more = try {
+                    PlaylistInfo.getMoreItems(service, cursor.playlistUrl, page)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    // Evict stale continuation token on error so future refreshes recover cleanly.
+                    mixCursors.remove(seedTrackId)
+                    throw e
+                }
                 val nextTracks = more.items
                     .filterIsInstance<StreamInfoItem>()
                     .filter { isMusicCandidate(it) }
@@ -665,7 +791,11 @@ class NewPipeMusicRepository(
                     .filter { it.id.isNotBlank() && it.id != seedTrackId }
                     .distinctBy { it.id }
                 val nextPage = more.nextPage
-                mixCursors[seedTrackId] = MixCursor(cursor.playlistUrl, nextPage)
+                if (Page.isValid(nextPage)) {
+                    mixCursors[seedTrackId] = MixCursor(cursor.playlistUrl, nextPage)
+                } else {
+                    mixCursors.remove(seedTrackId)
+                }
 
                 val existing = mixCache[seedTrackId]
                 val combined = ((existing?.tracks.orEmpty()) + nextTracks).distinctBy { it.id }
@@ -687,15 +817,54 @@ class NewPipeMusicRepository(
      * while strictly matching the user's real language and mood vibe.
      */
     suspend fun fetchHomeMixFeed(seedTracks: List<Track>): Result<List<Track>> =
+        fetchHomeMixBatch(seedTracks = seedTracks, forceRefresh = false).map { it.tracks }
+
+    suspend fun fetchHomeMixBatch(
+        seedTracks: List<Track>,
+        forceRefresh: Boolean = false
+    ): Result<DiscoveryFetchResult> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val seeds = seedTracks.distinctBy { it.id }.take(3)
-                if (seeds.isEmpty()) return@runCatching emptyList()
+                if (seeds.isEmpty()) {
+                    return@runCatching DiscoveryFetchResult(emptyList(), emptyList(), false, 0)
+                }
 
                 val seedIds = seeds.map { it.id }.toSet()
+                val seedsUsed = mutableListOf<String>()
+                var usedContinuation = false
+                var rawFetched = 0
+
                 val mixes = coroutineScope {
                     seeds.map { seed ->
-                        async { fetchRadioMix(seed).getOrNull()?.tracks.orEmpty() }
+                        async {
+                            discoverySemaphore.withPermit {
+                                val res = withTimeoutOrNull(10_000L) {
+                                    val cursor = mixCursors[seed.id]
+                                    if (forceRefresh && cursor != null && Page.isValid(cursor.nextPage)) {
+                                        val more = fetchMoreRadioMix(seed.id).getOrNull()
+                                        if (more != null && more.tracks.isNotEmpty()) {
+                                            synchronized(seedsUsed) {
+                                                usedContinuation = true
+                                                seedsUsed.add("mix_cont:${seed.id}")
+                                            }
+                                            return@withTimeoutOrNull more.tracks
+                                        }
+                                        // Exhausted or stale -> clear & fall through to fresh fetch
+                                        mixCursors.remove(seed.id)
+                                    }
+                                    val fresh = fetchRadioMix(seed, forceRefresh = forceRefresh).getOrNull()
+                                    if (fresh != null) {
+                                        synchronized(seedsUsed) {
+                                            seedsUsed.add("mix:${seed.id}")
+                                        }
+                                    }
+                                    fresh?.tracks.orEmpty()
+                                }.orEmpty()
+                                synchronized(seedsUsed) { rawFetched += res.size }
+                                res
+                            }
+                        }
                     }.awaitAll()
                 }
 
@@ -710,7 +879,13 @@ class NewPipeMusicRepository(
                         }
                     }
                 }
-                interleaved.distinctBy { it.id }
+                DiscoveryFetchResult(
+                    tracks = interleaved.distinctBy { it.id },
+                    seedsUsed = seedsUsed.toList(),
+                    usedContinuationPage = usedContinuation,
+                    rawFetched = rawFetched,
+                    fromMusicSongsEndpoint = false
+                )
             }
         }
 
@@ -781,65 +956,420 @@ class NewPipeMusicRepository(
             }
         }
 
+    private suspend fun searchMusicSongsPage(
+        query: String,
+        mode: ContentSourceMode,
+        cacheKey: String,
+        advancePage: Boolean
+    ): Pair<DiscoveryFetchResult, Boolean> {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) {
+            return DiscoveryFetchResult(emptyList(), emptyList(), false, 0, fromMusicSongsEndpoint = true) to false
+        }
+        val qh = service.searchQHFactory.fromQuery(
+            cleanQuery,
+            listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS),
+            ""
+        )
+        val cachedPage = if (advancePage) discoveryPageCache.get(cacheKey) else null
+        val useContinuation = advancePage && Page.isValid(cachedPage)
+
+        return try {
+            val rawItems: List<StreamInfoItem>
+            val nextPage: Page?
+            if (useContinuation) {
+                val more = SearchInfo.getMoreItems(service, qh, cachedPage)
+                rawItems = more.items.filterIsInstance<StreamInfoItem>()
+                nextPage = more.nextPage
+            } else {
+                val info = SearchInfo.getInfo(service, qh)
+                rawItems = info.relatedItems.filterIsInstance<StreamInfoItem>()
+                nextPage = info.nextPage
+            }
+
+            if (Page.isValid(nextPage)) {
+                discoveryPageCache.put(cacheKey, nextPage!!)
+            } else {
+                discoveryPageCache.remove(cacheKey)
+            }
+
+            val dateMap = HashMap<String, Long>()
+            val kept = rawItems
+                .filter {
+                    MusicContentFilter.isAllowedStreamItem(
+                        item = it,
+                        mode = mode,
+                        fromMusicSongsEndpoint = true
+                    )
+                }
+                .map { item ->
+                    val track = item.toTrack()
+                    val ts = extractUploadEpochMs(item)
+                    if (ts > 0L && track.id.isNotBlank()) dateMap[track.id] = ts
+                    track
+                }
+                .distinctBy { it.id }
+
+            DiscoveryFetchResult(
+                tracks = kept,
+                seedsUsed = listOf(if (useContinuation) "cont:$cleanQuery" else cleanQuery),
+                usedContinuationPage = useContinuation,
+                rawFetched = rawItems.size,
+                uploadDatesMs = dateMap,
+                fromMusicSongsEndpoint = true
+            ) to true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            // Clear stale continuation token on any fetch error so future refreshes recover cleanly.
+            discoveryPageCache.remove(cacheKey)
+            DiscoveryFetchResult(emptyList(), listOf("err:$cleanQuery"), useContinuation, 0, fromMusicSongsEndpoint = true) to false
+        }
+    }
+
     suspend fun fetchHomeDiscoveryTracks(
         countryCode: String = AppConfig.DEFAULT_COUNTRY_CODE,
         mode: ContentSourceMode = contentSourceMode
     ): Result<List<Track>> =
+        fetchHomeDiscoveryBatch(
+            countryCode = countryCode,
+            mode = mode,
+            refreshGeneration = 0,
+            forceRefresh = false,
+            artistSeeds = emptyList()
+        ).map { it.tracks }
+
+    suspend fun fetchHomeDiscoveryBatch(
+        countryCode: String = AppConfig.DEFAULT_COUNTRY_CODE,
+        mode: ContentSourceMode = contentSourceMode,
+        refreshGeneration: Int = 0,
+        forceRefresh: Boolean = false,
+        artistSeeds: List<String> = emptyList()
+    ): Result<DiscoveryFetchResult> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val queries = when (countryCode.uppercase()) {
+                val basePack = when (countryCode.uppercase(Locale.US)) {
                     "IN" -> listOf(
                         "latest hindi songs official audio",
                         "trending punjabi songs official audio",
                         "top bollywood romantic hits audio",
-                        "viral indian music hits"
+                        "viral indian music hits",
+                        "new indie hindi acoustic songs",
+                        "latest tamil telugu hit songs audio",
+                        "chill lofi bollywood beats",
+                        "sufi acoustic soulful hindi songs"
                     )
                     "JP" -> listOf(
                         "latest jpop hits official audio",
                         "japanese viral music hits",
                         "tokyo city pop chill songs",
-                        "anime ending theme music"
+                        "anime ending theme music",
+                        "new jrock indie releases audio",
+                        "japanese r&b soul songs",
+                        "shibuya chill acoustic japan",
+                        "trending japan chart songs"
                     )
-                    else -> AppConfig.DISCOVERY_QUERIES_HOME
+                    else -> AppConfig.DISCOVERY_QUERIES_HOME + listOf(
+                        "indie alternative fresh songs audio",
+                        "electronic melodic house new tracks",
+                        "acoustic singer songwriter hits",
+                        "modern hip hop chill beats audio"
+                    )
                 }
+                val artistQueries = artistSeeds
+                    .filter { it.isNotBlank() }
+                    .map { "$it songs official audio" }
+                val combinedPool = (basePack + artistQueries).distinct()
+                val startIdx = if (combinedPool.isEmpty()) 0 else {
+                    (refreshGeneration * 2) % combinedPool.size
+                }
+                val selectedQueries = buildList {
+                    val count = minOf(3, combinedPool.size)
+                    for (i in 0 until count) {
+                        add(combinedPool[(startIdx + i) % combinedPool.size])
+                    }
+                    // Include one rotated top/liked artist query when available
+                    if (artistQueries.isNotEmpty()) {
+                        val aQuery = artistQueries[refreshGeneration % artistQueries.size]
+                        if (aQuery !in this) add(aQuery)
+                    }
+                }.take(4)
+
+                var usedContinuation = false
+                var rawFetched = 0
+                val seedsUsed = mutableListOf<String>()
                 val collected = mutableListOf<Track>()
-                for (query in queries) {
-                    val res = searchSongs(query, mode = mode).getOrDefault(emptyList())
-                    collected.addAll(res.take(10))
+
+                val results = coroutineScope {
+                    selectedQueries.map { query ->
+                        async {
+                            discoverySemaphore.withPermit {
+                                val cacheKey = "home_search:${mode.name}:${query.lowercase(Locale.US)}"
+                                withTimeoutOrNull(10_000L) {
+                                    searchMusicSongsPage(
+                                        query = query,
+                                        mode = mode,
+                                        cacheKey = cacheKey,
+                                        advancePage = forceRefresh
+                                    ).first
+                                } ?: DiscoveryFetchResult(emptyList(), listOf("timeout:$query"), false, 0, fromMusicSongsEndpoint = true)
+                            }
+                        }
+                    }.awaitAll()
                 }
+
+                for (res in results) {
+                    if (res.usedContinuationPage) usedContinuation = true
+                    rawFetched += res.rawFetched
+                    seedsUsed.addAll(res.seedsUsed)
+                    collected.addAll(res.tracks)
+                }
+
                 val filtered = TrackContentFilter.filterTracksWithStats(
                     railName = "home_discovery_songs",
-                    tracks = collected,
+                    tracks = collected.distinctBy { it.id },
                     mode = mode,
                     fromMusicSongsEndpoint = true
                 ).tracks
                 if (filtered.isEmpty()) throw IOException("Unable to load music discovery feed. Check your connection.")
-                filtered.distinctBy { it.id }
+                DiscoveryFetchResult(
+                    tracks = filtered,
+                    seedsUsed = seedsUsed,
+                    usedContinuationPage = usedContinuation,
+                    rawFetched = rawFetched,
+                    fromMusicSongsEndpoint = true
+                )
             }
         }
 
     suspend fun fetchNewReleasesAndCharts(): Result<Pair<List<Track>, List<Track>>> =
+        fetchNewReleasesAndChartsBatch(
+            countryCode = AppConfig.DEFAULT_COUNTRY_CODE,
+            mode = contentSourceMode,
+            refreshGeneration = 0,
+            forceRefresh = false,
+            artistSeeds = emptyList()
+        ).map { it.latest to it.charts }
+
+    suspend fun fetchNewReleasesAndChartsBatch(
+        countryCode: String = AppConfig.DEFAULT_COUNTRY_CODE,
+        mode: ContentSourceMode = contentSourceMode,
+        refreshGeneration: Int = 0,
+        forceRefresh: Boolean = false,
+        artistSeeds: List<String> = emptyList()
+    ): Result<NewFeedFetchResult> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val latest = searchSongs(AppConfig.DISCOVERY_QUERIES_NEW[0]).getOrDefault(emptyList())
-                val charts = runCatching {
-                    val kioskList = service.kioskList
-                    val defaultKiosk = kioskList.defaultKioskExtractor
-                    defaultKiosk.fetchPage()
-                    defaultKiosk.initialPage.items
-                        .filterIsInstance<StreamInfoItem>()
-                        .filter { !it.isShortFormContent && it.duration in 60L..600L }
-                        .map { it.toTrack() }
-                }.getOrDefault(emptyList()).ifEmpty {
-                    searchSongs(AppConfig.DISCOVERY_QUERIES_NEW[1]).getOrDefault(emptyList())
+                val cal = Calendar.getInstance()
+                val year = cal.get(Calendar.YEAR)
+                val monthName = cal.getDisplayName(Calendar.MONTH, Calendar.LONG, Locale.US).orEmpty()
+                val regionPacks = when (countryCode.uppercase(Locale.US)) {
+                    "IN" -> listOf(
+                        "new hindi songs $monthName $year",
+                        "latest punjabi releases $year official audio",
+                        "new bollywood songs $year",
+                        "fresh indian indie music $year",
+                        "new pop music releases this week official audio",
+                        "latest tamil telugu songs $year",
+                        "trending viral top songs $year",
+                        "new romantic acoustic songs $year"
+                    )
+                    "JP" -> listOf(
+                        "new jpop songs $monthName $year",
+                        "latest japanese music releases $year",
+                        "new anime theme songs $year",
+                        "viral japan top songs $year",
+                        "new pop music releases this week official audio",
+                        "fresh city pop indie japan $year"
+                    )
+                    else -> listOf(
+                        "new music releases $monthName $year official audio",
+                        "new music releases this week official audio",
+                        "fresh pop indie songs $year",
+                        "latest hip hop r&b songs $year",
+                        "trending viral top 50 music hits $year",
+                        "new electronic melodic songs $year",
+                        "new acoustic singer songwriter $year"
+                    )
+                }
+                val artistQueries = artistSeeds
+                    .filter { it.isNotBlank() }
+                    .map { "$it new song $year" }
+                val queryPool = (regionPacks + artistQueries).distinct()
+                val startIdx = if (queryPool.isEmpty()) 0 else (refreshGeneration * 2) % queryPool.size
+                val latestQueries = buildList {
+                    val count = minOf(2, queryPool.size)
+                    for (i in 0 until count) {
+                        add(queryPool[(startIdx + i) % queryPool.size])
+                    }
+                    if (artistQueries.isNotEmpty()) {
+                        val aQuery = artistQueries[refreshGeneration % artistQueries.size]
+                        if (aQuery !in this) add(aQuery)
+                    }
+                }.take(3)
+
+                val uploadDatesMs = HashMap<String, Long>()
+                val seedsUsed = mutableListOf<String>()
+                var usedContinuation = false
+                var rawFetched = 0
+
+                val latestResults = coroutineScope {
+                    latestQueries.map { q ->
+                        async {
+                            discoverySemaphore.withPermit {
+                                val key = "new_search:${mode.name}:${q.lowercase(Locale.US)}"
+                                withTimeoutOrNull(10_000L) {
+                                    searchMusicSongsPage(
+                                        query = q,
+                                        mode = mode,
+                                        cacheKey = key,
+                                        advancePage = forceRefresh
+                                    ).first
+                                } ?: DiscoveryFetchResult(emptyList(), listOf("timeout:$q"), false, 0, fromMusicSongsEndpoint = true)
+                            }
+                        }
+                    }.awaitAll()
                 }
 
-                if (latest.isEmpty() && charts.isEmpty()) {
+                val latestCollected = mutableListOf<Track>()
+                for (res in latestResults) {
+                    if (res.usedContinuationPage) usedContinuation = true
+                    rawFetched += res.rawFetched
+                    seedsUsed.addAll(res.seedsUsed)
+                    uploadDatesMs.putAll(res.uploadDatesMs)
+                    latestCollected.addAll(res.tracks)
+                }
+
+                // Kiosk charts with validated continuation Page token; falls back cleanly to rotated MUSIC_SONGS query pack.
+                val kioskCacheKey = "new_kiosk:${mode.name}:${countryCode.uppercase(Locale.US)}"
+                var kioskItems: List<Track> = emptyList()
+                val cachedKioskPage = if (forceRefresh) discoveryPageCache.get(kioskCacheKey) else null
+                if (forceRefresh && lastKioskUrl.isNotBlank() && Page.isValid(cachedKioskPage)) {
+                    kioskItems = withTimeoutOrNull(10_000L) {
+                        try {
+                            val more = KioskInfo.getMoreItems(service, lastKioskUrl, cachedKioskPage)
+                            val next = more.nextPage
+                            if (Page.isValid(next)) {
+                                discoveryPageCache.put(kioskCacheKey, next!!)
+                            } else {
+                                discoveryPageCache.remove(kioskCacheKey)
+                            }
+                            usedContinuation = true
+                            seedsUsed.add("kiosk_cont:$countryCode")
+                            val raw = more.items.filterIsInstance<StreamInfoItem>()
+                            rawFetched += raw.size
+                            raw.filter { !it.isShortFormContent && it.duration in 60L..600L }
+                                .filter {
+                                    TrackContentFilter.evaluateStreamItem(
+                                        item = it,
+                                        mode = mode,
+                                        fromMusicSongsEndpoint = false
+                                    ).allowed
+                                }
+                                .map { item ->
+                                    val t = item.toTrack()
+                                    val ts = extractUploadEpochMs(item)
+                                    if (ts > 0L && t.id.isNotBlank()) uploadDatesMs[t.id] = ts
+                                    t
+                                }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            discoveryPageCache.remove(kioskCacheKey)
+                            emptyList()
+                        }
+                    }.orEmpty()
+                } else if (!forceRefresh || !Page.isValid(cachedKioskPage)) {
+                    kioskItems = withTimeoutOrNull(10_000L) {
+                        try {
+                            val defaultKiosk = service.kioskList.defaultKioskExtractor
+                            defaultKiosk.fetchPage()
+                            lastKioskUrl = defaultKiosk.url
+                            val page = defaultKiosk.initialPage
+                            if (Page.isValid(page.nextPage)) {
+                                discoveryPageCache.put(kioskCacheKey, page.nextPage!!)
+                            } else {
+                                discoveryPageCache.remove(kioskCacheKey)
+                            }
+                            seedsUsed.add("kiosk:$countryCode")
+                            val raw = page.items.filterIsInstance<StreamInfoItem>()
+                            rawFetched += raw.size
+                            raw.filter { !it.isShortFormContent && it.duration in 60L..600L }
+                                .filter {
+                                    TrackContentFilter.evaluateStreamItem(
+                                        item = it,
+                                        mode = mode,
+                                        fromMusicSongsEndpoint = false
+                                    ).allowed
+                                }
+                                .map { item ->
+                                    val t = item.toTrack()
+                                    val ts = extractUploadEpochMs(item)
+                                    if (ts > 0L && t.id.isNotBlank()) uploadDatesMs[t.id] = ts
+                                    t
+                                }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            discoveryPageCache.remove(kioskCacheKey)
+                            emptyList()
+                        }
+                    }.orEmpty()
+                }
+
+                // If kiosk yielded nothing (or exhausted without next page), advance to next rotated MUSIC_SONGS query pack.
+                val chartsFallbackQuery = queryPool[(startIdx + 2) % queryPool.size]
+                val chartsRaw = if (kioskItems.size >= 6) {
+                    kioskItems
+                } else {
+                    val chartKey = "new_charts_search:${mode.name}:${chartsFallbackQuery.lowercase(Locale.US)}"
+                    val fallbackRes = withTimeoutOrNull(10_000L) {
+                        searchMusicSongsPage(
+                            query = chartsFallbackQuery,
+                            mode = mode,
+                            cacheKey = chartKey,
+                            advancePage = forceRefresh
+                        ).first
+                    }
+                    if (fallbackRes != null) {
+                        if (fallbackRes.usedContinuationPage) usedContinuation = true
+                        rawFetched += fallbackRes.rawFetched
+                        seedsUsed.addAll(fallbackRes.seedsUsed)
+                        uploadDatesMs.putAll(fallbackRes.uploadDatesMs)
+                    }
+                    (kioskItems + fallbackRes?.tracks.orEmpty()).distinctBy { it.id }
+                }
+
+                val filteredLatest = TrackContentFilter.filterTracksWithStats(
+                    railName = "new_latest",
+                    tracks = latestCollected.distinctBy { it.id },
+                    mode = mode,
+                    fromMusicSongsEndpoint = true
+                ).tracks
+                val filteredCharts = TrackContentFilter.filterTracksWithStats(
+                    railName = "new_charts",
+                    tracks = chartsRaw.distinctBy { it.id },
+                    mode = mode,
+                    fromMusicSongsEndpoint = kioskItems.size < 6
+                ).tracks
+
+                if (filteredLatest.isEmpty() && filteredCharts.isEmpty()) {
                     throw IOException("Could not reach streaming catalog.")
                 }
-                latest.distinctBy { it.id } to charts.distinctBy { it.id }
+                NewFeedFetchResult(
+                    latest = filteredLatest,
+                    charts = filteredCharts,
+                    uploadDatesMs = uploadDatesMs,
+                    seedsUsed = seedsUsed,
+                    usedContinuationPage = usedContinuation,
+                    rawFetched = rawFetched
+                )
             }
         }
+
+    private fun extractUploadEpochMs(item: StreamInfoItem): Long = runCatching {
+        item.uploadDate?.offsetDateTime()?.toInstant()?.toEpochMilli() ?: -1L
+    }.getOrDefault(-1L)
 
     fun getDefaultRadioStations(): List<RadioStation> {
         val palettes = listOf(
@@ -952,9 +1482,5 @@ class NewPipeMusicRepository(
         return if (matcher.find()) matcher.group(1).orEmpty() else url.hashCode().toString()
     }
 
-    private fun formatCount(count: Long): String = when {
-        count >= 1_000_000 -> String.format("%.1fM", count / 1_000_000.0)
-        count >= 1_000 -> String.format("%.1fK", count / 1_000.0)
-        else -> count.toString()
-    }
+    private fun formatCount(count: Long): String = formatCompactCount(count)
 }
