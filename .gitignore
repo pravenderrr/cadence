@@ -24,5 +24,7 @@ app/build/
 releases/
 *.apk
 .aistudio/
+public/assets/aistudio/
+metadata.json
 .android-preview/
 
