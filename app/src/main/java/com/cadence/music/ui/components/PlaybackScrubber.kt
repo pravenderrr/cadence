@@ -78,7 +78,9 @@ fun PlaybackScrubber(
     showQualityBadge: Boolean,
     qualityBadge: String,
     isPlayingOffline: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isCrossfading: Boolean = false,
+    isTrackReadyForProgress: Boolean = isPlaying && !isBuffering && !isExtracting && !isCrossfading
 ) {
     key(trackId) {
         val haptic = LocalHapticFeedback.current
@@ -137,18 +139,20 @@ fun PlaybackScrubber(
             }
         }
 
-        // Lifecycle-safe frame interpolation strictly while playing, ready, not scrubbing, and RESUMED.
+        // Lifecycle-safe frame interpolation strictly while playing, token-ready, not crossfading, not scrubbing, and RESUMED.
         LaunchedEffect(
             isPlaying,
             isBuffering,
             isExtracting,
+            isCrossfading,
+            isTrackReadyForProgress,
             isScrubbing,
             isResumed,
             effectiveDurationMs,
             progress.positionMs,
             progress.positionTimestampMs
         ) {
-            if (!isPlaying || isBuffering || isExtracting || isScrubbing || !isResumed || effectiveDurationMs <= 0L) {
+            if (!isPlaying || !isTrackReadyForProgress || isBuffering || isExtracting || isCrossfading || isScrubbing || !isResumed || effectiveDurationMs <= 0L) {
                 return@LaunchedEffect
             }
             val anchorPosMs = progress.positionMs.coerceAtLeast(0L)

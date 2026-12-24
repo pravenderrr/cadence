@@ -8,6 +8,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.snap
@@ -115,7 +116,9 @@ import com.cadence.music.data.model.DownloadStatus
 import com.cadence.music.data.model.RepeatMode as CadenceRepeatMode
 import com.cadence.music.data.model.SleepTimerState
 import com.cadence.music.data.model.Track
+import com.cadence.music.player.ArtworkCacheTier
 import com.cadence.music.player.PlaybackProgress
+import com.cadence.music.player.PlaybackTransitionState
 import com.cadence.music.player.PlaybackUiState
 import com.cadence.music.ui.theme.MotionTokens
 import com.cadence.music.ui.theme.artworkBackdropBlur
@@ -123,6 +126,7 @@ import com.cadence.music.ui.theme.pressScale
 import com.cadence.music.ui.theme.rememberIsAppResumed
 import com.cadence.music.ui.theme.rememberIsReducedMotion
 import com.cadence.music.util.PaletteCache
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlin.math.cos
@@ -242,9 +246,10 @@ fun NowPlayingSheet(
     val animB by animateColorAsState(colorB, tintSpec, label = "meshB")
     val animC by animateColorAsState(colorC, tintSpec, label = "meshC")
 
-    // Pause infinite mesh drift automatically when paused, backgrounded, or reduced motion
+    // Pause infinite mesh drift automatically when manually paused, backgrounded, or reduced motion
     val isResumed = rememberIsAppResumed()
-    val shouldDriftMesh = playback.isPlaying && isResumed && !isReducedMotion
+    val isArtExpanded = playback.isArtExpanded
+    val shouldDriftMesh = isArtExpanded && isResumed && !isReducedMotion
     val phaseState = if (shouldDriftMesh) {
         val driftTransition = rememberInfiniteTransition(label = "mesh_drift")
         driftTransition.animateFloat(
@@ -272,15 +277,15 @@ fun NowPlayingSheet(
         }
     }
 
-    val artScaleAnim = remember { Animatable(if (playback.isPlaying) 1f else 0.88f) }
-    LaunchedEffect(playback.isPlaying, isReducedMotion) {
-        val target = if (playback.isPlaying) 1f else 0.88f
+    val artScaleTarget = playback.albumArtScaleTarget
+    val artScaleAnim = remember { Animatable(artScaleTarget) }
+    LaunchedEffect(artScaleTarget, isReducedMotion) {
         val ctxScale = coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
         if (isReducedMotion || ctxScale <= 0f) {
-            artScaleAnim.snapTo(target)
+            artScaleAnim.snapTo(artScaleTarget)
         } else {
             artScaleAnim.animateTo(
-                targetValue = target,
+                targetValue = artScaleTarget,
                 animationSpec = MotionTokens.SmoothLayoutSpring
             )
         }
@@ -302,6 +307,9 @@ fun NowPlayingSheet(
             shape = RoundedCornerShape(0.dp),
             iconSize = 0.dp,
             targetSizePx = 128,
+            cacheTier = ArtworkCacheTier.BACKDROP_128,
+            disableCrossfade = true,
+            backgroundColor = Color(0xFF09090B),
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
@@ -613,6 +621,9 @@ fun NowPlayingSheet(
                                         shape = RoundedCornerShape(18.dp),
                                         iconSize = 64.dp,
                                         preferHighRes = true,
+                                        cacheTier = ArtworkCacheTier.FULL,
+                                        disableCrossfade = true,
+                                        backgroundColor = Color(0xFF141417),
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }
@@ -772,6 +783,8 @@ fun NowPlayingSheet(
                 isPlaying = playback.isPlaying,
                 isBuffering = playback.isBuffering,
                 isExtracting = playback.isExtracting,
+                isCrossfading = playback.isCrossfading,
+                isTrackReadyForProgress = playback.isTrackReadyForProgress,
                 progressFlow = progressFlow,
                 onSeek = onSeek,
                 showQualityBadge = showQualityBadge,
@@ -863,58 +876,84 @@ fun NowPlayingSheet(
                         modifier = Modifier.size(38.dp)
                     )
                 }
-                IconButton(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onPlayPause()
-                    },
-                    interactionSource = playInteraction,
-                    modifier = Modifier
-                        .size(72.dp)
-                        .pressScale(playInteraction, pressedScale = 0.88f)
-                        .testTag("now_playing_play_pause_button")
+                val shouldShowLoadingRing = isArtExpanded &&
+                    !playback.isCrossfading &&
+                    (playback.isExtracting || playback.isBuffering)
+                var loadingRingDebounced by remember(track.id) { mutableStateOf(false) }
+                LaunchedEffect(track.id, shouldShowLoadingRing) {
+                    if (shouldShowLoadingRing) {
+                        loadingRingDebounced = false
+                        delay(PlaybackTransitionState.LOADING_RING_DEBOUNCE_MS)
+                        loadingRingDebounced = true
+                    } else {
+                        loadingRingDebounced = false
+                    }
+                }
+                val loadingRingAlpha by animateFloatAsState(
+                    targetValue = if (loadingRingDebounced) 1f else 0f,
+                    animationSpec = if (isReducedMotion) snap()
+                    else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut),
+                    label = "np_loading_ring_alpha"
+                )
+                Box(
+                    modifier = Modifier.size(72.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    AnimatedContent(
-                        targetState = when {
-                            playback.isExtracting || playback.isBuffering -> 0
-                            playback.isPlaying -> 1
-                            else -> 2
+                    if (loadingRingDebounced || loadingRingAlpha > 0.01f) {
+                        CircularProgressIndicator(
+                            color = Color.White.copy(alpha = 0.72f),
+                            trackColor = Color.White.copy(alpha = 0.12f),
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier
+                                .size(66.dp)
+                                .graphicsLayer { alpha = loadingRingAlpha }
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onPlayPause()
                         },
-                        transitionSpec = {
-                            (fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs)) +
-                                scaleIn(
-                                    initialScale = 0.82f,
-                                    animationSpec = if (isReducedMotion) snap()
-                                    else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut)
-                                )) togetherWith (
-                                fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, 100)) +
-                                    scaleOut(
-                                        targetScale = 0.82f,
+                        interactionSource = playInteraction,
+                        modifier = Modifier
+                            .size(72.dp)
+                            .pressScale(playInteraction, pressedScale = 0.88f)
+                            .testTag("now_playing_play_pause_button")
+                    ) {
+                        AnimatedContent(
+                            targetState = isArtExpanded,
+                            transitionSpec = {
+                                (fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.MicroDurationMs)) +
+                                    scaleIn(
+                                        initialScale = 0.82f,
                                         animationSpec = if (isReducedMotion) snap()
-                                        else tween(100, easing = MotionTokens.ExitEaseIn)
+                                        else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut)
+                                    )) togetherWith (
+                                    fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, 100)) +
+                                        scaleOut(
+                                            targetScale = 0.82f,
+                                            animationSpec = if (isReducedMotion) snap()
+                                            else tween(100, easing = MotionTokens.ExitEaseIn)
+                                        )
                                     )
+                            },
+                            label = "np_play_pause_icon"
+                        ) { showPause ->
+                            if (showPause) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Pause,
+                                    contentDescription = "Pause",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(54.dp)
                                 )
-                        },
-                        label = "np_play_pause_icon"
-                    ) { state ->
-                        when (state) {
-                            0 -> CircularProgressIndicator(
-                                color = Color.White,
-                                strokeWidth = 3.dp,
-                                modifier = Modifier.size(40.dp)
-                            )
-                            1 -> Icon(
-                                imageVector = Icons.Rounded.Pause,
-                                contentDescription = "Pause",
-                                tint = Color.White,
-                                modifier = Modifier.size(54.dp)
-                            )
-                            else -> Icon(
-                                imageVector = Icons.Rounded.PlayArrow,
-                                contentDescription = "Play",
-                                tint = Color.White,
-                                modifier = Modifier.size(54.dp)
-                            )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = "Play",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(54.dp)
+                                )
+                            }
                         }
                     }
                 }

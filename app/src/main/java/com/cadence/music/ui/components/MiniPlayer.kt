@@ -58,6 +58,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cadence.music.player.PlaybackProgress
+import com.cadence.music.player.ArtworkCacheTier
 import com.cadence.music.player.PlaybackUiState
 import com.cadence.music.ui.theme.LocalCadenceColors
 import com.cadence.music.ui.theme.MotionTokens
@@ -133,6 +134,8 @@ fun MiniPlayer(
                 shape = shape,
                 iconSize = 0.dp,
                 targetSizePx = 128,
+                cacheTier = ArtworkCacheTier.BACKDROP_128,
+                disableCrossfade = true,
                 modifier = Modifier
                     .matchParentSize()
                     .graphicsLayer {
@@ -170,7 +173,8 @@ fun MiniPlayer(
                         contentDescription = track.title,
                         modifier = Modifier.size(44.dp),
                         shape = RoundedCornerShape(8.dp),
-                        iconSize = 20.dp
+                        iconSize = 20.dp,
+                        cacheTier = ArtworkCacheTier.THUMB
                     )
                     Spacer(modifier = Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {

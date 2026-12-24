@@ -96,12 +96,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import coil3.compose.AsyncImagePainter
 import coil3.request.ImageRequest
+import coil3.request.crossfade
+import coil3.request.transitionFactory
+import coil3.transition.Transition
 import com.cadence.music.data.local.DownloadEntity
 import com.cadence.music.data.local.PlaylistEntity
 import com.cadence.music.data.model.DownloadStatus
 import com.cadence.music.data.model.PlaylistWallTheme
 import com.cadence.music.data.model.Track
+import com.cadence.music.player.ArtworkCacheTier
+import com.cadence.music.player.buildArtworkMemoryCacheKey
 import com.cadence.music.ui.theme.LiveEqualizerBars
 import com.cadence.music.ui.theme.LocalCadenceColors
 import com.cadence.music.ui.theme.MotionTokens
@@ -121,7 +127,10 @@ fun CadenceArtworkImage(
     iconSize: Dp = 24.dp,
     kind: ArtworkKind = ArtworkKind.SQUARE,
     targetSizePx: Int? = null,
-    contentScale: ContentScale = ContentScale.Crop
+    contentScale: ContentScale = ContentScale.Crop,
+    cacheTier: ArtworkCacheTier = if (targetSizePx == 128) ArtworkCacheTier.BACKDROP_128 else ArtworkCacheTier.THUMB,
+    disableCrossfade: Boolean = false,
+    backgroundColor: Color? = null
 ) {
     val extras = LocalCadenceColors.current
     val context = LocalContext.current
@@ -131,7 +140,12 @@ fun CadenceArtworkImage(
     }
     var attemptIndex by remember(url, kind) { mutableIntStateOf(0) }
     val activeUrl = candidates.getOrNull(attemptIndex).orEmpty()
-    val model: Any? = remember(activeUrl, isLocalPath, targetSizePx) {
+    val memoryCacheKey = remember(activeUrl, cacheTier) {
+        buildArtworkMemoryCacheKey(activeUrl, cacheTier)
+    }
+    var loadFailed by remember(activeUrl, cacheTier) { mutableStateOf(false) }
+
+    val model: Any? = remember(activeUrl, targetSizePx, memoryCacheKey, disableCrossfade) {
         val rawData: Any? = when {
             activeUrl.isBlank() -> null
             activeUrl.startsWith("/") -> File(activeUrl)
@@ -139,36 +153,62 @@ fun CadenceArtworkImage(
                 File(activeUrl.removePrefix("file://").removePrefix("FILE://"))
             else -> activeUrl
         }
-        if (rawData != null && targetSizePx != null && targetSizePx > 0) {
+        if (rawData == null) {
+            null
+        } else {
             ImageRequest.Builder(context)
                 .data(rawData)
-                .size(targetSizePx, targetSizePx)
+                .apply {
+                    if (memoryCacheKey != null) {
+                        memoryCacheKey(memoryCacheKey)
+                    }
+                    if (targetSizePx != null && targetSizePx > 0) {
+                        size(targetSizePx, targetSizePx)
+                    }
+                    if (disableCrossfade) {
+                        crossfade(false)
+                        transitionFactory(Transition.Factory.NONE)
+                    }
+                }
                 .build()
-        } else {
-            rawData
         }
     }
+
+    val showFallbackIcon = iconSize > 0.dp &&
+        (model == null || (loadFailed && attemptIndex >= candidates.lastIndex))
 
     Box(
         modifier = modifier
             .clip(shape)
-            .background(extras.elevatedSurface),
+            .background(backgroundColor ?: extras.elevatedSurface),
         contentAlignment = Alignment.Center
     ) {
-        Icon(
-            imageVector = Icons.Rounded.MusicNote,
-            contentDescription = null,
-            tint = extras.tertiaryText,
-            modifier = Modifier.size(iconSize)
-        )
+        if (showFallbackIcon) {
+            Icon(
+                imageVector = Icons.Rounded.MusicNote,
+                contentDescription = null,
+                tint = extras.tertiaryText,
+                modifier = Modifier.size(iconSize)
+            )
+        }
         if (model != null) {
             AsyncImage(
                 model = model,
                 contentDescription = contentDescription,
                 contentScale = contentScale,
-                onError = {
-                    if (attemptIndex < candidates.lastIndex) {
-                        attemptIndex += 1
+                onState = { state ->
+                    when (state) {
+                        is AsyncImagePainter.State.Error -> {
+                            if (attemptIndex < candidates.lastIndex) {
+                                attemptIndex += 1
+                            } else {
+                                loadFailed = true
+                            }
+                        }
+                        is AsyncImagePainter.State.Success -> {
+                            loadFailed = false
+                        }
+                        else -> Unit
                     }
                 },
                 modifier = Modifier.matchParentSize()
@@ -186,7 +226,10 @@ fun ArtworkImage(
     iconSize: Dp = 24.dp,
     @Suppress("UNUSED_PARAMETER") preferHighRes: Boolean = true,
     targetSizePx: Int? = null,
-    kind: ArtworkKind = ArtworkKind.SQUARE
+    kind: ArtworkKind = ArtworkKind.SQUARE,
+    cacheTier: ArtworkCacheTier = if (targetSizePx == 128) ArtworkCacheTier.BACKDROP_128 else ArtworkCacheTier.THUMB,
+    disableCrossfade: Boolean = false,
+    backgroundColor: Color? = null
 ) {
     CadenceArtworkImage(
         url = url,
@@ -195,7 +238,10 @@ fun ArtworkImage(
         shape = shape,
         iconSize = iconSize,
         kind = kind,
-        targetSizePx = targetSizePx
+        targetSizePx = targetSizePx,
+        cacheTier = cacheTier,
+        disableCrossfade = disableCrossfade,
+        backgroundColor = backgroundColor
     )
 }
 
