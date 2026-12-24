@@ -89,9 +89,9 @@ Native Android music streaming and offline playback app built with Kotlin, Jetpa
 
 Download the latest built APK directly from the repository's **[GitHub Releases](../../releases/latest)** page.
 
-To publish a new APK release automatically via GitHub Actions (`.github/workflows/android-ci.yml`):
-- Push a version tag: `git tag v1.0.0 && git push origin v1.0.0`, **or**
-- Open the **Actions** tab → **Android CI & Release** → **Run workflow** (uses `v1.0.0` by default).
+Every push to `main` automatically runs `.github/workflows/android-ci.yml` to execute unit tests, build the debug APK, and update the `latest` release under **GitHub Releases**. You can also publish a versioned release by:
+- Pushing a version tag: `git tag v1.0.0 && git push origin v1.0.0`, **or**
+- Opening **Actions** → **Android CI & Release** → **Run workflow**.
 
 ---
 
@@ -106,8 +106,6 @@ Open the project in Android Studio or run from the command line:
 # Run JVM & Robolectric unit tests (24 tests)
 ./gradlew :app:testDebugUnitTest
 ```
-
-On pushes and pull requests to `main`, GitHub Actions runs unit tests and uploads the debug APK as a workflow artifact.
 
 > **Note:** No API keys are required for core streaming or lyrics playback. Release signing configs are managed via environment variables (`KEYSTORE_PATH`, `STORE_PASSWORD`, `KEY_PASSWORD`).
 
