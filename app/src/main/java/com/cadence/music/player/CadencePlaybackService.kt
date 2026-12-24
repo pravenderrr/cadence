@@ -7,7 +7,9 @@ import android.content.Intent
 import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import androidx.annotation.OptIn
+import androidx.core.app.ServiceCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
@@ -22,6 +24,7 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.cadence.music.CadenceApp
 import com.cadence.music.config.AppConfig
+import com.example.BuildConfig
 import com.example.MainActivity
 import com.example.R
 import com.google.common.util.concurrent.Futures
@@ -33,6 +36,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Android 14+ compliant foreground MediaSessionService:
@@ -48,9 +54,13 @@ class CadencePlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private var exoPlayer: ExoPlayer? = null
+    private var audioSessionListener: Player.Listener? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var normalizationEnabled: Boolean = AppConfig.DEFAULT_VOLUME_NORMALIZATION
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val isReleased = AtomicBoolean(false)
+    @Volatile
+    private var isShuttingDownForTaskRemoval = false
 
     private val favoriteCommand = SessionCommand(AppConfig.ACTION_TOGGLE_FAVORITE, Bundle.EMPTY)
 
@@ -78,11 +88,14 @@ class CadencePlaybackService : MediaSessionService() {
             .build()
         exoPlayer = rawPlayer
 
-        rawPlayer.addListener(object : Player.Listener {
+        val listener = object : Player.Listener {
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                if (isShuttingDownForTaskRemoval || isReleased.get()) return
                 reconfigureLoudnessEnhancer(audioSessionId)
             }
-        })
+        }
+        audioSessionListener = listener
+        rawPlayer.addListener(listener)
 
         // ForwardingPlayer exposes real Prev/Next actions on lock-screen & notification
         // even when ExoPlayer holds only a single active MediaItem at a time.
@@ -237,22 +250,89 @@ class CadencePlaybackService : MediaSessionService() {
         return mediaSession
     }
 
+    @OptIn(UnstableApi::class)
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val player = exoPlayer
-        if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
+        if (isReleased.get()) {
             stopSelf()
+            return
         }
+        isShuttingDownForTaskRemoval = true
+        val appContainer = (application as CadenceApp).container
+        val player = exoPlayer
+
+        // 1. Capture playback position synchronously on the main thread BEFORE stop/clearMediaItems.
+        val capturedPosMs = player?.currentPosition?.takeIf { it >= 0L && it != C.TIME_UNSET } ?: 0L
+        val capturedDurMs = player?.duration?.takeIf { it > 0L && it != C.TIME_UNSET } ?: 0L
+        val wasPlaying = player?.isPlaying == true
+
+        // 2. Detach service-level listener and tell PlayerController to suppress its listener BEFORE clearing.
+        audioSessionListener?.let { listener ->
+            runCatching { player?.removeListener(listener) }
+        }
+        audioSessionListener = null
+        appContainer.playbackActionBridge.dispatchTaskRemoved(capturedPosMs, capturedDurMs, wasPlaying)
+
+        // 3. Short bounded flush so final listening session + resume snapshot persist before process kill.
+        runCatching {
+            runBlocking {
+                withTimeoutOrNull(400L) {
+                    appContainer.playbackActionBridge.flushOnTaskRemoved(capturedPosMs, capturedDurMs)
+                }
+            }
+        }
+
+        // 4. Stop & clear media items so API 33+ System UI drops the media card immediately.
+        runCatching {
+            player?.playWhenReady = false
+            player?.pause()
+            player?.stop()
+            player?.clearMediaItems()
+        }
+
+        // 5. Media3 documented shutdown + explicit notification removal.
+        runCatching { pauseAllPlayersAndStopSelf() }
+        runCatching {
+            getSystemService(NotificationManager::class.java)
+                ?.cancel(AppConfig.PLAYBACK_NOTIFICATION_ID)
+        }
+        runCatching {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
+
+        // 6. Single-run idempotent release of enhancer, session, player, and coroutines.
+        releaseResourcesOnce()
+        stopSelf()
     }
 
     override fun onDestroy() {
-        serviceScope.cancel()
+        releaseResourcesOnce()
+        super.onDestroy()
+    }
+
+    private fun releaseResourcesOnce() {
+        if (!isReleased.compareAndSet(false, true)) return
+        runCatching { serviceScope.cancel() }
+        audioSessionListener?.let { listener ->
+            runCatching { exoPlayer?.removeListener(listener) }
+        }
+        audioSessionListener = null
         runCatching { loudnessEnhancer?.release() }
         loudnessEnhancer = null
-        mediaSession?.release()
+        runCatching {
+            mediaSession?.release()
+        }
         mediaSession = null
-        exoPlayer?.release()
+        runCatching {
+            exoPlayer?.release()
+        }
         exoPlayer = null
-        super.onDestroy()
+        runCatching {
+            getSystemService(NotificationManager::class.java)
+                ?.cancel(AppConfig.PLAYBACK_NOTIFICATION_ID)
+        }
+        if (BuildConfig.DEBUG) {
+            Log.d("CadencePlaybackService", "Playback service resources released cleanly")
+        }
     }
 
     private fun createNotificationChannel() {

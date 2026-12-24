@@ -20,32 +20,94 @@ import com.cadence.music.util.AudioFormatHelper
 import com.cadence.music.util.LocalAudioStorage
 import com.cadence.music.util.Mp4MetadataWriter
 import com.cadence.music.util.NetworkMonitor
+import android.os.SystemClock
+import android.util.Log
+import com.cadence.music.data.network.OkHttpDownloader
+import com.cadence.music.util.TrackContentFilter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+
+data class DownloadTrackTelemetry(
+    val trackId: String,
+    val title: String,
+    val progressPercent: Int = 0,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = -1L,
+    val speedBytesPerSec: Long = 0L,
+    val etaSeconds: Long = -1L
+)
 
 data class DownloadNotificationSnapshot(
     val activeCount: Int = 0,
     val currentTitle: String = "",
     val progressPercent: Int = 0,
-    val isIndeterminate: Boolean = false
+    val isIndeterminate: Boolean = false,
+    val speedBytesPerSec: Long = 0L,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = -1L,
+    val etaSeconds: Long = -1L
 )
+
+fun formatDownloadRateAndEta(
+    downloadedBytes: Long,
+    totalBytes: Long,
+    speedBytesPerSec: Long,
+    etaSeconds: Long
+): String {
+    val parts = mutableListOf<String>()
+    if (speedBytesPerSec > 0L) {
+        parts.add(
+            if (speedBytesPerSec >= 1024L * 1024L) {
+                String.format(Locale.US, "%.1f MB/s", speedBytesPerSec / (1024.0 * 1024.0))
+            } else {
+                String.format(Locale.US, "%d KB/s", (speedBytesPerSec / 1024L).coerceAtLeast(1L))
+            }
+        )
+    }
+    if (downloadedBytes > 0L) {
+        val dlMb = downloadedBytes / (1024.0 * 1024.0)
+        parts.add(
+            if (totalBytes > 0L) {
+                val totMb = totalBytes / (1024.0 * 1024.0)
+                String.format(Locale.US, "%.1f/%.1f MB", dlMb, totMb)
+            } else {
+                String.format(Locale.US, "%.1f MB", dlMb)
+            }
+        )
+    }
+    if (etaSeconds in 0L..3599L) {
+        parts.add(
+            if (etaSeconds >= 60L) {
+                "${etaSeconds / 60L}m ${etaSeconds % 60L}s left"
+            } else {
+                "${etaSeconds}s left"
+            }
+        )
+    }
+    return parts.joinToString(" · ")
+}
 
 data class DownloadMigrationState(
     val isRunning: Boolean = false,
@@ -74,12 +136,19 @@ class OfflineDownloadManager(
     private val lyricsRepository: LyricsRepository,
     private val okHttpClient: OkHttpClient,
     private val preferencesManager: PreferencesManager,
-    private val networkMonitor: NetworkMonitor
+    private val networkMonitor: NetworkMonitor,
+    private val downloadHttpClient: OkHttpClient = OkHttpDownloader.createDownloadClient()
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val semaphore = Semaphore(AppConfig.MAX_CONCURRENT_DOWNLOADS)
+    // Up to 3 tracks transfer audio bytes concurrently; URL extraction runs ahead outside this semaphore.
+    private val transferSemaphore = Semaphore(AppConfig.MAX_CONCURRENT_DOWNLOADS)
+    private val globalChunkSemaphore = Semaphore(AppConfig.MAX_GLOBAL_DOWNLOAD_CHUNK_WORKERS)
+    private val rangeDownloader = ParallelRangeDownloader(downloadHttpClient, globalChunkSemaphore)
     private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val pausedTrackIds = ConcurrentHashMap.newKeySet<String>()
+    private val cancelledTrackIds = ConcurrentHashMap.newKeySet<String>()
+    private val orphanSweepDone = AtomicBoolean(false)
     private val activeCount = AtomicInteger(0)
 
     private val audioDir: File by lazy {
@@ -94,6 +163,9 @@ class OfflineDownloadManager(
 
     private val _notificationState = MutableStateFlow(DownloadNotificationSnapshot())
     val notificationState: StateFlow<DownloadNotificationSnapshot> = _notificationState.asStateFlow()
+
+    private val _activeTelemetry = MutableStateFlow<Map<String, DownloadTrackTelemetry>>(emptyMap())
+    val activeTelemetry: StateFlow<Map<String, DownloadTrackTelemetry>> = _activeTelemetry.asStateFlow()
 
     private val _migrationState = MutableStateFlow(DownloadMigrationState())
     val migrationState: StateFlow<DownloadMigrationState> = _migrationState.asStateFlow()
@@ -198,6 +270,8 @@ class OfflineDownloadManager(
         collectionTitle: String
     ) {
         if (activeJobs[track.id]?.isActive == true) return
+        pausedTrackIds.remove(track.id)
+        cancelledTrackIds.remove(track.id)
 
         val entity = DownloadEntity(
             trackId = track.id,
@@ -226,21 +300,34 @@ class OfflineDownloadManager(
 
         val job = scope.launch {
             try {
-                semaphore.withPermit {
-                    performDownload(track, entity)
-                }
+                performDownload(track, entity)
             } catch (ce: CancellationException) {
+                val isUserCancel = cancelledTrackIds.remove(track.id)
+                pausedTrackIds.remove(track.id)
+                if (!isUserCancel) {
+                    // Task removal / pause: persist PAUSED with honest progress=0 (staging chunks are discarded).
+                    withContext(NonCancellable) {
+                        runCatching {
+                            dao.updateDownloadProgress(track.id, DownloadStatus.PAUSED.name, 0)
+                        }
+                    }
+                }
                 throw ce
             } catch (_: Exception) {
-                dao.updateDownloadProgress(track.id, DownloadStatus.FAILED.name, 0)
+                if (!pausedTrackIds.remove(track.id) && !cancelledTrackIds.remove(track.id)) {
+                    dao.updateDownloadProgress(track.id, DownloadStatus.FAILED.name, 0)
+                }
             } finally {
-                activeJobs.remove(track.id)
-                val remaining = activeCount.decrementAndGet().coerceAtLeast(0)
-                if (remaining == 0) {
-                    _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
-                    stopForegroundServiceSafe()
-                } else {
-                    _notificationState.value = _notificationState.value.copy(activeCount = remaining)
+                withContext(NonCancellable) {
+                    activeJobs.remove(track.id)
+                    _activeTelemetry.update { it - track.id }
+                    val remaining = activeCount.decrementAndGet().coerceAtLeast(0)
+                    if (remaining == 0) {
+                        _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
+                        stopForegroundServiceSafe()
+                    } else {
+                        _notificationState.value = _notificationState.value.copy(activeCount = remaining)
+                    }
                 }
             }
         }
@@ -249,20 +336,13 @@ class OfflineDownloadManager(
 
     private suspend fun performDownload(track: Track, seed: DownloadEntity) {
         if (latestWifiOnly && !networkMonitor.isWifiOrUnmetered.value) {
-            dao.updateDownloadProgress(track.id, DownloadStatus.FAILED.name, 0)
+            dao.updateDownloadProgress(track.id, DownloadStatus.PAUSED.name, 0)
             _messageEvent.value = "Paused: waiting for Wi-Fi connection."
             return
         }
 
-        dao.updateDownloadProgress(track.id, DownloadStatus.DOWNLOADING.name, 0)
-        _notificationState.value = DownloadNotificationSnapshot(
-            activeCount = activeCount.get().coerceAtLeast(1),
-            currentTitle = track.title,
-            progressPercent = 0,
-            isIndeterminate = true
-        )
-
         val preset = latestDownloadQuality
+        // Pipeline URL extraction OUTSIDE transferSemaphore so next track extracts while bytes flow.
         val stream = musicRepository.extractStream(
             track = track,
             forceRefresh = true,
@@ -286,131 +366,204 @@ class OfflineDownloadManager(
             stream.mimeType
         )
 
-        // 1. Stage audio bytes inside app cacheDir so we can cleanly embed MP4 tags before writing out.
         val rawStageFile = File(stagingDir, "${safeId}_raw.$ext")
         val taggedStageFile = File(stagingDir, "${safeId}_tagged.$ext")
-        if (rawStageFile.exists()) rawStageFile.delete()
-        if (taggedStageFile.exists()) taggedStageFile.delete()
 
-        val request = Request.Builder()
-            .url(stream.audioUrl)
-            .header("User-Agent", AppConfig.USER_AGENT)
-            .header("Accept-Language", AppConfig.ACCEPT_LANGUAGE)
-            .header("Cookie", AppConfig.YOUTUBE_CONSENT_COOKIE)
-            .get()
-            .build()
+        var lastUiUpdateMs = 0L
+        var lastUiPct = -1
+        var lastDbUpdateMs = 0L
 
-        var bytesWritten = 0L
-        var lastReportedProgress = -1
-        val downloadOk = runCatching {
-            okHttpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@use false
-                val body = response.body ?: return@use false
-                val totalBytes = body.contentLength()
-                body.byteStream().use { input ->
-                    FileOutputStream(rawStageFile).use { output ->
-                        val buffer = ByteArray(AppConfig.DOWNLOAD_BUFFER_BYTES)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            output.write(buffer, 0, read)
-                            bytesWritten += read
-                            if (totalBytes > 0L) {
-                                val pct = ((bytesWritten * 100L) / totalBytes).toInt().coerceIn(0, 96)
-                                if (pct - lastReportedProgress >= AppConfig.DOWNLOAD_PROGRESS_MIN_STEP) {
-                                    lastReportedProgress = pct
-                                    dao.updateDownloadProgress(track.id, DownloadStatus.DOWNLOADING.name, pct)
-                                    _notificationState.value = DownloadNotificationSnapshot(
-                                        activeCount = activeCount.get().coerceAtLeast(1),
-                                        currentTitle = track.title,
-                                        progressPercent = pct,
-                                        isIndeterminate = false
-                                    )
+        try {
+            // 1. Download audio bytes strictly inside cacheDir using parallel byte-range workers.
+            val transferResult = transferSemaphore.withPermit {
+                if (rawStageFile.exists()) rawStageFile.delete()
+                if (taggedStageFile.exists()) taggedStageFile.delete()
+
+                dao.updateDownloadProgress(track.id, DownloadStatus.DOWNLOADING.name, 0)
+                lastDbUpdateMs = SystemClock.elapsedRealtime()
+                _notificationState.value = DownloadNotificationSnapshot(
+                    activeCount = activeCount.get().coerceAtLeast(1),
+                    currentTitle = track.title,
+                    progressPercent = 0,
+                    isIndeterminate = true
+                )
+
+                rangeDownloader.download(
+                    initialStream = stream,
+                    destFile = rawStageFile,
+                    onRefreshStream = {
+                        musicRepository.extractStream(
+                            track = track,
+                            forceRefresh = true,
+                            preferOpus = preset.preferOpus,
+                            maxBitrateKbps = preset.maxBitrateKbps
+                        ).getOrNull()
+                    },
+                    onProgress = { progress ->
+                        val pct = if (progress.totalBytes > 0L) {
+                            ((progress.downloadedBytes * 100L) / progress.totalBytes).toInt().coerceIn(0, 96)
+                        } else {
+                            0
+                        }
+                        val eta = if (progress.totalBytes > 0L && progress.speedBytesPerSec > 0L) {
+                            ((progress.totalBytes - progress.downloadedBytes).coerceAtLeast(0L) /
+                                progress.speedBytesPerSec)
+                        } else {
+                            -1L
+                        }
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastUiUpdateMs >= AppConfig.DOWNLOAD_UI_THROTTLE_MS ||
+                            pct - lastUiPct >= AppConfig.DOWNLOAD_PROGRESS_MIN_STEP
+                        ) {
+                            lastUiUpdateMs = now
+                            lastUiPct = pct
+                            val telemetry = DownloadTrackTelemetry(
+                                trackId = track.id,
+                                title = track.title,
+                                progressPercent = pct,
+                                downloadedBytes = progress.downloadedBytes,
+                                totalBytes = progress.totalBytes,
+                                speedBytesPerSec = progress.speedBytesPerSec,
+                                etaSeconds = eta
+                            )
+                            _activeTelemetry.update { it + (track.id to telemetry) }
+                            _notificationState.value = DownloadNotificationSnapshot(
+                                activeCount = activeCount.get().coerceAtLeast(1),
+                                currentTitle = track.title,
+                                progressPercent = pct,
+                                isIndeterminate = progress.totalBytes <= 0L,
+                                speedBytesPerSec = progress.speedBytesPerSec,
+                                downloadedBytes = progress.downloadedBytes,
+                                totalBytes = progress.totalBytes,
+                                etaSeconds = eta
+                            )
+                        }
+                        if (now - lastDbUpdateMs >= AppConfig.DOWNLOAD_DB_THROTTLE_MS) {
+                            lastDbUpdateMs = now
+                            scope.launch {
+                                if (track.id !in pausedTrackIds && track.id !in cancelledTrackIds &&
+                                    activeJobs[track.id]?.isActive == true
+                                ) {
+                                    runCatching {
+                                        dao.updateDownloadProgress(track.id, DownloadStatus.DOWNLOADING.name, pct)
+                                    }
                                 }
                             }
                         }
-                        output.flush()
                     }
-                }
-                bytesWritten > 0L
+                )
             }
-        }.getOrDefault(false)
 
-        if (!downloadOk) {
-            rawStageFile.delete()
-            taggedStageFile.delete()
-            dao.updateDownloadProgress(track.id, DownloadStatus.FAILED.name, 0)
-            return
-        }
+            // Compact diagnostic line for every completed or failed transfer
+            if (TrackContentFilter.debugLoggingEnabled) {
+                val avgMBps = if (transferResult.elapsedMs > 0L) {
+                    (transferResult.totalBytes / (1024.0 * 1024.0)) / (transferResult.elapsedMs / 1000.0)
+                } else 0.0
+                val sizeMb = transferResult.totalBytes / (1024.0 * 1024.0)
+                val elapsedS = transferResult.elapsedMs / 1000.0
+                Log.d(
+                    "CadenceDownload",
+                    String.format(
+                        Locale.US,
+                        "track=%s ok=%s mode=%s protocol=%s avgMBps=%.2f sizeMB=%.2f elapsedS=%.2f chunkRetries=%d httpStatus=%d",
+                        safeId,
+                        transferResult.success,
+                        transferResult.mode,
+                        transferResult.protocol,
+                        avgMBps,
+                        sizeMb,
+                        elapsedS,
+                        transferResult.chunkRetries,
+                        transferResult.httpStatus
+                    )
+                )
+            }
 
-        // 2. Cache high-res album art locally FIRST (fast offline UI + Media3 notification art + MP4 covr).
-        val artworkUrl = ArtworkUrlHelper.upgradeToHighRes(
-            stream.artworkUrl.ifBlank { track.artworkUrl }
-        )
-        val localArtPath = saveArtworkLocally(safeId, artworkUrl)
+            if (!transferResult.success) {
+                if (transferResult.lowStorage) {
+                    _messageEvent.value = transferResult.errorMessage ?: "Not enough storage space for offline download."
+                }
+                dao.updateDownloadProgress(track.id, DownloadStatus.FAILED.name, 0)
+                return
+            }
 
-        // 3. Embed spec-compliant ISO MP4 metadata + JPEG cover art on M4A files (strict runCatching fallback).
-        val albumLabel = track.album.ifBlank { seed.collectionTitle }
-        val finalSourceFile = if (ext.equals("m4a", ignoreCase = true)) {
-            val coverBytes = LocalAudioStorage.loadJpegCoverBytes(localArtPath)
-            val tagged = Mp4MetadataWriter.tagFile(
-                sourceFile = rawStageFile,
-                outputFile = taggedStageFile,
-                title = track.title,
-                artist = track.artist,
-                album = albumLabel,
-                coverJpegBytes = coverBytes
+            // 2. Post-transfer artwork fetch runs OUTSIDE transferSemaphore so next track isn't delayed.
+            val artworkUrl = ArtworkUrlHelper.upgradeToHighRes(
+                stream.artworkUrl.ifBlank { track.artworkUrl }
             )
-            if (tagged && taggedStageFile.exists() && taggedStageFile.length() > 0L) {
-                rawStageFile.delete()
-                taggedStageFile
+            val localArtPath = saveArtworkLocally(safeId, artworkUrl)
+
+            // 3. Embed ISO MP4 tags strictly inside local cacheDir staging file BEFORE final copy
+            //    and BEFORE marking complete (never rewrite a final/SAF file that may be open in playback).
+            val albumLabel = track.album.ifBlank { seed.collectionTitle }
+            val finalSourceFile = if (ext.equals("m4a", ignoreCase = true)) {
+                val coverBytes = LocalAudioStorage.loadJpegCoverBytes(localArtPath)
+                val tagged = Mp4MetadataWriter.tagFile(
+                    sourceFile = rawStageFile,
+                    outputFile = taggedStageFile,
+                    title = track.title,
+                    artist = track.artist,
+                    album = albumLabel,
+                    coverJpegBytes = coverBytes
+                )
+                if (tagged && taggedStageFile.exists() && taggedStageFile.length() > 0L) {
+                    rawStageFile.delete()
+                    taggedStageFile
+                } else {
+                    taggedStageFile.delete()
+                    rawStageFile
+                }
             } else {
-                taggedStageFile.delete()
                 rawStageFile
             }
-        } else {
-            rawStageFile
-        }
 
-        // 4. Write staged file to active SAF folder (with guaranteed .ext & subfolder) or app-private storage.
-        val written = writeToFinalDestination(
-            sourceFile = finalSourceFile,
-            configuredTreeUri = latestDownloadTreeUri,
-            subfolderName = subfolderName,
-            baseDisplayName = baseDisplayName,
-            ext = ext,
-            containerMime = containerMime,
-            safeId = safeId,
-            notifyFallback = true
-        )
-
-        finalSourceFile.delete()
-        rawStageFile.delete()
-        taggedStageFile.delete()
-
-        if (written == null) {
-            dao.updateDownloadProgress(track.id, DownloadStatus.FAILED.name, 0)
-            return
-        }
-
-        // 5. Pre-fetch LRCLIB lyrics so offline playback includes synced lyrics.
-        runCatching { lyricsRepository.getLyrics(track) }
-
-        dao.upsertDownload(
-            seed.copy(
-                artworkUrl = artworkUrl,
-                album = albumLabel,
-                durationMs = if (stream.durationMs > 0L) stream.durationMs else seed.durationMs,
-                localAudioPath = written.first,
-                localArtworkPath = localArtPath,
-                formatLabel = formatLabel,
-                bitrateKbps = stream.bitrateKbps,
-                fileSizeBytes = written.second,
-                status = DownloadStatus.COMPLETED.name,
-                progress = 100,
-                downloadedAt = System.currentTimeMillis()
+            // 4. Single sequential 256 KB buffered copy into final destination with exact size check.
+            val expectedFinalSize = finalSourceFile.length()
+            val written = writeToFinalDestination(
+                sourceFile = finalSourceFile,
+                configuredTreeUri = latestDownloadTreeUri,
+                subfolderName = subfolderName,
+                baseDisplayName = baseDisplayName,
+                ext = ext,
+                containerMime = containerMime,
+                safeId = safeId,
+                notifyFallback = true
             )
-        )
+
+            if (written == null || written.second <= 0L || written.second != expectedFinalSize) {
+                if (written != null) {
+                    LocalAudioStorage.delete(appContext, written.first)
+                }
+                dao.updateDownloadProgress(track.id, DownloadStatus.FAILED.name, 0)
+                return
+            }
+
+            // 5. Mark COMPLETED only after verified final copy; fetch lyrics asynchronously outside semaphore.
+            dao.upsertDownload(
+                seed.copy(
+                    artworkUrl = artworkUrl,
+                    album = albumLabel,
+                    durationMs = if (stream.durationMs > 0L) stream.durationMs else seed.durationMs,
+                    localAudioPath = written.first,
+                    localArtworkPath = localArtPath,
+                    formatLabel = formatLabel,
+                    bitrateKbps = stream.bitrateKbps,
+                    fileSizeBytes = written.second,
+                    status = DownloadStatus.COMPLETED.name,
+                    progress = 100,
+                    downloadedAt = System.currentTimeMillis()
+                )
+            )
+            scope.launch {
+                runCatching { lyricsRepository.getLyrics(track) }
+            }
+        } finally {
+            // NonCancellable per-track cleanup: never touches sibling active downloads.
+            withContext(NonCancellable) {
+                runCatching { if (rawStageFile.exists()) rawStageFile.delete() }
+                runCatching { if (taggedStageFile.exists()) taggedStageFile.delete() }
+            }
+        }
     }
 
     /**
@@ -442,9 +595,9 @@ class OfflineDownloadManager(
             if (safDoc != null) {
                 val ok = runCatching {
                     val out = appContext.contentResolver.openOutputStream(safDoc.uri, "w") ?: return@runCatching false
-                    FileInputStream(sourceFile).use { input ->
-                        out.use { output ->
-                            input.copyTo(output, bufferSize = AppConfig.DOWNLOAD_BUFFER_BYTES)
+                    out.use { output ->
+                        FileInputStream(sourceFile).use { input ->
+                            input.copyTo(output, bufferSize = AppConfig.DOWNLOAD_COPY_BUFFER_BYTES)
                             output.flush()
                         }
                     }
@@ -463,7 +616,7 @@ class OfflineDownloadManager(
             }
         }
 
-        // App-private permanent storage fallback (root for singles, named subfolder for collections)
+        // App-private permanent storage fallback (single 256 KB sequential buffered copy)
         return runCatching {
             val targetDir = if (subfolderName.isNotBlank()) {
                 File(audioDir, subfolderName).apply { mkdirs() }
@@ -472,19 +625,28 @@ class OfflineDownloadManager(
             }
             var targetFile = File(targetDir, "$baseDisplayName.$ext")
             if (targetFile.exists()) {
-                // Avoid colliding different tracks with the same title/artist
                 val disambiguated = "${baseDisplayName.take(70)} (${safeId.take(6)}).$ext"
                 targetFile = File(targetDir, disambiguated)
             }
             val tempFile = File(targetDir, "${safeId}.$ext.tmp")
             if (tempFile.exists()) tempFile.delete()
-            sourceFile.copyTo(tempFile, overwrite = true)
+            FileInputStream(sourceFile).use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    input.copyTo(output, bufferSize = AppConfig.DOWNLOAD_COPY_BUFFER_BYTES)
+                    output.flush()
+                }
+            }
             if (targetFile.exists()) targetFile.delete()
             if (!tempFile.renameTo(targetFile)) {
-                tempFile.copyTo(targetFile, overwrite = true)
+                FileInputStream(tempFile).use { input ->
+                    FileOutputStream(targetFile).use { output ->
+                        input.copyTo(output, bufferSize = AppConfig.DOWNLOAD_COPY_BUFFER_BYTES)
+                        output.flush()
+                    }
+                }
                 tempFile.delete()
             }
-            val size = targetFile.length().takeIf { it > 0L } ?: sourceFile.length()
+            val size = targetFile.length().takeIf { it > 0L } ?: 0L
             targetFile.absolutePath to size
         }.getOrNull()
     }
@@ -769,12 +931,103 @@ class OfflineDownloadManager(
     }
 
     fun cancelDownload(trackId: String) {
+        cancelledTrackIds.add(trackId)
+        pausedTrackIds.remove(trackId)
         activeJobs.remove(trackId)?.cancel()
         scope.launch {
             val existing = dao.getDownloadById(trackId)
             if (existing != null && existing.status != DownloadStatus.COMPLETED.name) {
                 deleteFilesFor(existing)
                 dao.deleteDownload(trackId)
+            }
+            cancelledTrackIds.remove(trackId)
+        }
+    }
+
+    fun pauseDownload(trackId: String) {
+        pausedTrackIds.add(trackId)
+        activeJobs.remove(trackId)?.cancel()
+        _activeTelemetry.update { it - trackId }
+        scope.launch {
+            val existing = dao.getDownloadById(trackId)
+            if (existing != null && existing.status != DownloadStatus.COMPLETED.name) {
+                dao.updateDownloadProgress(trackId, DownloadStatus.PAUSED.name, 0)
+            }
+        }
+    }
+
+    fun pauseAllActiveDownloadsAsync() {
+        val idsToPause = cancelActiveJobsAndClearState()
+        scope.launch {
+            persistPausedRowsAndCleanStaging(idsToPause)
+        }
+    }
+
+    suspend fun pauseAllActiveDownloadsAndWait() {
+        val idsToPause = cancelActiveJobsAndClearState()
+        persistPausedRowsAndCleanStaging(idsToPause)
+    }
+
+    private fun cancelActiveJobsAndClearState(): List<String> {
+        val idsToPause = activeJobs.keys.toList()
+        idsToPause.forEach { id ->
+            pausedTrackIds.add(id)
+            activeJobs.remove(id)?.cancel()
+        }
+        _activeTelemetry.value = emptyMap()
+        _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
+        return idsToPause
+    }
+
+    private suspend fun persistPausedRowsAndCleanStaging(idsToPause: List<String>) {
+        withContext(NonCancellable) {
+            val all = runCatching { dao.getAllDownloads() }.getOrDefault(emptyList())
+            all.forEach { entry ->
+                if (entry.status == DownloadStatus.QUEUED.name ||
+                    entry.status == DownloadStatus.DOWNLOADING.name ||
+                    entry.trackId in idsToPause
+                ) {
+                    runCatching {
+                        dao.updateDownloadProgress(entry.trackId, DownloadStatus.PAUSED.name, 0)
+                    }
+                }
+            }
+            runCatching {
+                stagingDir.listFiles()?.forEach { runCatching { it.delete() } }
+            }
+        }
+    }
+
+    fun resumeDownload(trackId: String) {
+        if (latestWifiOnly && !networkMonitor.isWifiOrUnmetered.value) {
+            _messageEvent.value = "Wi-Fi only downloads is enabled in Settings."
+            return
+        }
+        pausedTrackIds.remove(trackId)
+        cancelledTrackIds.remove(trackId)
+        retryDownload(trackId)
+    }
+
+    fun resumeAllPausedDownloads() {
+        if (latestWifiOnly && !networkMonitor.isWifiOrUnmetered.value) {
+            _messageEvent.value = "Wi-Fi only downloads is enabled in Settings."
+            return
+        }
+        scope.launch {
+            val paused = dao.getAllDownloads().filter { it.status == DownloadStatus.PAUSED.name }
+            paused.forEach { existing ->
+                pausedTrackIds.remove(existing.trackId)
+                cancelledTrackIds.remove(existing.trackId)
+                val track = Track(
+                    id = existing.trackId,
+                    title = existing.title,
+                    artist = existing.artist,
+                    artworkUrl = existing.artworkUrl,
+                    durationMs = existing.durationMs,
+                    streamPageUrl = existing.streamPageUrl,
+                    album = existing.album
+                )
+                enqueueInternal(track, existing.collectionId, existing.collectionTitle)
             }
         }
     }
@@ -852,19 +1105,28 @@ class OfflineDownloadManager(
 
     /**
      * Reconciles Room download rows with actual files/SAF documents on disk.
+     * Orphaned QUEUED/DOWNLOADING rows are normalized to PAUSED strictly once per cold app process start
+     * so Activity recreation or pull-to-refresh never disrupts active transfers.
      */
     suspend fun validateDownloadsOnDisk() {
+        val runColdStartOrphanSweep = orphanSweepDone.compareAndSet(false, true)
         val all = dao.getAllDownloads()
         all.forEach { entry ->
             if (entry.status == DownloadStatus.COMPLETED.name) {
                 if (entry.localAudioPath.isBlank() || !LocalAudioStorage.exists(appContext, entry.localAudioPath)) {
                     dao.deleteDownload(entry.trackId)
                 }
-            } else if ((entry.status == DownloadStatus.QUEUED.name ||
+            } else if (runColdStartOrphanSweep &&
+                (entry.status == DownloadStatus.QUEUED.name ||
                     entry.status == DownloadStatus.DOWNLOADING.name) &&
                 activeJobs[entry.trackId]?.isActive != true
             ) {
-                dao.updateDownloadProgress(entry.trackId, DownloadStatus.FAILED.name, 0)
+                dao.updateDownloadProgress(entry.trackId, DownloadStatus.PAUSED.name, 0)
+            }
+        }
+        if (runColdStartOrphanSweep && activeJobs.isEmpty()) {
+            runCatching {
+                stagingDir.listFiles()?.forEach { runCatching { it.delete() } }
             }
         }
         pruneUnusedPermissions()

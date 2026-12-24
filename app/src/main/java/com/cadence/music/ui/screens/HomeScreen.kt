@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -39,6 +40,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -98,11 +100,23 @@ fun HomeScreen(
     onRetryDownload: (String) -> Unit = {},
     onDeleteDownload: (String) -> Unit = {},
     isPlaying: Boolean = true,
-    onPlaySingleTrack: (Track, String) -> Unit = { t, src -> onPlayTracks(listOf(t), 0, src) }
+    onPlaySingleTrack: (Track, String) -> Unit = { t, src -> onPlayTracks(listOf(t), 0, src) },
+    listState: LazyListState = rememberLazyListState(),
+    reselectTick: Int = 0,
+    onConsumeReselectTick: (Int) -> Boolean = { true }
 ) {
     val extras = LocalCadenceColors.current
     val ptrState = rememberPullToRefreshState()
-    val listState = rememberLazyListState()
+    LaunchedEffect(reselectTick) {
+        if (reselectTick > 0 && onConsumeReselectTick(reselectTick)) {
+            if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+                if (listState.firstVisibleItemIndex > 20) {
+                    listState.scrollToItem(15)
+                }
+                listState.animateScrollToItem(0)
+            }
+        }
+    }
     val collapseFraction by remember {
         derivedStateOf {
             when {

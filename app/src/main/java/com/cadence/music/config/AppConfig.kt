@@ -18,12 +18,28 @@ object AppConfig {
     const val STREAM_CACHE_DIR_NAME = "cadence_stream_cache"
     const val STREAM_CACHE_MAX_BYTES = 300L * 1024L * 1024L // 300 MB LRU streaming cache
 
-    // ── Offline Download Manager ──
+    // ── Offline Download Manager (Audio-Tuned Parallel Byte-Range Engine) ──
     const val OFFLINE_DOWNLOADS_DIR_NAME = "offline_downloads"
     const val OFFLINE_ARTWORK_DIR_NAME = "offline_artwork"
-    const val MAX_CONCURRENT_DOWNLOADS = 2
-    const val DOWNLOAD_BUFFER_BYTES = 32 * 1024
-    const val DOWNLOAD_PROGRESS_MIN_STEP = 2 // percent delta between Room updates
+    const val MAX_CONCURRENT_DOWNLOADS = 3
+    const val MAX_DOWNLOAD_CHUNKS_PER_TRACK = 4
+    const val MAX_GLOBAL_DOWNLOAD_CHUNK_WORKERS = 8
+    const val DOWNLOAD_CHUNK_BYTES = 1024 * 1024L // 1 MB chunks for streams > 1 MB
+    const val DOWNLOAD_PARALLEL_THRESHOLD_BYTES = 1024 * 1024L // > 1 MB uses parallel ranges
+    const val DOWNLOAD_BUFFER_BYTES = 128 * 1024 // 128 KB single-stream fallback buffer
+    const val DOWNLOAD_COPY_BUFFER_BYTES = 256 * 1024 // 256 KB sequential final copy buffer
+    const val DOWNLOAD_MAX_RETRIES = 3
+    const val DOWNLOAD_STALL_BYTES_PER_SEC = 32 * 1024L // 32 KB/s stall threshold
+    const val DOWNLOAD_STALL_WINDOW_MS = 8_000L
+    const val DOWNLOAD_UI_THROTTLE_MS = 300L
+    const val DOWNLOAD_DB_THROTTLE_MS = 1_500L
+    const val DOWNLOAD_PROGRESS_MIN_STEP = 1 // percent delta for UI StateFlow updates
+    const val DOWNLOAD_WAKELOCK_TIMEOUT_MS = 25L * 60L * 1000L // 25 min finite safety timeout
+    const val DOWNLOAD_MAX_REQUESTS = 32
+    const val DOWNLOAD_MAX_REQUESTS_PER_HOST = 12
+    const val DOWNLOAD_READ_TIMEOUT_SECONDS = 30L
+    const val DOWNLOAD_POOL_MAX_IDLE = 8
+    const val DOWNLOAD_POOL_KEEP_ALIVE_MINUTES = 2L
     const val DEFAULT_WIFI_ONLY_DOWNLOADS = false
 
     // ── Image & Palette Cache Bounds ──
@@ -71,6 +87,8 @@ object AppConfig {
         "status video",
         "mashup"
     )
+    const val MIN_HOME_RAIL_SIZE = 3
+    const val MAX_HOME_BACKFILL_RETRIES = 1
     val MUSIC_VIDEO_BLOCKED_KEYWORDS = listOf(
         "official video",
         "official music video",
@@ -79,9 +97,17 @@ object AppConfig {
         "(mv)",
         "[mv]",
         "m/v",
-        "video song",
+        "lyric video",
+        "lyrics video",
         "lyrical video",
-        "full video song"
+        "visualizer",
+        "official visualizer",
+        "performance video",
+        "dance practice",
+        "video song",
+        "full video song",
+        "4k video",
+        "hd video"
     )
 
     // ── Localization defaults for NewPipeExtractor ──

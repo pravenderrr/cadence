@@ -1,6 +1,7 @@
 package com.cadence.music.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -17,29 +18,31 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AllInclusive
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DragHandle
-import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
@@ -48,77 +51,95 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.cadence.music.data.local.PlayHistoryEntity
 import com.cadence.music.data.model.PlaybackScope
-import com.cadence.music.data.model.Track
 import com.cadence.music.player.PlaybackUiState
+import com.cadence.music.ui.theme.LiveEqualizerBars
+import com.cadence.music.ui.theme.LocalCadenceColors
+
+private val QueueRowShape = RoundedCornerShape(12.dp)
+private val QueueArtShape = RoundedCornerShape(8.dp)
+private val DarkCrimson = Color(0xFFFF2D55)
+private val LightCrimson = Color(0xFFFA243C)
 
 @Composable
 fun QueueOverlay(
     playback: PlaybackUiState,
-    recentHistory: List<PlayHistoryEntity>,
     onToggleAutoplay: () -> Unit,
     onJumpToIndex: (Int) -> Unit,
     onMoveItem: (Int, Int) -> Unit,
     onRemoveItem: (Int) -> Unit,
-    onPlayHistoryTrack: (Track) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = Up Next, 1 = History
+    val isDark = LocalCadenceColors.current.isDark
+    val crimson = if (isDark) DarkCrimson else LightCrimson
+    val activeRowBg = if (isDark) DarkCrimson.copy(alpha = 0.16f) else LightCrimson.copy(alpha = 0.12f)
+    val activeRowBorder = DarkCrimson.copy(alpha = 0.65f)
+
     val density = LocalDensity.current
     val rowHeightPx = with(density) { 64.dp.toPx() }
+    val listState = rememberLazyListState()
+
+    var hasInitialScrolled by remember { mutableStateOf(false) }
+    var lastScrolledIndex by remember { mutableIntStateOf(-1) }
+
+    LaunchedEffect(playback.currentIndex, playback.queue.isNotEmpty()) {
+        if (playback.queue.isEmpty()) return@LaunchedEffect
+        val targetIndex = playback.currentIndex.coerceIn(0, playback.queue.lastIndex)
+        if (!hasInitialScrolled) {
+            listState.scrollToItem(index = targetIndex, scrollOffset = 0)
+            hasInitialScrolled = true
+            lastScrolledIndex = targetIndex
+        } else if (targetIndex != lastScrolledIndex) {
+            // Yield one frame so queue mutations settle before animating scroll
+            withFrameNanos { }
+            if (!listState.isScrollInProgress) {
+                listState.animateScrollToItem(index = targetIndex, scrollOffset = 0)
+            }
+            lastScrolledIndex = targetIndex
+        }
+    }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .padding(horizontal = 20.dp)
     ) {
-        // Clean Queue header: Playing Next / History switcher + Autoplay / Scope indicator (Shuffle & Repeat live in Now Playing)
         val isScoped = playback.isScopedPlayback
         val scopedLabel = when (playback.playbackScope) {
             PlaybackScope.ALBUM -> "Album Only"
             PlaybackScope.PLAYLIST -> "Playlist Only"
             else -> "Autoplay"
         }
+        val queueCount = playback.queue.size
+        val countLabel = if (queueCount == 1) "1 track" else "$queueCount tracks"
+
+        // Unified header: Up Next title + track count on left, Autoplay / Scope chip on right
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("queue_header"),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            FilterChip(
-                selected = selectedTab == 0,
-                onClick = { selectedTab = 0 },
-                label = { Text("Playing Next", fontWeight = FontWeight.SemiBold) },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = Color.White.copy(alpha = 0.24f),
-                    selectedLabelColor = Color.White,
-                    labelColor = Color.White.copy(alpha = 0.72f),
-                    containerColor = Color.White.copy(alpha = 0.08f)
-                ),
-                border = null
-            )
-            FilterChip(
-                selected = selectedTab == 1,
-                onClick = { selectedTab = 1 },
-                label = { Text("History", fontWeight = FontWeight.SemiBold) },
-                leadingIcon = {
-                    Icon(
-                        Icons.Rounded.History,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Up Next",
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (queueCount > 0) {
+                    Text(
+                        text = countLabel,
+                        color = Color.White.copy(alpha = 0.65f),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = Color.White.copy(alpha = 0.24f),
-                    selectedLabelColor = Color.White,
-                    selectedLeadingIconColor = Color.White,
-                    labelColor = Color.White.copy(alpha = 0.72f),
-                    iconColor = Color.White.copy(alpha = 0.72f),
-                    containerColor = Color.White.copy(alpha = 0.08f)
-                ),
-                border = null
-            )
-            Spacer(modifier = Modifier.weight(1f))
+                }
+            }
             QueueModeToggleChip(
                 selected = if (isScoped) false else playback.autoplayEnabled,
                 label = scopedLabel,
@@ -131,120 +152,138 @@ fun QueueOverlay(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        if (selectedTab == 0) {
-            val upcoming = remember(playback.queue, playback.currentIndex) {
-                if (playback.currentIndex in playback.queue.indices) {
-                    playback.queue.drop(playback.currentIndex + 1).mapIndexed { offset, track ->
-                        (playback.currentIndex + 1 + offset) to track
-                    }
-                } else emptyList()
-            }
-
-            if (upcoming.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (playback.isLoadingUpNext) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.testTag("queue_loading_radio")
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = Color.White
-                            )
-                            Text(
-                                text = "Building Up Next radio…",
-                                color = Color.White.copy(alpha = 0.78f),
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                        }
-                    } else {
+        if (playback.queue.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                if (playback.isLoadingUpNext) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.testTag("queue_loading_radio")
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
                         Text(
-                            text = when {
-                                playback.playbackScope == PlaybackScope.ALBUM -> "End of album."
-                                playback.playbackScope == PlaybackScope.PLAYLIST -> "End of playlist."
-                                playback.autoplayEnabled -> "Autoplay will add similar songs shortly."
-                                else -> "Your queue is clear."
-                            },
-                            color = Color.White.copy(alpha = 0.65f),
+                            text = "Building Up Next radio…",
+                            color = Color.White.copy(alpha = 0.78f),
                             style = MaterialTheme.typography.bodyMedium
                         )
                     }
+                } else {
+                    Text(
+                        text = when {
+                            playback.playbackScope == PlaybackScope.ALBUM -> "End of album."
+                            playback.playbackScope == PlaybackScope.PLAYLIST -> "End of playlist."
+                            playback.autoplayEnabled -> "Autoplay will add similar songs shortly."
+                            else -> "Your queue is clear."
+                        },
+                        color = Color.White.copy(alpha = 0.65f),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
                 }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    if (playback.isLoadingUpNext) {
-                        item(key = "queue_radio_loading_header", contentType = "loading_header") {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 8.dp, horizontal = 4.dp)
-                                    .testTag("queue_loading_radio_inline"),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
-                                    strokeWidth = 1.8.dp,
-                                    color = Color.White.copy(alpha = 0.85f)
-                                )
-                                Text(
-                                    text = "Updating Up Next radio…",
-                                    color = Color.White.copy(alpha = 0.72f),
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-                        }
-                    }
-                    itemsIndexed(
-                        items = upcoming,
-                        key = { _, pair -> "${pair.first}_${pair.second.id}" },
-                        contentType = { _, _ -> "queue_item" }
-                    ) { _, (actualIndex, track) ->
-                        var dragDelta by remember(actualIndex) { mutableFloatStateOf(0f) }
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("queue_list"),
+                contentPadding = PaddingValues(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                itemsIndexed(
+                    items = playback.queue,
+                    key = { index, track -> "${index}_${track.id}" },
+                    contentType = { _, _ -> "queue_item" }
+                ) { index, track ->
+                    val isPast = index < playback.currentIndex
+                    val isCurrent = index == playback.currentIndex
+                    val isUpcoming = index > playback.currentIndex
+                    var dragDelta by remember(index, playback.queue.size) { mutableFloatStateOf(0f) }
 
-                        Row(
+                    val rowModifier = Modifier
+                        .fillMaxWidth()
+                        .clip(QueueRowShape)
+                        .then(
+                            when {
+                                isCurrent && isDark -> Modifier
+                                    .background(activeRowBg, QueueRowShape)
+                                    .border(0.75.dp, activeRowBorder, QueueRowShape)
+                                isCurrent -> Modifier
+                                    .background(activeRowBg, QueueRowShape)
+                                isPast -> Modifier.alpha(0.6f)
+                                else -> Modifier
+                            }
+                        )
+                        .clickable { onJumpToIndex(index) }
+                        .padding(
+                            start = 8.dp,
+                            end = if (isUpcoming) 0.dp else 12.dp,
+                            top = 6.dp,
+                            bottom = 6.dp
+                        )
+                        .testTag(if (isCurrent) "queue_item_current" else "queue_item_$index")
+
+                    Row(
+                        modifier = rowModifier,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { onJumpToIndex(actualIndex) }
-                                .padding(vertical = 6.dp, horizontal = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                                .size(46.dp)
+                                .clip(QueueArtShape)
                         ) {
                             ArtworkImage(
                                 url = track.artworkUrl,
                                 contentDescription = track.title,
-                                modifier = Modifier.size(46.dp),
-                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxSize(),
+                                shape = QueueArtShape,
                                 iconSize = 18.dp
                             )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = track.title,
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = track.artist,
-                                    color = Color.White.copy(alpha = 0.65f),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                            if (isCurrent) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Color.Black.copy(alpha = 0.42f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    LiveEqualizerBars(
+                                        isPlaying = playback.isPlaying,
+                                        color = Color.White,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
+                        }
+
+                        Spacer(modifier = Modifier.width(12.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = track.title,
+                                color = if (isCurrent) crimson else Color.White,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = track.artist,
+                                color = if (isCurrent) Color.White.copy(alpha = 0.82f) else Color.White.copy(alpha = 0.65f),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        if (isUpcoming) {
                             IconButton(
-                                onClick = { onRemoveItem(actualIndex) }
+                                onClick = { onRemoveItem(index) }
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
@@ -253,21 +292,22 @@ fun QueueOverlay(
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
-                            // Drag-to-reorder handle
+                            // Drag-to-reorder handle clamped strictly to upcoming items
                             Box(
                                 modifier = Modifier
                                     .size(48.dp)
-                                    .pointerInput(actualIndex, playback.queue.size) {
+                                    .pointerInput(index, playback.queue.size, playback.currentIndex) {
                                         detectVerticalDragGestures(
                                             onDragStart = { dragDelta = 0f },
                                             onDragEnd = { dragDelta = 0f },
+                                            onDragCancel = { dragDelta = 0f },
                                             onVerticalDrag = { _, dragAmount ->
                                                 dragDelta += dragAmount
-                                                if (dragDelta > rowHeightPx * 0.7f && actualIndex < playback.queue.lastIndex) {
-                                                    onMoveItem(actualIndex, actualIndex + 1)
+                                                if (dragDelta > rowHeightPx * 0.7f && index < playback.queue.lastIndex) {
+                                                    onMoveItem(index, index + 1)
                                                     dragDelta = 0f
-                                                } else if (dragDelta < -rowHeightPx * 0.7f && actualIndex > playback.currentIndex + 1) {
-                                                    onMoveItem(actualIndex, actualIndex - 1)
+                                                } else if (dragDelta < -rowHeightPx * 0.7f && index > playback.currentIndex + 1) {
+                                                    onMoveItem(index, index - 1)
                                                     dragDelta = 0f
                                                 }
                                             }
@@ -285,70 +325,47 @@ fun QueueOverlay(
                         }
                     }
                 }
-            }
-        } else {
-            if (recentHistory.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "Songs you play appear here.",
-                        color = Color.White.copy(alpha = 0.65f),
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    itemsIndexed(
-                        items = recentHistory,
-                        key = { _, item -> "hist_${item.id}" },
-                        contentType = { _, _ -> "history_item" }
-                    ) { _, entry ->
-                        val track = Track(
-                            id = entry.trackId,
-                            title = entry.title,
-                            artist = entry.artist,
-                            artworkUrl = entry.artworkUrl,
-                            durationMs = entry.durationMs,
-                            streamPageUrl = entry.streamPageUrl
-                        )
+
+                if (playback.isLoadingUpNext) {
+                    item(key = "queue_radio_loading_footer", contentType = "loading_footer") {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { onPlayHistoryTrack(track) }
-                                .padding(vertical = 6.dp, horizontal = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(vertical = 14.dp, horizontal = 8.dp)
+                                .testTag("queue_loading_radio_inline"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            ArtworkImage(
-                                url = entry.artworkUrl,
-                                contentDescription = entry.title,
-                                modifier = Modifier.size(46.dp),
-                                shape = RoundedCornerShape(8.dp),
-                                iconSize = 18.dp
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 1.8.dp,
+                                color = Color.White.copy(alpha = 0.85f)
                             )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = entry.title,
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = entry.artist,
-                                    color = Color.White.copy(alpha = 0.65f),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                            Text(
+                                text = "Building Up Next radio…",
+                                color = Color.White.copy(alpha = 0.72f),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                } else if (playback.currentIndex >= playback.queue.lastIndex) {
+                    item(key = "queue_end_footer", contentType = "end_footer") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = when {
+                                    playback.playbackScope == PlaybackScope.ALBUM -> "End of album."
+                                    playback.playbackScope == PlaybackScope.PLAYLIST -> "End of playlist."
+                                    playback.autoplayEnabled -> "Autoplay will add similar songs shortly."
+                                    else -> "End of queue."
+                                },
+                                color = Color.White.copy(alpha = 0.55f),
+                                style = MaterialTheme.typography.labelMedium
+                            )
                         }
                     }
                 }
@@ -379,14 +396,14 @@ private fun QueueModeToggleChip(
     Surface(
         modifier = modifier
             .height(48.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(QueueRowShape)
             .then(
                 if (enabled) Modifier.clickable(onClick = onClick) else Modifier
             ),
         color = containerColor
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp),
+            modifier = Modifier.padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {

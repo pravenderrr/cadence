@@ -6,8 +6,10 @@ import com.cadence.music.data.local.CadenceDao
 import com.cadence.music.data.local.CandidatePoolEntity
 import com.cadence.music.data.local.PlayHistoryEntity
 import com.cadence.music.data.local.TrackStatsEntity
+import com.cadence.music.data.model.ContentSourceMode
 import com.cadence.music.data.model.TimeOfDayBucket
 import com.cadence.music.data.model.Track
+import com.cadence.music.util.TrackContentFilter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Calendar
@@ -56,7 +58,7 @@ class RecommendationEngine(
         val recentPlays = dao.countPlaysSince(track.id, now - AppConfig.REPEAT_WINDOW_MS)
         val isRepeat = recentPlays >= 1 && !wasEarlySkip
 
-        dao.insertHistory(
+        dao.upsertLatestHistory(
             PlayHistoryEntity(
                 trackId = track.id,
                 title = track.title,
@@ -204,11 +206,36 @@ class RecommendationEngine(
         }
     }
 
+    /**
+     * One-time non-destructive cleanup of stale music video entries from candidate_pool
+     * while leaving play_history, track_stats, playlists, likes, and downloads untouched.
+     */
+    suspend fun pruneVideoCandidatesOnce(): Int = withContext(Dispatchers.IO) {
+        val candidates = dao.getCandidates(AppConfig.MAX_CANDIDATE_POOL)
+        val toRemove = candidates.filter { cand ->
+            !TrackContentFilter.evaluateTrack(
+                title = cand.title,
+                artist = cand.artist,
+                artworkUrl = cand.artworkUrl,
+                durationSec = if (cand.durationMs > 0L) cand.durationMs / 1000L else -1L,
+                mode = ContentSourceMode.OFFICIAL_MUSIC_ONLY,
+                isCacheRead = true
+            ).allowed
+        }.map { it.trackId }
+        if (toRemove.isNotEmpty()) {
+            toRemove.chunked(50).forEach { batch ->
+                dao.deleteCandidatesByIds(batch)
+            }
+        }
+        toRemove.size
+    }
+
     suspend fun rankTracks(
         discoveryFallback: List<Track>,
         applyCooldown: Boolean = true,
         cooldownHours: Int = 3,
-        limit: Int = AppConfig.MAX_QUICK_PICKS
+        limit: Int = AppConfig.MAX_QUICK_PICKS,
+        contentSourceMode: ContentSourceMode = ContentSourceMode.OFFICIAL_MUSIC_ONLY
     ): List<Track> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val bucket = currentBucket().name
@@ -235,7 +262,13 @@ class RecommendationEngine(
             merged.putIfAbsent(disc.id, disc)
         }
 
-        val filtered = merged.values.filter { it.id !in dislikedIds }
+        val modeFiltered = TrackContentFilter.filterTracksWithStats(
+            railName = "rec_rank_pool",
+            tracks = merged.values.toList(),
+            mode = contentSourceMode,
+            isCacheRead = true
+        ).tracks
+        val filtered = modeFiltered.filter { it.id !in dislikedIds }
         val preferred = if (applyCooldown && cooldownMs > 0L) {
             val notCooling = filtered.filter { it.id !in cooldownIds }
             if (notCooling.size >= limit / 2) notCooling else filtered
@@ -256,14 +289,32 @@ class RecommendationEngine(
             .take(limit)
     }
 
-    suspend fun getListenAgain(limit: Int = 12): List<Track> = withContext(Dispatchers.IO) {
+    suspend fun getListenAgain(
+        limit: Int = 12,
+        contentSourceMode: ContentSourceMode = ContentSourceMode.OFFICIAL_MUSIC_ONLY
+    ): List<Track> = withContext(Dispatchers.IO) {
         val since = System.currentTimeMillis() - AppConfig.LISTEN_AGAIN_WINDOW_MS
-        dao.getListenAgainCandidates(since, limit).map { it.toTrack() }
+        val raw = dao.getListenAgainCandidates(since, limit * 2).map { it.toTrack() }
+        TrackContentFilter.filterTracksWithStats(
+            railName = "listen_again",
+            tracks = raw,
+            mode = contentSourceMode,
+            isCacheRead = true
+        ).tracks.take(limit)
     }
 
-    suspend fun getForgottenFavorites(limit: Int = 12): List<Track> = withContext(Dispatchers.IO) {
+    suspend fun getForgottenFavorites(
+        limit: Int = 12,
+        contentSourceMode: ContentSourceMode = ContentSourceMode.OFFICIAL_MUSIC_ONLY
+    ): List<Track> = withContext(Dispatchers.IO) {
         val olderThan = System.currentTimeMillis() - AppConfig.FORGOTTEN_FAVORITE_MIN_AGE_MS
-        dao.getForgottenFavorites(olderThan, limit).map { it.toTrack() }
+        val raw = dao.getForgottenFavorites(olderThan, limit * 2).map { it.toTrack() }
+        TrackContentFilter.filterTracksWithStats(
+            railName = "forgotten_favorites",
+            tracks = raw,
+            mode = contentSourceMode,
+            isCacheRead = true
+        ).tracks.take(limit)
     }
 
     suspend fun pickAutoplayQueue(
@@ -308,7 +359,10 @@ class RecommendationEngine(
      * Picks up to [limit] distinct seed tracks (most recent full/played + favorites)
      * to seed live YouTube Music Radio Mixes on the Home screen.
      */
-    suspend fun getHomeSeedTracks(limit: Int = 3): List<Track> = withContext(Dispatchers.IO) {
+    suspend fun getHomeSeedTracks(
+        limit: Int = 3,
+        contentSourceMode: ContentSourceMode = ContentSourceMode.OFFICIAL_MUSIC_ONLY
+    ): List<Track> = withContext(Dispatchers.IO) {
         val dislikedIds = dao.getDislikedTracks().map { it.trackId }.toSet()
         val recent = dao.getRecentHistory(20)
             .filter { !it.wasSkippedEarly && it.trackId !in dislikedIds }
@@ -323,12 +377,27 @@ class RecommendationEngine(
                     streamPageUrl = it.streamPageUrl
                 )
             }
+            .let {
+                TrackContentFilter.filterTracksWithStats(
+                    railName = "home_seed_recent",
+                    tracks = it,
+                    mode = contentSourceMode,
+                    isCacheRead = true
+                ).tracks
+            }
         val favorites = dao.getFavorites()
             .filter { it.trackId !in dislikedIds }
             .map { it.toTrack() }
+            .let {
+                TrackContentFilter.filterTracksWithStats(
+                    railName = "home_seed_favorites",
+                    tracks = it,
+                    mode = contentSourceMode,
+                    isCacheRead = true
+                ).tracks
+            }
 
         val seeds = mutableListOf<Track>()
-        // Prioritize the most recent vibe, then blend in a favorite for balance
         recent.firstOrNull()?.let { seeds.add(it) }
         favorites.firstOrNull { f -> seeds.none { it.id == f.id } }?.let { seeds.add(it) }
         recent.drop(1).forEach { r ->
@@ -343,13 +412,14 @@ class RecommendationEngine(
     /**
      * Filters live YouTube Music Radio Mix tracks strictly in their original
      * algorithmic order (preserving exact language, mood, and vibe).
-     * Applies only dislike exclusions, queue deduplication, and repeat cooldown.
+     * Applies content-source filtering, dislike exclusions, queue deduplication, and repeat cooldown.
      */
     suspend fun filterLiveMixTracks(
         mixTracks: List<Track>,
         excludeIds: Set<String> = emptySet(),
         cooldownHours: Int = 3,
-        limit: Int = AppConfig.AUTOPLAY_BATCH_SIZE
+        limit: Int = AppConfig.AUTOPLAY_BATCH_SIZE,
+        contentSourceMode: ContentSourceMode = ContentSourceMode.OFFICIAL_MUSIC_ONLY
     ): List<Track> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val dislikedIds = dao.getDislikedTracks().map { it.trackId }.toSet()
@@ -360,7 +430,14 @@ class RecommendationEngine(
             emptySet()
         }
 
-        val allowed = mixTracks
+        val contentClean = TrackContentFilter.filterTracksWithStats(
+            railName = "home_live_mix",
+            tracks = mixTracks,
+            mode = contentSourceMode,
+            enforceAutoplayDurationCap = true
+        ).tracks
+
+        val allowed = contentClean
             .distinctBy { it.id }
             .filter { it.id.isNotBlank() && it.id !in dislikedIds && it.id !in excludeIds }
 

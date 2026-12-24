@@ -15,6 +15,7 @@ import com.cadence.music.data.model.Track
 import com.cadence.music.util.ArtworkKind
 import com.cadence.music.util.ArtworkUrlResolver
 import com.cadence.music.util.MusicContentFilter
+import com.cadence.music.util.TrackContentFilter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -130,8 +131,13 @@ class NewPipeMusicRepository(
                     .map { it.toTrack() }
             }.getOrDefault(emptyList())
 
-            if (musicResults.isNotEmpty()) {
-                MusicContentFilter.filterAndRankTracks(musicResults, mode)
+            if (musicResults.isNotEmpty() || mode == ContentSourceMode.OFFICIAL_MUSIC_ONLY) {
+                TrackContentFilter.filterAndRankTracks(
+                    tracks = musicResults,
+                    mode = mode,
+                    fromMusicSongsEndpoint = true,
+                    railName = if (mode == ContentSourceMode.OFFICIAL_MUSIC_ONLY) "music_songs_search" else null
+                )
             } else {
                 val qh = service.searchQHFactory.fromQuery(
                     "$cleanQuery official audio",
@@ -141,14 +147,14 @@ class NewPipeMusicRepository(
                 val fallback = SearchInfo.getInfo(service, qh).relatedItems
                     .filterIsInstance<StreamInfoItem>()
                     .filter {
-                        MusicContentFilter.isAllowedStreamItem(
+                        TrackContentFilter.evaluateStreamItem(
                             item = it,
                             mode = mode,
                             fromMusicSongsEndpoint = false
-                        )
+                        ).allowed
                     }
                     .map { it.toTrack() }
-                MusicContentFilter.filterAndRankTracks(fallback, mode)
+                TrackContentFilter.filterAndRankTracks(fallback, mode, fromMusicSongsEndpoint = false)
             }
         }
     }
@@ -229,7 +235,7 @@ class NewPipeMusicRepository(
                 items
             }.getOrDefault(emptyList())
 
-            val songs = if (songRes.isNotEmpty()) {
+            val songs = if (songRes.isNotEmpty() || mode == ContentSourceMode.OFFICIAL_MUSIC_ONLY) {
                 songRes
             } else {
                 runCatching {
@@ -243,11 +249,11 @@ class NewPipeMusicRepository(
                     val items = info.relatedItems
                         .filterIsInstance<StreamInfoItem>()
                         .filter {
-                            MusicContentFilter.isAllowedStreamItem(
+                            TrackContentFilter.evaluateStreamItem(
                                 item = it,
                                 mode = mode,
                                 fromMusicSongsEndpoint = false
-                            )
+                            ).allowed
                         }
                         .map { it.toTrack() }
                         .distinctBy { it.id }
@@ -508,7 +514,9 @@ class NewPipeMusicRepository(
                 relatedTracks = related,
                 uploaderUrl = info.uploaderUrl.orEmpty(),
                 artworkUrl = ArtworkUrlResolver.pickBestUrl(info.thumbnails, ArtworkKind.SQUARE)
-                    .ifBlank { track.artworkUrl }
+                    .ifBlank { track.artworkUrl },
+                itag = chosen.itag,
+                totalBytesHint = runCatching { chosen.itagItem?.contentLength ?: -1L }.getOrDefault(-1L)
             )
             streamCache[track.id] = extracted
             extracted
@@ -585,13 +593,28 @@ class NewPipeMusicRepository(
                 )
                 for ((sourceTag, mixUrl) in mixAttempts) {
                     val info = runCatching { PlaylistInfo.getInfo(service, mixUrl) }.getOrNull()
-                    val items = info?.relatedItems
+                    val rawItems = info?.relatedItems
                         ?.filterIsInstance<StreamInfoItem>()
-                        ?.filter { isMusicCandidate(it) }
-                        ?.map { it.toTrack() }
-                        ?.filter { it.id.isNotBlank() && it.id != videoId }
-                        ?.distinctBy { it.id }
                         .orEmpty()
+                    val filtered = rawItems
+                        .filter {
+                            TrackContentFilter.evaluateStreamItem(
+                                item = it,
+                                mode = contentSourceMode,
+                                enforceAutoplayDurationCap = true,
+                                fromMusicSongsEndpoint = false
+                            ).allowed
+                        }
+                        .map { it.toTrack() }
+                        .filter { it.id.isNotBlank() && it.id != videoId }
+                        .distinctBy { it.id }
+                    val items = TrackContentFilter.filterTracksWithStats(
+                        railName = "mix_$sourceTag",
+                        tracks = filtered,
+                        mode = contentSourceMode,
+                        enforceAutoplayDurationCap = true,
+                        fromMusicSongsEndpoint = false
+                    ).tracks
                     if (items.isNotEmpty()) {
                         val nextPage = info?.nextPage
                         mixCursors[videoId] = MixCursor(playlistUrl = mixUrl, nextPage = nextPage)
@@ -758,7 +781,10 @@ class NewPipeMusicRepository(
             }
         }
 
-    suspend fun fetchHomeDiscoveryTracks(countryCode: String = AppConfig.DEFAULT_COUNTRY_CODE): Result<List<Track>> =
+    suspend fun fetchHomeDiscoveryTracks(
+        countryCode: String = AppConfig.DEFAULT_COUNTRY_CODE,
+        mode: ContentSourceMode = contentSourceMode
+    ): Result<List<Track>> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val queries = when (countryCode.uppercase()) {
@@ -778,11 +804,17 @@ class NewPipeMusicRepository(
                 }
                 val collected = mutableListOf<Track>()
                 for (query in queries) {
-                    val res = searchSongs(query).getOrDefault(emptyList())
+                    val res = searchSongs(query, mode = mode).getOrDefault(emptyList())
                     collected.addAll(res.take(10))
                 }
-                if (collected.isEmpty()) throw IOException("Unable to load music discovery feed. Check your connection.")
-                collected.distinctBy { it.id }
+                val filtered = TrackContentFilter.filterTracksWithStats(
+                    railName = "home_discovery_songs",
+                    tracks = collected,
+                    mode = mode,
+                    fromMusicSongsEndpoint = true
+                ).tracks
+                if (filtered.isEmpty()) throw IOException("Unable to load music discovery feed. Check your connection.")
+                filtered.distinctBy { it.id }
             }
         }
 

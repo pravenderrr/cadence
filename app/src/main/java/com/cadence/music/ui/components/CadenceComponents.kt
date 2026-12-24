@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.PauseCircleOutline
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.PushPin
@@ -604,6 +605,12 @@ fun TrackRowItem(
                             color = extras.accent,
                             strokeWidth = 1.5.dp
                         )
+                        DownloadStatus.PAUSED -> Icon(
+                            imageVector = Icons.Rounded.PauseCircleOutline,
+                            contentDescription = "Download paused",
+                            tint = extras.secondaryText,
+                            modifier = Modifier.size(13.dp)
+                        )
                         DownloadStatus.FAILED -> Icon(
                             imageVector = Icons.Rounded.ErrorOutline,
                             contentDescription = "Download failed",
@@ -744,6 +751,19 @@ fun TrackRowItem(
                                 onClick = {
                                     menuExpanded = false
                                     onCancelDownload()
+                                }
+                            )
+                        }
+                        dlStatus == DownloadStatus.PAUSED && onRetryDownload != null -> {
+                            DropdownMenuItem(
+                                text = { Text("Resume Download") },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Download, contentDescription = null, tint = extras.accent)
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onRetryDownload()
                                 }
                             )
                         }

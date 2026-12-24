@@ -49,6 +49,7 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
@@ -92,6 +93,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.cadence.music.data.download.DownloadTrackTelemetry
+import com.cadence.music.data.download.formatDownloadRateAndEta
 import com.cadence.music.data.local.DownloadEntity
 import com.cadence.music.data.local.PlayHistoryEntity
 import com.cadence.music.data.local.PlaylistEntity
@@ -159,12 +162,15 @@ fun LibraryScreen(
     modifier: Modifier = Modifier,
     downloads: List<DownloadEntity> = emptyList(),
     downloadMap: Map<String, DownloadEntity> = emptyMap(),
+    downloadTelemetry: Map<String, DownloadTrackTelemetry> = emptyMap(),
     totalDownloadBytes: Long = 0L,
     isRefreshing: Boolean = false,
     onRefresh: () -> Unit = {},
     onDownloadTrack: (Track) -> Unit = {},
     onCancelDownload: (String) -> Unit = {},
     onRetryDownload: (String) -> Unit = {},
+    onResumeDownload: (String) -> Unit = onRetryDownload,
+    onResumeAllDownloads: () -> Unit = {},
     onDeleteDownload: (String) -> Unit = {},
     onDeleteCollectionDownloads: (String) -> Unit = {},
     onDeleteAllDownloads: () -> Unit = {},
@@ -1664,9 +1670,36 @@ fun LibraryScreen(
                     }
 
                     if (activeOrFailed.isNotEmpty()) {
+                        val hasPaused = activeOrFailed.any { DownloadStatus.fromName(it.status) == DownloadStatus.PAUSED }
                         item(contentType = "section_header") {
                             Spacer(modifier = Modifier.height(10.dp))
-                            SectionHeader(title = "In Progress / Failed")
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                SectionHeader(
+                                    title = if (hasPaused) "In Progress / Paused" else "In Progress / Failed",
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (hasPaused) {
+                                    TextButton(
+                                        onClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onResumeAllDownloads()
+                                        },
+                                        modifier = Modifier.testTag("downloads_resume_all_button")
+                                    ) {
+                                        Text(
+                                            text = "Resume All",
+                                            color = extras.accent,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
                         }
                         itemsIndexed(activeOrFailed, key = { _, d -> "dl_act_${d.trackId}" }, contentType = { _, _ -> "dl_row" }) { _, dl ->
                             val status = DownloadStatus.fromName(dl.status)
@@ -1690,33 +1723,67 @@ fun LibraryScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val telemetry = downloadTelemetry[dl.trackId]
+                                    val liveRate = if (status == DownloadStatus.DOWNLOADING && telemetry != null) {
+                                        formatDownloadRateAndEta(
+                                            downloadedBytes = telemetry.downloadedBytes,
+                                            totalBytes = telemetry.totalBytes,
+                                            speedBytesPerSec = telemetry.speedBytesPerSec,
+                                            etaSeconds = telemetry.etaSeconds
+                                        )
+                                    } else {
+                                        ""
+                                    }
                                     Text(
                                         text = when (status) {
                                             DownloadStatus.QUEUED -> "Queued…"
-                                            DownloadStatus.DOWNLOADING -> "Downloading ${dl.progress}%"
+                                            DownloadStatus.DOWNLOADING -> {
+                                                val pct = telemetry?.progressPercent ?: dl.progress
+                                                if (liveRate.isNotBlank()) "Downloading $pct% · $liveRate" else "Downloading $pct%"
+                                            }
+                                            DownloadStatus.PAUSED -> "Paused · Tap to resume"
                                             DownloadStatus.FAILED -> "Failed · Tap retry"
                                             DownloadStatus.COMPLETED -> "Downloaded"
                                         },
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = if (status == DownloadStatus.FAILED) extras.accent else extras.secondaryText
+                                        color = if (status == DownloadStatus.FAILED) extras.accent else extras.secondaryText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                if (status == DownloadStatus.FAILED) {
-                                    IconButton(onClick = { onRetryDownload(dl.trackId) }) {
-                                        Icon(Icons.Rounded.Refresh, contentDescription = "Retry download", tint = extras.accent)
+                                when (status) {
+                                    DownloadStatus.PAUSED -> {
+                                        IconButton(
+                                            onClick = {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onResumeDownload(dl.trackId)
+                                            },
+                                            modifier = Modifier.testTag("download_resume_${dl.trackId}")
+                                        ) {
+                                            Icon(Icons.Rounded.PlayArrow, contentDescription = "Resume download", tint = extras.accent)
+                                        }
+                                        IconButton(onClick = { onCancelDownload(dl.trackId) }) {
+                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove paused download", tint = extras.secondaryText)
+                                        }
                                     }
-                                    IconButton(onClick = { onDeleteDownload(dl.trackId) }) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove failed download", tint = extras.secondaryText)
+                                    DownloadStatus.FAILED -> {
+                                        IconButton(onClick = { onRetryDownload(dl.trackId) }) {
+                                            Icon(Icons.Rounded.Refresh, contentDescription = "Retry download", tint = extras.accent)
+                                        }
+                                        IconButton(onClick = { onDeleteDownload(dl.trackId) }) {
+                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove failed download", tint = extras.secondaryText)
+                                        }
                                     }
-                                } else {
-                                    CircularProgressIndicator(
-                                        progress = { dl.progress.coerceIn(0, 100) / 100f },
-                                        modifier = Modifier.size(20.dp),
-                                        color = extras.accent,
-                                        strokeWidth = 2.dp
-                                    )
-                                    IconButton(onClick = { onCancelDownload(dl.trackId) }) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Cancel download", tint = extras.secondaryText)
+                                    else -> {
+                                        CircularProgressIndicator(
+                                            progress = { dl.progress.coerceIn(0, 100) / 100f },
+                                            modifier = Modifier.size(20.dp),
+                                            color = extras.accent,
+                                            strokeWidth = 2.dp
+                                        )
+                                        IconButton(onClick = { onCancelDownload(dl.trackId) }) {
+                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Cancel download", tint = extras.secondaryText)
+                                        }
                                     }
                                 }
                             }

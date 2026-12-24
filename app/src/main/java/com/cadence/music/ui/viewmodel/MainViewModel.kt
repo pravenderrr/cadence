@@ -133,6 +133,8 @@ class MainViewModel(
 
     val downloadMigrationState = downloadManager.migrationState
 
+    val activeDownloadTelemetry = downloadManager.activeTelemetry
+
     // Search History
     val recentSearches: StateFlow<List<SearchHistoryEntity>> =
         dao.observeRecentSearches(AppConfig.MAX_SEARCH_HISTORY)
@@ -229,6 +231,12 @@ class MainViewModel(
     val hasMoreSearch: StateFlow<Boolean> = _hasMoreSearch.asStateFlow()
     private val _searchFocusClearTick = MutableStateFlow(0)
     val searchFocusClearTick: StateFlow<Int> = _searchFocusClearTick.asStateFlow()
+    private val _homeReselectTick = MutableStateFlow(0)
+    val homeReselectTick: StateFlow<Int> = _homeReselectTick.asStateFlow()
+    private val _newReselectTick = MutableStateFlow(0)
+    val newReselectTick: StateFlow<Int> = _newReselectTick.asStateFlow()
+    private var lastHandledHomeReselectTick = 0
+    private var lastHandledNewReselectTick = 0
     private val _searchError = MutableStateFlow<String?>(null)
     val searchError: StateFlow<String?> = _searchError.asStateFlow()
     private val _hasSearched = MutableStateFlow(false)
@@ -306,6 +314,7 @@ class MainViewModel(
                 }
         }
         viewModelScope.launch {
+            dao.deduplicateHistory()
             downloadManager.validateDownloadsOnDisk()
         }
         viewModelScope.launch {
@@ -321,7 +330,8 @@ class MainViewModel(
     }
 
     fun selectTab(tab: CadenceTab, resetLibraryRoot: Boolean = true) {
-        val wasAlreadySearch = _activeTab.value == CadenceTab.SEARCH
+        val currentTab = _activeTab.value
+        val hadNestedOverlay = _artistDetail.value != null || _playlistDetail.value != null || _showSettings.value
         // Pop all nested overlays when selecting or reselecting any bottom tab (including Radio)
         closeArtist()
         closePlaylist()
@@ -329,12 +339,39 @@ class MainViewModel(
         if (tab == CadenceTab.LIBRARY && resetLibraryRoot) {
             _libraryFilter.value = LibraryFilter.NONE
         }
-        if (tab == CadenceTab.SEARCH && wasAlreadySearch) {
-            clearSearch()
-            _searchFilter.value = SearchFilter.ALL
-            _searchFocusClearTick.update { it + 1 }
+        // Only trigger scroll-to-top / search reset when tapping an already-active root tab
+        if (!hadNestedOverlay) {
+            when {
+                tab == CadenceTab.HOME && currentTab == CadenceTab.HOME -> {
+                    _homeReselectTick.update { it + 1 }
+                }
+                tab == CadenceTab.NEW && currentTab == CadenceTab.NEW -> {
+                    _newReselectTick.update { it + 1 }
+                }
+                tab == CadenceTab.SEARCH && currentTab == CadenceTab.SEARCH -> {
+                    clearSearch()
+                    _searchFilter.value = SearchFilter.ALL
+                    _searchFocusClearTick.update { it + 1 }
+                }
+            }
         }
         _activeTab.value = tab
+    }
+
+    /**
+     * External consumption guard so tab re-entry inside AnimatedContent never replays
+     * a stale reselect tick and unexpectedly jumps the user back to index 0.
+     */
+    fun shouldConsumeHomeReselect(tick: Int): Boolean {
+        if (tick <= lastHandledHomeReselectTick) return false
+        lastHandledHomeReselectTick = tick
+        return true
+    }
+
+    fun shouldConsumeNewReselect(tick: Int): Boolean {
+        if (tick <= lastHandledNewReselectTick) return false
+        lastHandledNewReselectTick = tick
+        return true
     }
 
     fun openNowPlaying() {
@@ -499,6 +536,16 @@ class MainViewModel(
     fun retryDownload(trackId: String) {
         downloadManager.retryDownload(trackId)
         showToast("Retrying download…")
+    }
+
+    fun resumeDownload(trackId: String) {
+        downloadManager.resumeDownload(trackId)
+        showToast("Resuming download…")
+    }
+
+    fun resumeAllPausedDownloads() {
+        downloadManager.resumeAllPausedDownloads()
+        showToast("Resuming paused downloads…")
     }
 
     fun deleteDownload(trackId: String) {
@@ -668,96 +715,156 @@ class MainViewModel(
         _homeError.value = null
 
         val prefs = prefsManager.preferences.first()
-        musicRepo.contentSourceMode = prefs.contentSourceMode
-            val localHistory = dao.getRecentHistory(20).map { it.toTrack() }.distinctBy { it.id }
-            val listenAgain = recommender.getListenAgain(12)
-            val forgotten = recommender.getForgottenFavorites(12)
-            val initialRanked = recommender.rankTracks(
-                discoveryFallback = rawHomeDiscovery,
-                applyCooldown = prefs.cooldownHours > 0,
+        val mode = prefs.contentSourceMode
+        musicRepo.contentSourceMode = mode
+
+        // One-time stale candidate cache prune strictly after executing in Official Music Only mode
+        if (mode == ContentSourceMode.OFFICIAL_MUSIC_ONLY && !prefs.homeCachePrunedOfficialV1) {
+            val pruned = recommender.pruneVideoCandidatesOnce()
+            if (com.cadence.music.util.TrackContentFilter.debugLoggingEnabled) {
+                android.util.Log.d("TrackContentFilter", "rail=candidate_cache_prune removed=$pruned")
+            }
+            prefsManager.setHomeCachePrunedOfficialV1(true)
+        }
+
+        val localHistory = com.cadence.music.util.TrackContentFilter.filterTracksWithStats(
+            railName = "home_recently_played_initial",
+            tracks = dao.getRecentHistory(24).map { it.toTrack() }.distinctBy { it.id },
+            mode = mode,
+            isCacheRead = true
+        ).tracks.take(20)
+        val listenAgain = recommender.getListenAgain(12, contentSourceMode = mode)
+        val forgotten = recommender.getForgottenFavorites(12, contentSourceMode = mode)
+        val initialRanked = recommender.rankTracks(
+            discoveryFallback = rawHomeDiscovery,
+            applyCooldown = prefs.cooldownHours > 0,
+            cooldownHours = prefs.cooldownHours,
+            limit = AppConfig.MAX_QUICK_PICKS,
+            contentSourceMode = mode
+        )
+        if (initialRanked.isNotEmpty() || localHistory.isNotEmpty()) {
+            _homeFeed.update {
+                it.copy(
+                    recentlyPlayed = localHistory,
+                    listenAgain = listenAgain,
+                    forgottenFavorites = forgotten,
+                    quickPicks = initialRanked.take(AppConfig.MAX_QUICK_PICKS),
+                    topPicks = initialRanked.take(AppConfig.MAX_TOP_PICKS)
+                )
+            }
+        }
+
+        val seeds = recommender.getHomeSeedTracks(3, contentSourceMode = mode)
+        var fetchedFromMusicSongs = false
+        val discoveryResult = if (seeds.isNotEmpty()) {
+            val liveMix = musicRepo.fetchHomeMixFeed(seeds)
+            val tracks = liveMix.getOrDefault(emptyList())
+            if (tracks.isNotEmpty()) {
+                Result.success(tracks)
+            } else {
+                fetchedFromMusicSongs = true
+                musicRepo.fetchHomeDiscoveryTracks(prefs.countryCode, mode = mode)
+            }
+        } else {
+            fetchedFromMusicSongs = true
+            musicRepo.fetchHomeDiscoveryTracks(prefs.countryCode, mode = mode)
+        }
+
+        discoveryResult.onSuccess { rawTracks ->
+            var curated = recommender.filterLiveMixTracks(
+                mixTracks = rawTracks,
                 cooldownHours = prefs.cooldownHours,
-                limit = AppConfig.MAX_QUICK_PICKS
+                limit = AppConfig.MAX_QUICK_PICKS + AppConfig.MAX_TOP_PICKS,
+                contentSourceMode = mode
             )
-            if (initialRanked.isNotEmpty() || localHistory.isNotEmpty()) {
-                _homeFeed.update {
-                    it.copy(
-                        recentlyPlayed = localHistory,
-                        listenAgain = listenAgain,
-                        forgottenFavorites = forgotten,
-                        quickPicks = initialRanked.take(AppConfig.MAX_QUICK_PICKS),
-                        topPicks = initialRanked.take(AppConfig.MAX_TOP_PICKS)
+
+            // Cap MUSIC_SONGS backfill at 1 retry when a rail is sparse (< 3) and did not already come from MUSIC_SONGS
+            if (mode == ContentSourceMode.OFFICIAL_MUSIC_ONLY &&
+                !fetchedFromMusicSongs &&
+                curated.size < AppConfig.MIN_HOME_RAIL_SIZE
+            ) {
+                val backfill = musicRepo.fetchHomeDiscoveryTracks(prefs.countryCode, mode = mode)
+                    .getOrDefault(emptyList())
+                val merged = (curated + backfill).distinctBy { it.id }
+                curated = com.cadence.music.util.TrackContentFilter.filterTracksWithStats(
+                    railName = "home_backfill_music_songs",
+                    tracks = merged,
+                    mode = mode,
+                    fromMusicSongsEndpoint = true
+                ).tracks
+            }
+
+            rawHomeDiscovery = curated
+
+            // Final unified TrackContentFilter sweep across EVERY emitted Home rail
+            val finalTopPicks = com.cadence.music.util.TrackContentFilter.filterTracksWithStats(
+                railName = "home_top_picks",
+                tracks = curated.take(AppConfig.MAX_TOP_PICKS),
+                mode = mode,
+                fromMusicSongsEndpoint = fetchedFromMusicSongs
+            ).tracks
+            val finalQuickPicks = com.cadence.music.util.TrackContentFilter.filterTracksWithStats(
+                railName = "home_quick_picks",
+                tracks = if (curated.size > 4) curated.drop(2).take(AppConfig.MAX_QUICK_PICKS) else curated,
+                mode = mode,
+                fromMusicSongsEndpoint = fetchedFromMusicSongs
+            ).tracks
+            val finalRecent = com.cadence.music.util.TrackContentFilter.filterTracksWithStats(
+                railName = "home_recently_played",
+                tracks = dao.getRecentHistory(24).map { it.toTrack() }.distinctBy { it.id },
+                mode = mode,
+                isCacheRead = true
+            ).tracks.take(20)
+            val finalListenAgain = recommender.getListenAgain(12, contentSourceMode = mode)
+            val finalForgotten = recommender.getForgottenFavorites(12, contentSourceMode = mode)
+
+            val madeForYou = listOfNotNull(
+                finalTopPicks.firstOrNull()?.let {
+                    PlaylistSummary(
+                        id = "mfy_favorites",
+                        title = if (seeds.isNotEmpty()) "Inspired by ${seeds.first().artist}" else "Cadence Heavy Rotation",
+                        subtitle = "Live YouTube Music mix for your vibe",
+                        artworkUrl = it.artworkUrl,
+                        url = "local://heavy_rotation",
+                        trackCount = finalQuickPicks.size
+                    )
+                },
+                curated.getOrNull(3)?.let {
+                    PlaylistSummary(
+                        id = "mfy_discovery",
+                        title = "New Music Mix",
+                        subtitle = "Fresh songs chained from your recent plays",
+                        artworkUrl = it.artworkUrl,
+                        url = "local://new_mix",
+                        trackCount = curated.size
+                    )
+                },
+                finalListenAgain.firstOrNull()?.let {
+                    PlaylistSummary(
+                        id = "mfy_replay",
+                        title = "On Repeat",
+                        subtitle = "Tracks you keep coming back to",
+                        artworkUrl = it.artworkUrl,
+                        url = "local://on_repeat",
+                        trackCount = finalListenAgain.size
                     )
                 }
-            }
+            )
 
-            val seeds = recommender.getHomeSeedTracks(3)
-            val discoveryResult = if (seeds.isNotEmpty()) {
-                val liveMix = musicRepo.fetchHomeMixFeed(seeds)
-                val tracks = liveMix.getOrDefault(emptyList())
-                if (tracks.isNotEmpty()) Result.success(tracks)
-                else musicRepo.fetchHomeDiscoveryTracks(prefs.countryCode)
-            } else {
-                musicRepo.fetchHomeDiscoveryTracks(prefs.countryCode)
-            }
-
-            discoveryResult.onSuccess { tracks ->
-                rawHomeDiscovery = tracks
-                // Preserve live YouTube Music mix order (language & mood vibe), applying only dislike/cooldown guardrails
-                val curated = recommender.filterLiveMixTracks(
-                    mixTracks = tracks,
-                    cooldownHours = prefs.cooldownHours,
-                    limit = AppConfig.MAX_QUICK_PICKS + AppConfig.MAX_TOP_PICKS
-                )
-                val topPicks = curated.take(AppConfig.MAX_TOP_PICKS)
-                val quickPicks = if (curated.size > 4) curated.drop(2).take(AppConfig.MAX_QUICK_PICKS) else curated
-
-                val madeForYou = listOfNotNull(
-                    topPicks.firstOrNull()?.let {
-                        PlaylistSummary(
-                            id = "mfy_favorites",
-                            title = if (seeds.isNotEmpty()) "Inspired by ${seeds.first().artist}" else "Cadence Heavy Rotation",
-                            subtitle = "Live YouTube Music mix for your vibe",
-                            artworkUrl = it.artworkUrl,
-                            url = "local://heavy_rotation",
-                            trackCount = quickPicks.size
-                        )
-                    },
-                    tracks.getOrNull(3)?.let {
-                        PlaylistSummary(
-                            id = "mfy_discovery",
-                            title = "New Music Mix",
-                            subtitle = "Fresh songs chained from your recent plays",
-                            artworkUrl = it.artworkUrl,
-                            url = "local://new_mix",
-                            trackCount = tracks.size
-                        )
-                    },
-                    listenAgain.firstOrNull()?.let {
-                        PlaylistSummary(
-                            id = "mfy_replay",
-                            title = "On Repeat",
-                            subtitle = "Tracks you keep coming back to",
-                            artworkUrl = it.artworkUrl,
-                            url = "local://on_repeat",
-                            trackCount = listenAgain.size
-                        )
-                    }
-                )
-
-                _homeFeed.value = HomeFeed(
-                    topPicks = topPicks,
-                    recentlyPlayed = dao.getRecentHistory(20).map { it.toTrack() }.distinctBy { it.id },
-                    quickPicks = quickPicks,
-                    listenAgain = recommender.getListenAgain(12),
-                    forgottenFavorites = recommender.getForgottenFavorites(12),
-                    madeForYou = madeForYou,
-                    stations = musicRepo.getDefaultRadioStations()
-                )
-                _homeError.value = null
-            }.onFailure { err ->
-                _homeError.value = err.localizedMessage ?: "Offline — showing your saved library."
-            }
-            _isLoadingHome.value = false
+            _homeFeed.value = HomeFeed(
+                topPicks = finalTopPicks,
+                recentlyPlayed = finalRecent,
+                quickPicks = finalQuickPicks,
+                listenAgain = finalListenAgain,
+                forgottenFavorites = finalForgotten,
+                madeForYou = madeForYou,
+                stations = musicRepo.getDefaultRadioStations()
+            )
+            _homeError.value = null
+        }.onFailure { err ->
+            _homeError.value = err.localizedMessage ?: "Offline — showing your saved library."
+        }
+        _isLoadingHome.value = false
     }
 
     fun loadNewFeed() {

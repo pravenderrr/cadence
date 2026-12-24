@@ -1,10 +1,13 @@
 package com.cadence.music.ui.components
 
 import android.os.SystemClock
+import android.util.Log
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,6 +50,7 @@ import com.cadence.music.player.PlaybackProgress
 import com.cadence.music.ui.theme.MotionTokens
 import com.cadence.music.ui.theme.rememberIsAppResumed
 import com.cadence.music.util.AudioFormatHelper
+import com.cadence.music.util.TrackContentFilter
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 
@@ -98,8 +102,16 @@ fun PlaybackScrubber(
             .takeIf { it > 0L }
             ?: fallbackDurationMs.coerceAtLeast(0L)
 
-        var isDragging by remember { mutableStateOf(false) }
+        var isScrubbing by remember { mutableStateOf(false) }
         var dragFraction by remember { mutableFloatStateOf(0f) }
+        var showRemainingTime by remember { mutableStateOf(true) }
+
+        fun safeTargetFromFraction(rawFraction: Float): Long? {
+            if (!rawFraction.isFinite() || effectiveDurationMs <= 0L) return null
+            val frac = rawFraction.coerceIn(0f, 1f)
+            val maxSeekMs = (effectiveDurationMs - 500L).coerceAtLeast(0L)
+            return (frac.toDouble() * effectiveDurationMs.toDouble()).toLong().coerceIn(0L, maxSeekMs)
+        }
 
         // Read strictly inside Canvas draw phase for buttery 60/120Hz progress without relayout.
         val livePositionFraction = remember { mutableFloatStateOf(0f) }
@@ -114,9 +126,9 @@ fun PlaybackScrubber(
             progress.positionMs,
             progress.durationMs,
             progress.positionTimestampMs,
-            isDragging
+            isScrubbing
         ) {
-            if (!isDragging) {
+            if (!isScrubbing) {
                 val frac = if (effectiveDurationMs > 0L) {
                     (progress.positionMs.toFloat() / effectiveDurationMs.toFloat()).coerceIn(0f, 1f)
                 } else 0f
@@ -125,18 +137,18 @@ fun PlaybackScrubber(
             }
         }
 
-        // Lifecycle-safe frame interpolation strictly while playing, ready, not dragging, and RESUMED.
+        // Lifecycle-safe frame interpolation strictly while playing, ready, not scrubbing, and RESUMED.
         LaunchedEffect(
             isPlaying,
             isBuffering,
             isExtracting,
-            isDragging,
+            isScrubbing,
             isResumed,
             effectiveDurationMs,
             progress.positionMs,
             progress.positionTimestampMs
         ) {
-            if (!isPlaying || isBuffering || isExtracting || isDragging || !isResumed || effectiveDurationMs <= 0L) {
+            if (!isPlaying || isBuffering || isExtracting || isScrubbing || !isResumed || effectiveDurationMs <= 0L) {
                 return@LaunchedEffect
             }
             val anchorPosMs = progress.positionMs.coerceAtLeast(0L)
@@ -159,9 +171,9 @@ fun PlaybackScrubber(
 
         // Smooth track expansion & thumb pop while scrubbing (draw-phase only via Animatable).
         val activeDragAnim = remember { Animatable(0f) }
-        LaunchedEffect(isDragging) {
+        LaunchedEffect(isScrubbing) {
             activeDragAnim.animateTo(
-                targetValue = if (isDragging) 1f else 0f,
+                targetValue = if (isScrubbing) 1f else 0f,
                 animationSpec = MotionTokens.AppleSpringSnappy
             )
         }
@@ -176,42 +188,54 @@ fun PlaybackScrubber(
                     .fillMaxWidth()
                     .height(48.dp)
                     .pointerInput(effectiveDurationMs) {
-                        if (effectiveDurationMs <= 0L) return@pointerInput
+                        if (effectiveDurationMs <= 0L || size.width <= 0) return@pointerInput
                         detectTapGestures { offset ->
-                            val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                            val targetMs = (frac * effectiveDurationMs).toLong()
-                            livePositionFraction.floatValue = frac
+                            if (isScrubbing) return@detectTapGestures
+                            val widthF = size.width.toFloat().takeIf { it > 0f } ?: return@detectTapGestures
+                            val frac = (offset.x / widthF).coerceIn(0f, 1f)
+                            val targetMs = safeTargetFromFraction(frac) ?: return@detectTapGestures
+                            livePositionFraction.floatValue = (targetMs.toFloat() / effectiveDurationMs.toFloat()).coerceIn(0f, 1f)
                             displayedSeconds.longValue = targetMs / 1_000L
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (TrackContentFilter.debugLoggingEnabled) {
+                                Log.d("CadenceSeek", "control=scrubber_tap trackId=$trackId targetMs=$targetMs durMs=$effectiveDurationMs")
+                            }
                             onSeek(targetMs)
                         }
                     }
                     .pointerInput(effectiveDurationMs) {
-                        if (effectiveDurationMs <= 0L) return@pointerInput
+                        if (effectiveDurationMs <= 0L || size.width <= 0) return@pointerInput
                         detectHorizontalDragGestures(
                             onDragStart = { offset ->
-                                val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                val widthF = size.width.toFloat().takeIf { it > 0f } ?: return@detectHorizontalDragGestures
+                                val frac = (offset.x / widthF).coerceIn(0f, 1f)
                                 dragFraction = frac
                                 livePositionFraction.floatValue = frac
-                                displayedSeconds.longValue = ((frac * effectiveDurationMs).toLong()) / 1_000L
-                                isDragging = true
+                                safeTargetFromFraction(frac)?.let { displayedSeconds.longValue = it / 1_000L }
+                                isScrubbing = true
                             },
                             onHorizontalDrag = { change, _ ->
                                 change.consume()
-                                val frac = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                val widthF = size.width.toFloat().takeIf { it > 0f } ?: return@detectHorizontalDragGestures
+                                val frac = (change.position.x / widthF).coerceIn(0f, 1f)
                                 dragFraction = frac
                                 livePositionFraction.floatValue = frac
-                                displayedSeconds.longValue = ((frac * effectiveDurationMs).toLong()) / 1_000L
+                                safeTargetFromFraction(frac)?.let { displayedSeconds.longValue = it / 1_000L }
                             },
                             onDragEnd = {
-                                val targetMs = (dragFraction * effectiveDurationMs).toLong()
-                                livePositionFraction.floatValue = dragFraction
-                                displayedSeconds.longValue = targetMs / 1_000L
-                                isDragging = false
-                                onSeek(targetMs)
+                                val targetMs = safeTargetFromFraction(dragFraction)
+                                isScrubbing = false
+                                if (targetMs != null) {
+                                    livePositionFraction.floatValue = (targetMs.toFloat() / effectiveDurationMs.toFloat()).coerceIn(0f, 1f)
+                                    displayedSeconds.longValue = targetMs / 1_000L
+                                    if (TrackContentFilter.debugLoggingEnabled) {
+                                        Log.d("CadenceSeek", "control=scrubber_drag trackId=$trackId targetMs=$targetMs durMs=$effectiveDurationMs")
+                                    }
+                                    onSeek(targetMs)
+                                }
                             },
                             onDragCancel = {
-                                isDragging = false
+                                isScrubbing = false
                             }
                         )
                     }
@@ -229,7 +253,7 @@ fun PlaybackScrubber(
                     val topY = centerY - trackHeight / 2f
                     val radius = CornerRadius(trackHeight / 2f, trackHeight / 2f)
                     val totalW = size.width
-                    val activeFrac = if (isDragging) dragFraction else livePositionFraction.floatValue
+                    val activeFrac = if (isScrubbing) dragFraction else livePositionFraction.floatValue
 
                     // 1. Inactive base track
                     drawRoundRect(
@@ -279,15 +303,28 @@ fun PlaybackScrubber(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                val shownMs = if (isDragging) {
-                    (dragFraction * effectiveDurationMs).toLong()
+                val shownMs = if (isScrubbing) {
+                    safeTargetFromFraction(dragFraction) ?: 0L
                 } else {
                     displayedSeconds.longValue * 1_000L
                 }
                 Text(
                     text = formatTime(shownMs),
                     color = Color.White.copy(alpha = 0.68f),
-                    style = MaterialTheme.typography.labelMedium
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            showRemainingTime = !showRemainingTime
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (TrackContentFilter.debugLoggingEnabled) {
+                                Log.d("CadenceSeek", "control=elapsed_time_label trackId=$trackId action=toggle_display")
+                            }
+                        }
+                        .padding(vertical = 4.dp, horizontal = 2.dp)
+                        .testTag("now_playing_elapsed_time")
                 )
                 if (showQualityBadge && qualityBadge.isNotBlank()) {
                     val badgeText = remember(qualityBadge) {
@@ -320,9 +357,26 @@ fun PlaybackScrubber(
                     }
                 }
                 Text(
-                    text = formatRemaining(shownMs, effectiveDurationMs),
+                    text = if (showRemainingTime) {
+                        formatRemaining(shownMs, effectiveDurationMs)
+                    } else {
+                        formatTime(effectiveDurationMs)
+                    },
                     color = Color.White.copy(alpha = 0.68f),
-                    style = MaterialTheme.typography.labelMedium
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            showRemainingTime = !showRemainingTime
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (TrackContentFilter.debugLoggingEnabled) {
+                                Log.d("CadenceSeek", "control=remaining_time_label trackId=$trackId action=toggle_display")
+                            }
+                        }
+                        .padding(vertical = 4.dp, horizontal = 2.dp)
+                        .testTag("now_playing_remaining_time")
                 )
             }
         }

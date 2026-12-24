@@ -8,7 +8,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.Log
 import androidx.core.content.ContextCompat
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -19,6 +21,7 @@ import androidx.media3.session.SessionToken
 import com.cadence.music.config.AppConfig
 import com.cadence.music.data.local.CadenceDao
 import com.cadence.music.data.local.PreferencesManager
+import com.cadence.music.data.local.ResumePlaybackSnapshot
 import com.cadence.music.data.model.ContentSourceMode
 import com.cadence.music.data.model.LyricsResult
 import com.cadence.music.data.model.PlaybackScope
@@ -32,6 +35,7 @@ import com.cadence.music.util.AudioFormatHelper
 import com.cadence.music.util.LocalAudioStorage
 import com.cadence.music.util.MusicContentFilter
 import com.cadence.music.util.NetworkMonitor
+import com.cadence.music.util.TrackContentFilter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -121,6 +125,12 @@ class PlayerController(
     private var lastKnownPositionMs = 0L
     private var pendingSeekTargetMs: Long? = null
     private var pendingSeekSetAtMs: Long = 0L
+    private var lastSnapshotSavedAtMs: Long = 0L
+    private var lastSnapshotSavedPosMs: Long = -1L
+    @Volatile
+    private var isShuttingDownForTaskRemoval: Boolean = false
+    @Volatile
+    private var isConnectingController: Boolean = false
     @Volatile
     private var isNowPlayingVisible: Boolean = false
     private var currentSourceTag = "manual"
@@ -153,80 +163,11 @@ class PlayerController(
         }
     }
 
-    init {
-        connectToService()
-        observePreferences()
-        observeConnectivity()
-        startProgressTicker()
-
-        playbackActionBridge.registerHandlers(
-            onSkipNext = { skipToNext() },
-            onSkipPrevious = { skipToPrevious() },
-            onToggleFavorite = {
-                _state.value.currentTrack?.let { favoriteToggleCallback?.invoke(it) }
-            }
-        )
-    }
-
-    fun setFavoriteToggleCallback(callback: (Track) -> Unit) {
-        favoriteToggleCallback = callback
-    }
-
-    fun updateCurrentFavoriteState(isFavorite: Boolean) {
-        playbackActionBridge.setCurrentFavorite(isFavorite)
-    }
-
-    private fun observePreferences() {
-        scope.launch {
-            preferencesManager.preferences.collect { prefs ->
-                crossfadeSeconds = prefs.crossfadeSeconds
-                musicRepository.contentSourceMode = prefs.contentSourceMode
-                _state.update { it.copy(autoplayEnabled = prefs.autoplayEnabled) }
-            }
-        }
-    }
-
-    private fun observeConnectivity() {
-        scope.launch {
-            networkMonitor.isOnline.collect { online ->
-                _state.update { it.copy(isOnline = online) }
-            }
-        }
-        scope.launch {
-            networkMonitor.networkChanges.collect {
-                // Auto-recover stalled/failed live streams when switching Wi-Fi <-> cellular or reconnecting.
-                val s = _state.value
-                val track = s.currentTrack
-                if (track != null && !s.isPlayingOffline && s.errorMessage != null && networkMonitor.isOnline.value) {
-                    reExtractAttempts = 0
-                    playTrackInternal(track, forceRefresh = true, startPositionMs = lastKnownPositionMs)
-                }
-            }
-        }
-    }
-
-    private fun connectToService() {
-        val sessionToken = SessionToken(
-            context,
-            ComponentName(context, CadencePlaybackService::class.java)
-        )
-        val future = MediaController.Builder(context, sessionToken).buildAsync()
-        future.addListener(
-            {
-                runCatching { future.get() }.onSuccess { controller ->
-                    mediaController = controller
-                    controller.addListener(playerListener)
-                    syncFromPlayer(controller)
-                }
-            },
-            ContextCompat.getMainExecutor(context)
-        )
-    }
-
     private val playerListener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (isShuttingDownForTaskRemoval || mediaItem == null) return
             val activeTrack = _state.value.currentTrack ?: return
-            if (mediaItem?.mediaId == activeTrack.id) {
+            if (mediaItem.mediaId == activeTrack.id) {
                 val nowElapsed = SystemClock.elapsedRealtime()
                 val controller = mediaController
                 val dur = controller?.duration?.takeIf { it > 0L } ?: activeTrack.durationMs.coerceAtLeast(0L)
@@ -244,10 +185,12 @@ class PlayerController(
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isShuttingDownForTaskRemoval) return
             if (isPlaying) {
                 lastTickTimeMs = System.currentTimeMillis()
             } else {
                 flushAccumulatedTime()
+                persistResumeSnapshotAsync(force = true)
             }
             _state.update {
                 it.copy(
@@ -259,6 +202,7 @@ class PlayerController(
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (isShuttingDownForTaskRemoval) return
             val buffering = playbackState == Player.STATE_BUFFERING
             _state.update { it.copy(isBuffering = buffering) }
             if (playbackState == Player.STATE_READY) {
@@ -300,16 +244,27 @@ class PlayerController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            if (isShuttingDownForTaskRemoval) return
             val cause = error.cause
             val httpCode = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
             val isExpiredUrl = httpCode == 403 || httpCode == 410 ||
                 error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
 
             val track = _state.value.currentTrack
-            val resumePos = mediaController
-                ?.takeIf { it.currentMediaItem?.mediaId == track?.id }
-                ?.currentPosition
+            // Prefer pendingSeekTargetMs on seek-triggered errors so recovery resumes the SAME track at the requested position.
+            val resumePos = pendingSeekTargetMs
+                ?: mediaController
+                    ?.takeIf { it.currentMediaItem?.mediaId == track?.id }
+                    ?.currentPosition
+                    ?.takeIf { it >= 0L && it != C.TIME_UNSET }
                 ?: lastKnownPositionMs
+
+            if (TrackContentFilter.debugLoggingEnabled) {
+                Log.d(
+                    "CadenceSeek",
+                    "error trackId=${track?.id} http=$httpCode code=${error.errorCode} resumePos=$resumePos shuffle=${_state.value.shuffleEnabled}"
+                )
+            }
 
             if (isExpiredUrl && track != null && !_state.value.isPlayingOffline &&
                 reExtractAttempts < AppConfig.MAX_RETRY_REEXTRACTIONS
@@ -337,6 +292,269 @@ class PlayerController(
             }
         }
     }
+
+    private val controllerListener = object : MediaController.Listener {
+        override fun onDisconnected(controller: MediaController) {
+            if (mediaController === controller) {
+                runCatching { controller.removeListener(playerListener) }
+                mediaController = null
+            }
+            progressJob?.cancel()
+            progressJob = null
+            flushAccumulatedTime()
+            _state.update {
+                it.copy(isPlaying = false, isBuffering = false, isExtracting = false)
+            }
+        }
+    }
+
+    init {
+        restoreResumeSnapshotIfEmpty()
+        connectToService()
+        observePreferences()
+        observeConnectivity()
+        startProgressTicker()
+
+        playbackActionBridge.registerHandlers(
+            onSkipNext = { skipToNext() },
+            onSkipPrevious = { skipToPrevious() },
+            onToggleFavorite = {
+                _state.value.currentTrack?.let { favoriteToggleCallback?.invoke(it) }
+            },
+            onTaskRemoved = { capturedPosMs, capturedDurMs, _ ->
+                handleTaskRemovedPrepare(capturedPosMs, capturedDurMs)
+            },
+            onTaskRemovedFlush = { capturedPosMs, capturedDurMs ->
+                flushTaskRemovedSnapshotAndSession(capturedPosMs, capturedDurMs)
+            }
+        )
+    }
+
+    fun onAppResumed() {
+        isShuttingDownForTaskRemoval = false
+        if (mediaController == null && !isConnectingController) {
+            connectToService()
+        }
+        if (progressJob?.isActive != true) {
+            startProgressTicker()
+        }
+    }
+
+    private fun restoreResumeSnapshotIfEmpty() {
+        scope.launch {
+            if (_state.value.currentTrack != null) return@launch
+            val snap = preferencesManager.readResumePlaybackSnapshot() ?: return@launch
+            if (_state.value.currentTrack != null) return@launch
+            val dur = snap.durationMs.coerceAtLeast(snap.track.durationMs).coerceAtLeast(0L)
+            val maxResumePos = if (dur > 500L) dur - 500L else dur
+            val pos = snap.positionMs.coerceIn(0L, maxResumePos)
+            lastKnownPositionMs = pos
+            currentSourceTag = snap.sourceTag.ifBlank { "manual" }
+            _state.update {
+                it.copy(
+                    currentTrack = snap.track,
+                    queue = listOf(snap.track),
+                    currentIndex = 0,
+                    isPlaying = false,
+                    isBuffering = false,
+                    isExtracting = false,
+                    isPlayingOffline = snap.isPlayingOffline,
+                    positionMs = pos,
+                    durationMs = dur,
+                    qualityBadge = snap.qualityBadge,
+                    errorMessage = null
+                )
+            }
+            _playbackProgress.value = PlaybackProgress(
+                trackId = snap.track.id,
+                positionMs = pos,
+                bufferedPositionMs = 0L,
+                durationMs = dur,
+                positionTimestampMs = SystemClock.elapsedRealtime()
+            )
+            syncFavoriteStatusFor(snap.track)
+        }
+    }
+
+    private fun handleTaskRemovedPrepare(capturedPosMs: Long, capturedDurMs: Long) {
+        isShuttingDownForTaskRemoval = true
+        progressJob?.cancel()
+        progressJob = null
+        fadeJob?.cancel()
+        fadeJob = null
+        extractJob?.cancel()
+        extractJob = null
+        autoplayJob?.cancel()
+        radioFetchJob?.cancel()
+        mixSeedJob?.cancel()
+        sleepTimerJob?.cancel()
+        queuePreloader.cancelAll()
+
+        // Detach listener BEFORE service calls pause/stop/clearMediaItems so null/0L cannot overwrite state.
+        mediaController?.removeListener(playerListener)
+        mediaController?.release()
+        mediaController = null
+
+        val activeTrack = _state.value.currentTrack
+        val effectiveDur = capturedDurMs
+            .takeIf { it > 0L }
+            ?: _playbackProgress.value.durationMs.takeIf { it > 0L }
+            ?: _state.value.durationMs.coerceAtLeast(0L)
+        val safePos = if (capturedPosMs > 0L) capturedPosMs else lastKnownPositionMs
+        val clampedPos = if (effectiveDur > 500L) safePos.coerceIn(0L, effectiveDur - 500L) else safePos.coerceAtLeast(0L)
+        lastKnownPositionMs = clampedPos
+
+        flushAccumulatedTime()
+        _state.update {
+            it.copy(
+                isPlaying = false,
+                isBuffering = false,
+                isExtracting = false,
+                positionMs = clampedPos,
+                durationMs = effectiveDur
+            )
+        }
+        if (activeTrack != null) {
+            _playbackProgress.value = PlaybackProgress(
+                trackId = activeTrack.id,
+                positionMs = clampedPos,
+                bufferedPositionMs = 0L,
+                durationMs = effectiveDur,
+                positionTimestampMs = SystemClock.elapsedRealtime()
+            )
+        }
+    }
+
+    private suspend fun flushTaskRemovedSnapshotAndSession(capturedPosMs: Long, capturedDurMs: Long) {
+        val track = _state.value.currentTrack ?: return
+        val effectiveDur = capturedDurMs
+            .takeIf { it > 0L }
+            ?: _state.value.durationMs.takeIf { it > 0L }
+            ?: track.durationMs.coerceAtLeast(0L)
+        val safePos = if (capturedPosMs > 0L) capturedPosMs else lastKnownPositionMs
+        val clampedPos = if (effectiveDur > 500L) safePos.coerceIn(0L, effectiveDur - 500L) else safePos.coerceAtLeast(0L)
+        val listened = accumulatedListenMs
+        accumulatedListenMs = 0L
+
+        runCatching {
+            preferencesManager.saveResumePlaybackSnapshot(
+                ResumePlaybackSnapshot(
+                    track = track,
+                    positionMs = clampedPos,
+                    durationMs = effectiveDur,
+                    isPlayingOffline = _state.value.isPlayingOffline,
+                    qualityBadge = _state.value.qualityBadge,
+                    sourceTag = currentSourceTag,
+                    savedAtMs = System.currentTimeMillis()
+                )
+            )
+        }
+        runCatching {
+            recommendationEngine.recordPlaybackSession(track, listened, currentSourceTag)
+        }
+    }
+
+    private fun persistResumeSnapshotAsync(force: Boolean = false, overridePosMs: Long? = null) {
+        if (isShuttingDownForTaskRemoval && !force) return
+        val s = _state.value
+        val track = s.currentTrack ?: return
+        val now = SystemClock.elapsedRealtime()
+        val effectiveDur = _playbackProgress.value.durationMs
+            .takeIf { it > 0L }
+            ?: s.durationMs.takeIf { it > 0L }
+            ?: track.durationMs.coerceAtLeast(0L)
+        val rawPos = overridePosMs ?: lastKnownPositionMs
+        val clampedPos = if (effectiveDur > 500L) rawPos.coerceIn(0L, effectiveDur - 500L) else rawPos.coerceAtLeast(0L)
+
+        if (!force && now - lastSnapshotSavedAtMs < 4_000L && abs(clampedPos - lastSnapshotSavedPosMs) < 3_000L) {
+            return
+        }
+        lastSnapshotSavedAtMs = now
+        lastSnapshotSavedPosMs = clampedPos
+        scope.launch {
+            runCatching {
+                preferencesManager.saveResumePlaybackSnapshot(
+                    ResumePlaybackSnapshot(
+                        track = track,
+                        positionMs = clampedPos,
+                        durationMs = effectiveDur,
+                        isPlayingOffline = s.isPlayingOffline,
+                        qualityBadge = s.qualityBadge,
+                        sourceTag = currentSourceTag,
+                        savedAtMs = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+    }
+
+    fun setFavoriteToggleCallback(callback: (Track) -> Unit) {
+        favoriteToggleCallback = callback
+    }
+
+    fun updateCurrentFavoriteState(isFavorite: Boolean) {
+        playbackActionBridge.setCurrentFavorite(isFavorite)
+    }
+
+    private fun observePreferences() {
+        scope.launch {
+            preferencesManager.preferences.collect { prefs ->
+                crossfadeSeconds = prefs.crossfadeSeconds
+                musicRepository.contentSourceMode = prefs.contentSourceMode
+                _state.update { it.copy(autoplayEnabled = prefs.autoplayEnabled) }
+            }
+        }
+    }
+
+    private fun observeConnectivity() {
+        scope.launch {
+            networkMonitor.isOnline.collect { online ->
+                _state.update { it.copy(isOnline = online) }
+            }
+        }
+        scope.launch {
+            networkMonitor.networkChanges.collect {
+                // Auto-recover stalled/failed live streams when switching Wi-Fi <-> cellular or reconnecting.
+                val s = _state.value
+                val track = s.currentTrack
+                if (track != null && !s.isPlayingOffline && s.errorMessage != null && networkMonitor.isOnline.value) {
+                    reExtractAttempts = 0
+                    playTrackInternal(track, forceRefresh = true, startPositionMs = lastKnownPositionMs)
+                }
+            }
+        }
+    }
+
+    private fun connectToService() {
+        if (isConnectingController) return
+        isConnectingController = true
+        val sessionToken = SessionToken(
+            context,
+            ComponentName(context, CadencePlaybackService::class.java)
+        )
+        val future = MediaController.Builder(context, sessionToken)
+            .setListener(controllerListener)
+            .buildAsync()
+        future.addListener(
+            {
+                isConnectingController = false
+                runCatching { future.get() }.onSuccess { controller ->
+                    if (isShuttingDownForTaskRemoval) {
+                        runCatching { controller.release() }
+                        return@onSuccess
+                    }
+                    mediaController?.removeListener(playerListener)
+                    mediaController?.release()
+                    mediaController = controller
+                    controller.addListener(playerListener)
+                    syncFromPlayer(controller)
+                }
+            },
+            ContextCompat.getMainExecutor(context)
+        )
+    }
+
+
 
     private fun syncFromPlayer(controller: Player) {
         val activeTrack = _state.value.currentTrack
@@ -432,6 +650,7 @@ class PlayerController(
                             accumulatedListenMs += delta
                         }
                         lastTickTimeMs = now
+                        persistResumeSnapshotAsync(force = false)
                     }
                     pushGuardedProgressSnapshot()
                 }
@@ -939,6 +1158,18 @@ class PlayerController(
     }
 
     private fun handleTrackEnded() {
+        if (isShuttingDownForTaskRemoval) return
+        // Ignore spurious STATE_ENDED fired immediately after a seek tap before ExoPlayer settles.
+        val pendingSeek = pendingSeekTargetMs
+        val dur = _playbackProgress.value.durationMs.takeIf { it > 0L } ?: _state.value.durationMs
+        if (pendingSeek != null && SystemClock.elapsedRealtime() - pendingSeekSetAtMs < 1_500L &&
+            dur > 2_000L && pendingSeek < dur - 1_200L
+        ) {
+            if (TrackContentFilter.debugLoggingEnabled) {
+                Log.d("CadenceSeek", "ignored spurious STATE_ENDED after seek=$pendingSeek dur=$dur")
+            }
+            return
+        }
         if (endOfTrackSleepArmed) {
             endOfTrackSleepArmed = false
             cancelSleepTimer()
@@ -1138,20 +1369,38 @@ class PlayerController(
     }
 
     fun togglePlayPause() {
-        val controller = mediaController
+        isShuttingDownForTaskRemoval = false
         val track = _state.value.currentTrack ?: return
-        if (controller == null) return
+        val controller = mediaController
+
+        if (controller == null) {
+            // Reconnect after Recents teardown and re-extract/resume at saved position.
+            connectToService()
+            if (progressJob?.isActive != true) startProgressTicker()
+            playTrackInternal(
+                track = track,
+                forceRefresh = true,
+                startPositionMs = lastKnownPositionMs.coerceAtLeast(0L)
+            )
+            return
+        }
 
         if (_state.value.errorMessage != null) {
-            playTrackInternal(track, forceRefresh = true, startPositionMs = lastKnownPositionMs)
+            playTrackInternal(track, forceRefresh = true, startPositionMs = lastKnownPositionMs.coerceAtLeast(0L))
             return
         }
 
         if (controller.isPlaying) {
             controller.pause()
+            persistResumeSnapshotAsync(force = true)
         } else {
-            if (controller.mediaItemCount == 0) {
-                playTrackInternal(track, forceRefresh = false, startPositionMs = lastKnownPositionMs)
+            if (controller.mediaItemCount == 0 || controller.currentMediaItem?.mediaId != track.id) {
+                // Force refresh so any expired YouTube audio URL re-extracts cleanly and resumes at lastKnownPositionMs.
+                playTrackInternal(
+                    track = track,
+                    forceRefresh = true,
+                    startPositionMs = lastKnownPositionMs.coerceAtLeast(0L)
+                )
             } else {
                 controller.play()
             }
@@ -1159,25 +1408,44 @@ class PlayerController(
     }
 
     fun seekTo(positionMs: Long) {
-        val activeTrack = _state.value.currentTrack
-        val maxDur = _playbackProgress.value.durationMs
-            .takeIf { it > 0L }
-            ?: _state.value.durationMs.coerceAtLeast(1L)
-        val safePos = positionMs.coerceIn(0L, maxDur)
+        val activeTrack = _state.value.currentTrack ?: return
+        val rawDur = _playbackProgress.value.durationMs
+            .takeIf { it > 0L && it != C.TIME_UNSET }
+            ?: _state.value.durationMs.takeIf { it > 0L && it != C.TIME_UNSET }
+            ?: activeTrack.durationMs.takeIf { it > 0L && it != C.TIME_UNSET }
+            ?: return
+        // Clamp 500ms shy of EOF so seeking near the end never instantly triggers STATE_ENDED -> random shuffled next track.
+        val maxSeekableMs = (rawDur - 500L).coerceAtLeast(0L)
+        val safePos = positionMs.coerceIn(0L, maxSeekableMs)
         val nowElapsed = SystemClock.elapsedRealtime()
+        val stateBefore = _state.value.isPlaying
         pendingSeekTargetMs = safePos
         pendingSeekSetAtMs = nowElapsed
         lastKnownPositionMs = safePos
+
         // Optimistic update so the scrubber thumb never jumps backward while ExoPlayer seeks/buffers.
         _playbackProgress.update { cur ->
             cur.copy(
-                trackId = activeTrack?.id ?: cur.trackId,
+                trackId = activeTrack.id,
                 positionMs = safePos,
-                durationMs = maxDur,
+                durationMs = rawDur,
                 positionTimestampMs = nowElapsed
             )
         }
-        mediaController?.seekTo(safePos)
+        persistResumeSnapshotAsync(force = true, overridePosMs = safePos)
+
+        val controller = mediaController
+        val errorIfAny = if (controller != null && controller.currentMediaItem?.mediaId == activeTrack.id) {
+            runCatching { controller.seekTo(safePos) }.exceptionOrNull()?.message
+        } else {
+            "controller_unprepared"
+        }
+        if (TrackContentFilter.debugLoggingEnabled) {
+            Log.d(
+                "CadenceSeek",
+                "control=seekTo trackId=${activeTrack.id} rawTargetMs=$positionMs clampedTargetMs=$safePos durationMs=$rawDur shuffleEnabled=${_state.value.shuffleEnabled} stateBefore=$stateBefore errorIfAny=${errorIfAny ?: "none"}"
+            )
+        }
     }
 
     fun skipToNext() {

@@ -20,7 +20,9 @@ import com.cadence.music.player.PlaybackActionBridge
 import com.cadence.music.player.PlayerController
 import com.cadence.music.player.QueuePreloader
 import com.cadence.music.player.StreamCacheProvider
+import android.content.pm.ApplicationInfo
 import com.cadence.music.util.NetworkMonitor
+import com.cadence.music.util.TrackContentFilter
 import okio.Path.Companion.toOkioPath
 
 /**
@@ -66,6 +68,8 @@ class AppContainer(context: Context) {
 
     val playbackActionBridge: PlaybackActionBridge by lazy { PlaybackActionBridge() }
 
+    val downloadHttpClient by lazy { OkHttpDownloader.createDownloadClient() }
+
     val downloadManager: OfflineDownloadManager by lazy {
         OfflineDownloadManager(
             context = appContext,
@@ -74,7 +78,8 @@ class AppContainer(context: Context) {
             lyricsRepository = lyricsRepository,
             okHttpClient = okHttpDownloader.okHttpClient,
             preferencesManager = preferencesManager,
-            networkMonitor = networkMonitor
+            networkMonitor = networkMonitor,
+            downloadHttpClient = downloadHttpClient
         )
     }
 
@@ -108,6 +113,8 @@ class CadenceApp : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
+        TrackContentFilter.debugLoggingEnabled =
+            (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         container = AppContainer(this)
     }
 

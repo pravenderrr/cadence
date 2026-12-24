@@ -127,7 +127,9 @@ data class ExtractedStream(
     val extractedAtMs: Long,
     val relatedTracks: List<Track> = emptyList(),
     val uploaderUrl: String = "",
-    val artworkUrl: String = ""
+    val artworkUrl: String = "",
+    val itag: Int = -1,
+    val totalBytesHint: Long = -1L
 ) {
     val qualityBadge: String
         get() = AudioFormatHelper.formatQualityBadge(codecLabel, bitrateKbps, mimeType)
@@ -152,6 +154,7 @@ enum class AudioQualityPreset(
 enum class DownloadStatus {
     QUEUED,
     DOWNLOADING,
+    PAUSED,
     COMPLETED,
     FAILED;
 

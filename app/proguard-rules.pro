@@ -38,3 +38,6 @@
 # Android Palette & Coroutines
 -keep class androidx.palette.** { *; }
 -dontwarn kotlinx.coroutines.**
+
+# Persisted string enums stored in Room & DataStore (e.g., DownloadStatus, AudioQualityPreset)
+-keep enum com.cadence.music.data.model.** { *; }

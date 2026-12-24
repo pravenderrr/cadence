@@ -1,6 +1,13 @@
 package com.cadence.music.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -8,14 +15,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -27,6 +40,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.NorthWest
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
@@ -39,6 +53,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
@@ -48,6 +63,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,8 +71,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import kotlinx.coroutines.launch
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -123,12 +142,15 @@ fun SearchScreen(
     clearFocusTick: Int = 0,
     isPlaying: Boolean = true,
     contentSourceMode: com.cadence.music.data.model.ContentSourceMode = com.cadence.music.data.model.ContentSourceMode.OFFICIAL_MUSIC_ONLY,
-    onPlaySingleTrack: (Track, String) -> Unit = { t, src -> onPlayTracks(listOf(t), 0, src) }
+    onPlaySingleTrack: (Track, String) -> Unit = { t, src -> onPlayTracks(listOf(t), 0, src) },
+    listState: LazyListState = rememberLazyListState(),
+    scrollToTopBottomPadding: Dp = bottomContentPadding
 ) {
     val extras = LocalCadenceColors.current
     val focusManager = LocalFocusManager.current
+    val haptic = LocalHapticFeedback.current
+    val coroutineScope = rememberCoroutineScope()
     val ptrState = rememberPullToRefreshState()
-    val listState = rememberLazyListState()
     val collapseFraction by remember {
         derivedStateOf {
             when {
@@ -137,11 +159,26 @@ fun SearchScreen(
             }
         }
     }
+    val isEmptyResultsState = hasSearched && !isSearching && results.isEmpty && errorMessage == null
+    // Monotonic threshold: avoids flicker at firstVisibleItemIndex == 1, offset == 0
+    val showScrollToTop by remember(isSearching, isEmptyResultsState) {
+        derivedStateOf {
+            !isSearching && !isEmptyResultsState &&
+                (listState.firstVisibleItemIndex >= 1 || listState.firstVisibleItemScrollOffset > 500)
+        }
+    }
     val visibleFilters = remember(contentSourceMode) {
         if (contentSourceMode == com.cadence.music.data.model.ContentSourceMode.MUSIC_AND_VIDEOS) {
             SearchFilter.entries
         } else {
             SearchFilter.entries.filter { it != SearchFilter.VIDEOS }
+        }
+    }
+
+    // Fresh submitted search starts cleanly at top
+    LaunchedEffect(isSearching) {
+        if (isSearching && (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0)) {
+            listState.scrollToItem(0)
         }
     }
 
@@ -459,7 +496,10 @@ fun SearchScreen(
                         val selected = f == filter
                         FilterChip(
                             selected = selected,
-                            onClick = { onSelectFilter(f) },
+                            onClick = {
+                                onSelectFilter(f)
+                                coroutineScope.launch { listState.scrollToItem(0) }
+                            },
                             label = { Text(f.label, fontWeight = FontWeight.SemiBold) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = extras.accent,
@@ -667,6 +707,52 @@ fun SearchScreen(
         collapseFraction = { collapseFraction },
         modifier = Modifier.align(Alignment.TopCenter)
     )
+
+    // Sleek frosted-glass scroll-to-top button clearing bottom nav, Mini-Player & IME
+    AnimatedVisibility(
+        visible = showScrollToTop,
+        enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.85f, animationSpec = tween(180)),
+        exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.85f, animationSpec = tween(150)),
+        modifier = Modifier
+            .align(Alignment.BottomEnd)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.End))
+            .padding(end = 16.dp, bottom = scrollToTopBottomPadding)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .clickable {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    coroutineScope.launch {
+                        if (listState.firstVisibleItemIndex > 25) {
+                            listState.scrollToItem(15)
+                        }
+                        listState.animateScrollToItem(0)
+                    }
+                }
+                .testTag("search_scroll_to_top_button"),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                modifier = Modifier
+                    .size(44.dp)
+                    .border(0.75.dp, extras.hairline, CircleShape),
+                shape = CircleShape,
+                color = if (extras.isDark) Color(0xD91A1A1E) else Color(0xE8FFFFFF),
+                shadowElevation = 6.dp
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowUp,
+                        contentDescription = "Scroll to top",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+        }
+    }
     }
     }
 }

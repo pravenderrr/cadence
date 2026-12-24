@@ -1,8 +1,10 @@
 package com.cadence.music.data.network
 
 import com.cadence.music.config.AppConfig
+import okhttp3.ConnectionPool
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -165,6 +167,33 @@ class OkHttpDownloader private constructor(
                 .build()
 
             return OkHttpDownloader(client)
+        }
+
+        /**
+         * Dedicated media-download client tuned for parallel byte-range transfers:
+         * larger ConnectionPool and per-host concurrency (12 vs OkHttp default 5),
+         * generous read timeout, no injected mismatched headers/cookies.
+         */
+        fun createDownloadClient(): OkHttpClient {
+            val dispatcher = Dispatcher().apply {
+                maxRequests = AppConfig.DOWNLOAD_MAX_REQUESTS
+                maxRequestsPerHost = AppConfig.DOWNLOAD_MAX_REQUESTS_PER_HOST
+            }
+            val pool = ConnectionPool(
+                AppConfig.DOWNLOAD_POOL_MAX_IDLE,
+                AppConfig.DOWNLOAD_POOL_KEEP_ALIVE_MINUTES,
+                TimeUnit.MINUTES
+            )
+            return OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectionPool(pool)
+                .connectTimeout(AppConfig.HTTP_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .readTimeout(AppConfig.DOWNLOAD_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .writeTimeout(AppConfig.HTTP_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .retryOnConnectionFailure(true)
+                .build()
         }
     }
 }

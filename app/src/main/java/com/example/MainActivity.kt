@@ -32,11 +32,13 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.GridView
@@ -122,6 +124,11 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        (application as CadenceApp).container.playerController.onAppResumed()
+    }
 }
 
 @Composable
@@ -189,6 +196,8 @@ private fun CadenceRoot(viewModel: MainViewModel) {
     val isLoadingMoreSearch by viewModel.isLoadingMoreSearch.collectAsStateWithLifecycle()
     val hasMoreSearch by viewModel.hasMoreSearch.collectAsStateWithLifecycle()
     val searchFocusClearTick by viewModel.searchFocusClearTick.collectAsStateWithLifecycle()
+    val homeReselectTick by viewModel.homeReselectTick.collectAsStateWithLifecycle()
+    val newReselectTick by viewModel.newReselectTick.collectAsStateWithLifecycle()
     val hasSearched by viewModel.hasSearched.collectAsStateWithLifecycle()
     val searchError by viewModel.searchError.collectAsStateWithLifecycle()
 
@@ -203,6 +212,7 @@ private fun CadenceRoot(viewModel: MainViewModel) {
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val downloads by viewModel.downloads.collectAsStateWithLifecycle()
     val downloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
+    val downloadTelemetry by viewModel.activeDownloadTelemetry.collectAsStateWithLifecycle()
     val totalDownloadBytes by viewModel.totalDownloadBytes.collectAsStateWithLifecycle()
     val downloadMigrationState by viewModel.downloadMigrationState.collectAsStateWithLifecycle()
     val recentSearches by viewModel.recentSearches.collectAsStateWithLifecycle()
@@ -239,9 +249,18 @@ private fun CadenceRoot(viewModel: MainViewModel) {
         }
     }
 
+    // Hoisted above AnimatedContent so switching tabs preserves scroll position
+    val homeListState = rememberLazyListState()
+    val newListState = rememberLazyListState()
+    val searchListState = rememberLazyListState()
+
     val navBarBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val bottomContentPadding = navBarBottomPadding + 62.dp +
-        (if (playback.currentTrack != null) 74.dp else 0.dp) + 32.dp
+    val chromeBottomPadding = navBarBottomPadding + 62.dp +
+        (if (playback.currentTrack != null) 74.dp else 0.dp)
+    val imeBottomPadding = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
+    // Root shell uses adjustResize + edge-to-edge without consuming WindowInsets.ime
+    val searchScrollTopBottomPadding = maxOf(chromeBottomPadding, imeBottomPadding) + 14.dp
+    val bottomContentPadding = chromeBottomPadding + 32.dp
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -304,7 +323,10 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     isPlaying = playback.isPlaying,
                     onPlaySingleTrack = { track, src ->
                         viewModel.playerController.playSingleTrack(track, src)
-                    }
+                    },
+                    listState = homeListState,
+                    reselectTick = homeReselectTick,
+                    onConsumeReselectTick = viewModel::shouldConsumeHomeReselect
                 )
 
                 CadenceTab.NEW -> NewScreen(
@@ -335,7 +357,10 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     isPlaying = playback.isPlaying,
                     onPlaySingleTrack = { track, src ->
                         viewModel.playerController.playSingleTrack(track, src)
-                    }
+                    },
+                    listState = newListState,
+                    reselectTick = newReselectTick,
+                    onConsumeReselectTick = viewModel::shouldConsumeNewReselect
                 )
 
                 CadenceTab.RADIO -> RadioScreen(
@@ -385,12 +410,15 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     onOpenArtistByName = { name -> viewModel.openArtist(name) },
                     downloads = downloads,
                     downloadMap = downloadMap,
+                    downloadTelemetry = downloadTelemetry,
                     totalDownloadBytes = totalDownloadBytes,
                     isRefreshing = isRefreshingLibrary,
                     onRefresh = viewModel::refreshLibrary,
                     onDownloadTrack = { t -> viewModel.downloadTrack(t) },
                     onCancelDownload = viewModel::cancelDownload,
                     onRetryDownload = viewModel::retryDownload,
+                    onResumeDownload = viewModel::resumeDownload,
+                    onResumeAllDownloads = viewModel::resumeAllPausedDownloads,
                     onDeleteDownload = viewModel::deleteDownload,
                     onDeleteCollectionDownloads = viewModel::deleteCollectionDownloads,
                     onDeleteAllDownloads = viewModel::deleteAllDownloads,
@@ -446,7 +474,9 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     contentSourceMode = prefs.contentSourceMode,
                     onPlaySingleTrack = { track, src ->
                         viewModel.playerController.playSingleTrack(track, src)
-                    }
+                    },
+                    listState = searchListState,
+                    scrollToTopBottomPadding = searchScrollTopBottomPadding
                 )
             }
             }

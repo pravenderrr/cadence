@@ -12,9 +12,12 @@ import com.cadence.music.config.AppConfig
 import com.cadence.music.data.model.AudioQualityPreset
 import com.cadence.music.data.model.CollectionViewMode
 import com.cadence.music.data.model.ContentSourceMode
+import com.cadence.music.data.model.Track
 import com.cadence.music.util.LocalAudioStorage
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 
 private val Context.cadenceDataStore: DataStore<Preferences> by preferencesDataStore(
     name = AppConfig.PREFERENCES_NAME
@@ -38,8 +41,68 @@ data class UserPreferences(
     val cooldownHours: Int = 3,
     val downloadTreeUri: String = "",
     val downloadLocationLabel: String = LocalAudioStorage.DEFAULT_LOCATION_LABEL,
-    val collectionViewMode: CollectionViewMode = CollectionViewMode.fromKey(AppConfig.DEFAULT_COLLECTION_VIEW_MODE_KEY)
+    val collectionViewMode: CollectionViewMode = CollectionViewMode.fromKey(AppConfig.DEFAULT_COLLECTION_VIEW_MODE_KEY),
+    val homeCachePrunedOfficialV1: Boolean = false
 )
+
+data class ResumePlaybackSnapshot(
+    val track: Track,
+    val positionMs: Long,
+    val durationMs: Long,
+    val isPlayingOffline: Boolean,
+    val qualityBadge: String,
+    val sourceTag: String,
+    val savedAtMs: Long
+) {
+    fun toJson(): String = JSONObject().apply {
+        put("id", track.id)
+        put("title", track.title)
+        put("artist", track.artist)
+        put("artworkUrl", track.artworkUrl)
+        put("durationMs", if (durationMs > 0L) durationMs else track.durationMs)
+        put("streamPageUrl", track.streamPageUrl)
+        put("album", track.album)
+        put("uploaderUrl", track.uploaderUrl)
+        put("qualityLabel", track.qualityLabel)
+        put("positionMs", positionMs.coerceAtLeast(0L))
+        put("isPlayingOffline", isPlayingOffline)
+        put("qualityBadge", qualityBadge)
+        put("sourceTag", sourceTag)
+        put("savedAtMs", savedAtMs)
+    }.toString()
+
+    companion object {
+        fun fromJson(raw: String?): ResumePlaybackSnapshot? {
+            if (raw.isNullOrBlank()) return null
+            return runCatching {
+                val obj = JSONObject(raw)
+                val id = obj.optString("id")
+                if (id.isBlank()) return@runCatching null
+                val dur = obj.optLong("durationMs", 0L).coerceAtLeast(0L)
+                val track = Track(
+                    id = id,
+                    title = obj.optString("title"),
+                    artist = obj.optString("artist"),
+                    artworkUrl = obj.optString("artworkUrl"),
+                    durationMs = dur,
+                    streamPageUrl = obj.optString("streamPageUrl"),
+                    album = obj.optString("album"),
+                    uploaderUrl = obj.optString("uploaderUrl"),
+                    qualityLabel = obj.optString("qualityLabel")
+                )
+                ResumePlaybackSnapshot(
+                    track = track,
+                    positionMs = obj.optLong("positionMs", 0L).coerceAtLeast(0L),
+                    durationMs = dur,
+                    isPlayingOffline = obj.optBoolean("isPlayingOffline", false),
+                    qualityBadge = obj.optString("qualityBadge"),
+                    sourceTag = obj.optString("sourceTag", "manual"),
+                    savedAtMs = obj.optLong("savedAtMs", 0L)
+                )
+            }.getOrNull()
+        }
+    }
+}
 
 class PreferencesManager(private val context: Context) {
 
@@ -62,6 +125,8 @@ class PreferencesManager(private val context: Context) {
         val DOWNLOAD_TREE_URI = stringPreferencesKey("download_tree_uri")
         val DOWNLOAD_LOCATION_LABEL = stringPreferencesKey("download_location_label")
         val COLLECTION_VIEW_MODE = stringPreferencesKey("collection_view_mode")
+        val HOME_CACHE_PRUNED_OFFICIAL_V1 = booleanPreferencesKey("home_cache_pruned_official_v1")
+        val RESUME_PLAYBACK_SNAPSHOT = stringPreferencesKey("resume_playback_snapshot_v1")
     }
 
     val preferences: Flow<UserPreferences> = context.cadenceDataStore.data.map { prefs ->
@@ -96,7 +161,8 @@ class PreferencesManager(private val context: Context) {
                 ?: LocalAudioStorage.DEFAULT_LOCATION_LABEL,
             collectionViewMode = CollectionViewMode.fromKey(
                 prefs[Keys.COLLECTION_VIEW_MODE] ?: AppConfig.DEFAULT_COLLECTION_VIEW_MODE_KEY
-            )
+            ),
+            homeCachePrunedOfficialV1 = prefs[Keys.HOME_CACHE_PRUNED_OFFICIAL_V1] ?: false
         )
     }
 
@@ -180,5 +246,24 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun setCollectionViewMode(mode: CollectionViewMode) {
         context.cadenceDataStore.edit { it[Keys.COLLECTION_VIEW_MODE] = mode.name }
+    }
+
+    suspend fun setHomeCachePrunedOfficialV1(done: Boolean) {
+        context.cadenceDataStore.edit { it[Keys.HOME_CACHE_PRUNED_OFFICIAL_V1] = done }
+    }
+
+    suspend fun saveResumePlaybackSnapshot(snapshot: ResumePlaybackSnapshot) {
+        context.cadenceDataStore.edit {
+            it[Keys.RESUME_PLAYBACK_SNAPSHOT] = snapshot.toJson()
+        }
+    }
+
+    suspend fun readResumePlaybackSnapshot(): ResumePlaybackSnapshot? {
+        val raw = context.cadenceDataStore.data.first()[Keys.RESUME_PLAYBACK_SNAPSHOT]
+        return ResumePlaybackSnapshot.fromJson(raw)
+    }
+
+    suspend fun clearResumePlaybackSnapshot() {
+        context.cadenceDataStore.edit { it.remove(Keys.RESUME_PLAYBACK_SNAPSHOT) }
     }
 }

@@ -451,6 +451,7 @@ fun NowPlayingSheet(
                                         DownloadStatus.COMPLETED -> "Remove Offline Copy"
                                         DownloadStatus.QUEUED, DownloadStatus.DOWNLOADING ->
                                             "Downloading (${downloadState.progress}%)…"
+                                        DownloadStatus.PAUSED -> "Resume Download"
                                         else -> "Download Offline"
                                     }
                                 )
@@ -604,12 +605,10 @@ fun NowPlayingSheet(
                         NowPlayingOverlayMode.QUEUE -> {
                             QueueOverlay(
                                 playback = playback,
-                                recentHistory = recentHistory,
                                 onToggleAutoplay = onToggleAutoplay,
                                 onJumpToIndex = onJumpToQueueIndex,
                                 onMoveItem = onMoveQueueItem,
-                                onRemoveItem = onRemoveQueueItem,
-                                onPlayHistoryTrack = onPlayHistoryTrack
+                                onRemoveItem = onRemoveQueueItem
                             )
                         }
                     }
@@ -734,7 +733,8 @@ fun NowPlayingSheet(
                 isPlayingOffline = playback.isPlayingOffline
             )
 
-            Spacer(modifier = Modifier.height(8.dp))
+            // Extra clearance so the 48.dp Shuffle touch target never sits right under elapsed time.
+            Spacer(modifier = Modifier.height(18.dp))
 
             // Balanced 5-button Transport Row: [Shuffle]  [Previous]  [Play/Pause]  [Next]  [Repeat]
             val shuffleInteraction = remember { MutableInteractionSource() }

@@ -15,6 +15,37 @@ interface CadenceDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertHistory(entry: PlayHistoryEntity)
 
+    @Query("DELETE FROM play_history WHERE trackId = :trackId")
+    suspend fun deleteHistoryByTrackId(trackId: String)
+
+    /**
+     * Zero-migration-risk atomic deduplication: keeps strictly the single latest
+     * play entry per trackId so History and Recently Played never show duplicates.
+     */
+    @Transaction
+    suspend fun upsertLatestHistory(entry: PlayHistoryEntity) {
+        deleteHistoryByTrackId(entry.trackId)
+        insertHistory(entry)
+    }
+
+    /**
+     * One-time startup cleanup keeping only the single row with the highest timestamp
+     * (tie-broken by highest id) for each trackId.
+     */
+    @Query(
+        """
+        DELETE FROM play_history
+        WHERE id NOT IN (
+            SELECT MAX(p1.id) FROM play_history p1
+            WHERE p1.timestamp = (
+                SELECT MAX(p2.timestamp) FROM play_history p2 WHERE p2.trackId = p1.trackId
+            )
+            GROUP BY p1.trackId
+        )
+        """
+    )
+    suspend fun deduplicateHistory()
+
     @Query("SELECT * FROM play_history ORDER BY timestamp DESC LIMIT :limit")
     fun observeRecentHistory(limit: Int = 60): Flow<List<PlayHistoryEntity>>
 
@@ -96,6 +127,9 @@ interface CadenceDao {
 
     @Query("SELECT COUNT(*) FROM candidate_pool")
     suspend fun countCandidates(): Int
+
+    @Query("DELETE FROM candidate_pool WHERE trackId IN (:ids)")
+    suspend fun deleteCandidatesByIds(ids: List<String>)
 
     // Playlists
     @Insert(onConflict = OnConflictStrategy.REPLACE)
