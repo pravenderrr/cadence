@@ -941,6 +941,60 @@ class NewPipeMusicRepository(
             }
         }
 
+    suspend fun fetchRemotePlaylistDetail(url: String): Result<Pair<PlaylistSummary, List<Track>>> =
+        withContext(Dispatchers.IO) {
+            suspendRunCatching {
+                val info = PlaylistInfo.getInfo(service, url)
+                val tracks = info.relatedItems
+                    .filterIsInstance<StreamInfoItem>()
+                    .filter { !it.isShortFormContent && it.duration > 15L }
+                    .map { it.toTrack() }
+                    .distinctBy { it.id }
+                val art = ArtworkUrlResolver.pickBestUrl(info.thumbnails, ArtworkKind.SQUARE)
+                    .ifBlank { tracks.firstOrNull()?.artworkUrl.orEmpty() }
+                val subtitle = buildString {
+                    val uploader = info.uploaderName.orEmpty().trim()
+                    if (uploader.isNotBlank()) append(uploader)
+                    if (tracks.isNotEmpty()) {
+                        if (isNotEmpty()) append(" · ")
+                        append(if (tracks.size == 1) "1 song" else "${tracks.size} songs")
+                    }
+                }.ifBlank { "Shared playlist" }
+                val summary = PlaylistSummary(
+                    id = "shared_${url.hashCode()}",
+                    title = info.name.orEmpty().ifBlank { "Shared Playlist" },
+                    subtitle = subtitle,
+                    artworkUrl = art,
+                    url = url,
+                    trackCount = tracks.size,
+                    isLocal = false,
+                    previewArtworkUrls = tracks.map { it.artworkUrl }.filter { it.isNotBlank() }.distinct().take(4)
+                )
+                summary to tracks
+            }
+        }
+
+    suspend fun fetchTrackByUrl(videoId: String, url: String): Result<Track> =
+        withContext(Dispatchers.IO) {
+            suspendRunCatching {
+                val targetUrl = url.ifBlank { "https://www.youtube.com/watch?v=$videoId" }
+                val info = StreamInfo.getInfo(service, targetUrl)
+                val art = ArtworkUrlResolver.pickBestUrl(info.thumbnails, ArtworkKind.SQUARE)
+                    .ifBlank { ArtworkUrlResolver.upgrade(info.thumbnails.firstOrNull()?.url.orEmpty(), ArtworkKind.SQUARE) }
+                val resolvedId = info.id?.takeIf { it.isNotBlank() } ?: videoId
+                val durationMs = if (info.duration > 0L) info.duration * 1000L else 0L
+                Track(
+                    id = resolvedId,
+                    title = info.name.orEmpty().ifBlank { "Shared Track" },
+                    artist = info.uploaderName.orEmpty().ifBlank { "Unknown Artist" },
+                    artworkUrl = art,
+                    durationMs = durationMs,
+                    streamPageUrl = targetUrl,
+                    uploaderUrl = info.uploaderUrl.orEmpty()
+                )
+            }
+        }
+
     suspend fun fetchArtistDetail(artist: ArtistSummary): Result<ArtistDetailState> =
         withContext(Dispatchers.IO) {
             suspendRunCatching {

@@ -208,6 +208,31 @@ enum class ContentSourceMode(val label: String, val description: String) {
     }
 }
 
+enum class AccentThemeMode(val label: String, val description: String) {
+    CRIMSON("Crimson", "Classic Cadence signature red accent"),
+    MATERIAL_YOU("Material You", "Follows your Android 12+ wallpaper palette"),
+    TRACK_ADAPTIVE("Track", "Subtly adapts to the current song's artwork");
+
+    companion object {
+        fun fromKey(key: String?): AccentThemeMode =
+            entries.firstOrNull { it.name.equals(key, ignoreCase = true) } ?: CRIMSON
+    }
+}
+
+enum class HomeQuickChipKind {
+    CONTINUE_LISTENING,
+    TIME_OF_DAY_MIX,
+    MOOD
+}
+
+@Immutable
+data class HomeQuickChip(
+    val id: String,
+    val label: String,
+    val query: String = "",
+    val kind: HomeQuickChipKind
+)
+
 enum class SearchFilter(val label: String) {
     ALL("Top Results"),
     SONGS("Songs"),

@@ -118,16 +118,54 @@ import com.cadence.music.ui.viewmodel.MainViewModelFactory
 import com.cadence.music.util.LocalAudioStorage
 
 class MainActivity : ComponentActivity() {
+    private val incomingIntentState = androidx.compose.runtime.mutableStateOf<Intent?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) {
+            incomingIntentState.value = intent
+        }
 
         val appContainer = (application as CadenceApp).container
         setContent {
             val viewModel: MainViewModel = viewModel(factory = MainViewModelFactory(appContainer))
             val prefs by viewModel.userPrefs.collectAsStateWithLifecycle()
+            val playbackForTheme by viewModel.playback.collectAsStateWithLifecycle()
+            val context = LocalContext.current
 
-            CadenceTheme(darkTheme = prefs.isDarkMode) {
+            val pendingIntent = incomingIntentState.value
+            LaunchedEffect(pendingIntent) {
+                if (pendingIntent != null) {
+                    viewModel.handleIncomingIntent(pendingIntent)
+                    incomingIntentState.value = null
+                }
+            }
+
+            var dynamicSeedColor by remember { mutableStateOf<Color?>(null) }
+            val currentArtUrl = playbackForTheme.currentTrack?.artworkUrl.orEmpty()
+            LaunchedEffect(prefs.accentThemeMode, currentArtUrl) {
+                if (prefs.accentThemeMode != com.cadence.music.data.model.AccentThemeMode.TRACK_ADAPTIVE ||
+                    currentArtUrl.isBlank()
+                ) {
+                    dynamicSeedColor = null
+                    return@LaunchedEffect
+                }
+                val palette = com.cadence.music.util.PaletteCache.extractFor(
+                    context = context,
+                    artworkUrl = currentArtUrl,
+                    defaultVibrant = 0xFFFF2D55.toInt(),
+                    defaultDarkVibrant = 0xFF420816.toInt(),
+                    defaultDarkMuted = 0xFF1C1C1E.toInt()
+                )
+                dynamicSeedColor = palette?.let { Color(it.vibrant) }
+            }
+
+            CadenceTheme(
+                darkTheme = prefs.isDarkMode,
+                accentThemeMode = prefs.accentThemeMode,
+                dynamicSeedColor = dynamicSeedColor
+            ) {
                 val view = LocalView.current
                 LaunchedEffect(prefs.isDarkMode) {
                     val window = this@MainActivity.window
@@ -142,6 +180,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        incomingIntentState.value = intent
     }
 
     override fun onResume() {
@@ -186,6 +230,8 @@ private fun CadenceRoot(viewModel: MainViewModel) {
     val showSettings by viewModel.showSettings.collectAsStateWithLifecycle()
     val trackForPlaylist by viewModel.trackForPlaylistDialog.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
+    val snackbarEvent by viewModel.snackbarEvent.collectAsStateWithLifecycle()
+    val sharedLinkState by viewModel.sharedLinkState.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
 
     // Retain last non-null overlay payloads via LaunchedEffect so exit animations slide out actual content
@@ -208,6 +254,18 @@ private fun CadenceRoot(viewModel: MainViewModel) {
         val msg = toastMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         viewModel.clearToast()
+    }
+    LaunchedEffect(snackbarEvent?.id) {
+        val event = snackbarEvent ?: return@LaunchedEffect
+        val result = snackbarHostState.showSnackbar(
+            message = event.message,
+            actionLabel = event.actionLabel,
+            duration = androidx.compose.material3.SnackbarDuration.Long
+        )
+        if (result == androidx.compose.material3.SnackbarResult.ActionPerformed) {
+            event.onAction()
+        }
+        viewModel.clearSnackbarEvent(event.id)
     }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
@@ -300,6 +358,7 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     val isRefreshingHome by viewModel.isRefreshingHome.collectAsStateWithLifecycle()
                     val homeReselectTick by viewModel.homeReselectTick.collectAsStateWithLifecycle()
                     val homeDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
+                    val activeHomeMoodChipId by viewModel.activeHomeMoodChipId.collectAsStateWithLifecycle()
                     HomeScreen(
                         feed = homeFeed,
                         isLoading = isLoadingHome,
@@ -335,7 +394,9 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                         },
                         listState = homeListState,
                         reselectTick = homeReselectTick,
-                        onConsumeReselectTick = viewModel::shouldConsumeHomeReselect
+                        onConsumeReselectTick = viewModel::shouldConsumeHomeReselect,
+                        activeMoodChipId = activeHomeMoodChipId,
+                        onQuickChipClick = viewModel::onHomeQuickChipClick
                     )
                 }
 
@@ -616,7 +677,9 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                         onDeleteCollectionDownloads = viewModel::deleteCollectionDownloads,
                         onCancelDownload = viewModel::cancelDownload,
                         onRetryDownload = viewModel::retryDownload,
-                        onDeleteDownload = viewModel::deleteDownload
+                        onDeleteDownload = viewModel::deleteDownload,
+                        onRemoveDuplicates = viewModel::removeDuplicatesFromLocalPlaylist,
+                        onSaveCopyToLibrary = viewModel::saveRemotePlaylistCopy
                     )
                 }
                 this@AnimatedVisibility.ExitInputBlocker()
@@ -699,7 +762,8 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     onClearHistorySelectively = viewModel::clearHistorySelectively,
                     migrationState = downloadMigrationState,
                     onMigrateDownloads = viewModel::migrateExistingDownloads,
-                    onSelectContentSource = viewModel::setContentSourceMode
+                    onSelectContentSource = viewModel::setContentSourceMode,
+                    onSelectAccentTheme = viewModel::setAccentThemeMode
                 )
                 this@AnimatedVisibility.ExitInputBlocker()
             }
@@ -718,7 +782,21 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                 Snackbar(
                     containerColor = extras.elevatedSurface,
                     contentColor = MaterialTheme.colorScheme.onSurface,
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(12.dp),
+                    action = data.visuals.actionLabel?.let { label ->
+                        {
+                            androidx.compose.material3.TextButton(
+                                onClick = { data.performAction() },
+                                modifier = Modifier.testTag("snackbar_action_button")
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = extras.accentText,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
                 ) {
                     Text(data.visuals.message, style = MaterialTheme.typography.bodyMedium)
                 }
@@ -831,6 +909,149 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                 }
             )
         }
+
+        // Compact share-sheet / deep-link action sheet for YouTube track links
+        if (sharedLinkState !is com.cadence.music.ui.viewmodel.SharedLinkSheetState.Hidden) {
+            SharedTrackActionSheet(
+                state = sharedLinkState,
+                onDismiss = viewModel::dismissSharedLinkSheet,
+                onPlayNow = { track ->
+                    viewModel.dismissSharedLinkSheet()
+                    viewModel.playerController.playSingleTrack(track, "shared_link")
+                },
+                onPlayNext = { track ->
+                    viewModel.dismissSharedLinkSheet()
+                    viewModel.playerController.enqueueNext(track)
+                    viewModel.showToast("Playing next: ${track.title}")
+                },
+                onAddToPlaylist = { track ->
+                    viewModel.dismissSharedLinkSheet()
+                    viewModel.requestAddToPlaylist(track)
+                }
+            )
+        }
+        }
+    }
+}
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun SharedTrackActionSheet(
+    state: com.cadence.music.ui.viewmodel.SharedLinkSheetState,
+    onDismiss: () -> Unit,
+    onPlayNow: (com.cadence.music.data.model.Track) -> Unit,
+    onPlayNext: (com.cadence.music.data.model.Track) -> Unit,
+    onAddToPlaylist: (com.cadence.music.data.model.Track) -> Unit
+) {
+    val extras = LocalCadenceColors.current
+    androidx.compose.material3.ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = extras.elevatedSurface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            when (state) {
+                is com.cadence.music.ui.viewmodel.SharedLinkSheetState.Loading -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 18.dp)
+                    ) {
+                        androidx.compose.material3.CircularProgressIndicator(
+                            color = extras.accent,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Text(
+                            text = "Loading shared track…",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+                is com.cadence.music.ui.viewmodel.SharedLinkSheetState.Ready -> {
+                    val track = state.track
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        com.cadence.music.ui.components.ArtworkImage(
+                            url = track.artworkUrl,
+                            contentDescription = track.title,
+                            modifier = Modifier.size(56.dp),
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = track.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = track.artist,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = extras.secondaryText,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        androidx.compose.material3.Button(
+                            onClick = { onPlayNow(track) },
+                            colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                                containerColor = extras.accent
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("shared_link_play_now_button")
+                        ) {
+                            Text("Play Now", fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = { onPlayNext(track) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("shared_link_play_next_button")
+                        ) {
+                            Text("Play Next", fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        }
+                    }
+                    androidx.compose.material3.OutlinedButton(
+                        onClick = { onAddToPlaylist(track) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("shared_link_add_playlist_button")
+                    ) {
+                        Text(
+                            text = "Add to Playlist",
+                            color = extras.accentText,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                com.cadence.music.ui.viewmodel.SharedLinkSheetState.Hidden -> Unit
+            }
         }
     }
 }

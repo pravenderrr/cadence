@@ -46,7 +46,8 @@ data class UserPreferences(
     val downloadTreeUri: String = "",
     val downloadLocationLabel: String = LocalAudioStorage.DEFAULT_LOCATION_LABEL,
     val collectionViewMode: CollectionViewMode = CollectionViewMode.fromKey(AppConfig.DEFAULT_COLLECTION_VIEW_MODE_KEY),
-    val homeCachePrunedOfficialV1: Boolean = false
+    val homeCachePrunedOfficialV1: Boolean = false,
+    val accentThemeMode: com.cadence.music.data.model.AccentThemeMode = com.cadence.music.data.model.AccentThemeMode.CRIMSON
 )
 
 data class ResumePlaybackSnapshot(
@@ -135,6 +136,7 @@ class PreferencesManager(private val context: Context) {
         val HOME_RECENT_SHOWN_IDS = stringPreferencesKey("home_recent_shown_ids_v1")
         val NEW_REFRESH_GEN = intPreferencesKey("new_refresh_gen_v1")
         val NEW_RECENT_SHOWN_IDS = stringPreferencesKey("new_recent_shown_ids_v1")
+        val ACCENT_THEME_MODE = stringPreferencesKey("accent_theme_mode_v1")
     }
 
     val preferences: Flow<UserPreferences> = context.cadenceDataStore.data.map { prefs ->
@@ -170,7 +172,8 @@ class PreferencesManager(private val context: Context) {
             collectionViewMode = CollectionViewMode.fromKey(
                 prefs[Keys.COLLECTION_VIEW_MODE] ?: AppConfig.DEFAULT_COLLECTION_VIEW_MODE_KEY
             ),
-            homeCachePrunedOfficialV1 = prefs[Keys.HOME_CACHE_PRUNED_OFFICIAL_V1] ?: false
+            homeCachePrunedOfficialV1 = prefs[Keys.HOME_CACHE_PRUNED_OFFICIAL_V1] ?: false,
+            accentThemeMode = com.cadence.music.data.model.AccentThemeMode.fromKey(prefs[Keys.ACCENT_THEME_MODE])
         )
     }
 
@@ -258,6 +261,10 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun setHomeCachePrunedOfficialV1(done: Boolean) {
         context.cadenceDataStore.edit { it[Keys.HOME_CACHE_PRUNED_OFFICIAL_V1] = done }
+    }
+
+    suspend fun setAccentThemeMode(mode: com.cadence.music.data.model.AccentThemeMode) {
+        context.cadenceDataStore.edit { it[Keys.ACCENT_THEME_MODE] = mode.name }
     }
 
     suspend fun saveResumePlaybackSnapshot(snapshot: ResumePlaybackSnapshot) {

@@ -40,6 +40,14 @@ import com.cadence.music.player.PlaybackProgress
 import com.cadence.music.player.PlaybackUiState
 import com.cadence.music.util.AudioFormatHelper
 import com.cadence.music.util.LocalAudioStorage
+import android.content.Intent
+import com.cadence.music.data.model.AccentThemeMode
+import com.cadence.music.data.model.HomeQuickChip
+import com.cadence.music.data.model.HomeQuickChipKind
+import com.cadence.music.data.model.TimeOfDayBucket
+import com.cadence.music.data.recommender.rankTimeOfDayMix
+import com.cadence.music.util.ParsedYouTubeLink
+import com.cadence.music.util.YouTubeLinkParser
 import com.example.BuildConfig
 import android.util.Log
 import kotlinx.coroutines.CancellationException
@@ -92,6 +100,19 @@ enum class LibraryFilter {
     HISTORY
 }
 
+sealed interface SharedLinkSheetState {
+    data object Hidden : SharedLinkSheetState
+    data class Loading(val url: String) : SharedLinkSheetState
+    data class Ready(val track: Track) : SharedLinkSheetState
+}
+
+data class SnackbarActionEvent(
+    val id: Long,
+    val message: String,
+    val actionLabel: String,
+    val onAction: () -> Unit
+)
+
 @OptIn(FlowPreview::class)
 class MainViewModel(
     private val container: AppContainer
@@ -121,6 +142,19 @@ class MainViewModel(
     private val _optimisticFavorites = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     private val favoriteToggleSeq = java.util.concurrent.atomic.AtomicLong(0L)
     private val latestFavoriteTokens = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private val _sharedLinkState = MutableStateFlow<SharedLinkSheetState>(SharedLinkSheetState.Hidden)
+    val sharedLinkState: StateFlow<SharedLinkSheetState> = _sharedLinkState.asStateFlow()
+    private var sharedLinkJob: Job? = null
+    private var lastHandledIntentSignature: String? = null
+
+    private val _snackbarEvent = MutableStateFlow<SnackbarActionEvent?>(null)
+    val snackbarEvent: StateFlow<SnackbarActionEvent?> = _snackbarEvent.asStateFlow()
+    private val snackbarEventSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
+    private val _activeHomeMoodChipId = MutableStateFlow<String?>(null)
+    val activeHomeMoodChipId: StateFlow<String?> = _activeHomeMoodChipId.asStateFlow()
+    private var homeMoodChipJob: Job? = null
 
     val favoriteIds: StateFlow<Set<String>> = combine(
         dao.observeFavoriteIds().map { it.toSet() },
@@ -1614,24 +1648,44 @@ class MainViewModel(
                 )
             }
             else -> {
-                musicRepo.fetchPlaylistTracks(summary).onSuccess { tracks ->
-                    if (requestId == activePlaylistRequestId) {
-                        _playlistDetail.value = PlaylistDetailState(
-                            summary = summary.copy(
-                                trackCount = tracks.size,
-                                previewArtworkUrls = tracks.map { it.artworkUrl }.filter { it.isNotBlank() }.distinct().take(4)
-                            ),
-                            tracks = tracks,
-                            isLoading = false
-                        )
+                if (summary.id.startsWith("shared_")) {
+                    musicRepo.fetchRemotePlaylistDetail(summary.url).onSuccess { (resolvedSummary, tracks) ->
+                        if (requestId == activePlaylistRequestId) {
+                            _playlistDetail.value = PlaylistDetailState(
+                                summary = resolvedSummary,
+                                tracks = tracks,
+                                isLoading = false
+                            )
+                        }
+                    }.onFailure { err ->
+                        if (requestId == activePlaylistRequestId) {
+                            _playlistDetail.value = PlaylistDetailState(
+                                summary = summary,
+                                isLoading = false,
+                                error = err.localizedMessage ?: "Couldn't load shared playlist."
+                            )
+                        }
                     }
-                }.onFailure { err ->
-                    if (requestId == activePlaylistRequestId) {
-                        _playlistDetail.value = PlaylistDetailState(
-                            summary = summary,
-                            isLoading = false,
-                            error = err.localizedMessage ?: "Couldn't load playlist."
-                        )
+                } else {
+                    musicRepo.fetchPlaylistTracks(summary).onSuccess { tracks ->
+                        if (requestId == activePlaylistRequestId) {
+                            _playlistDetail.value = PlaylistDetailState(
+                                summary = summary.copy(
+                                    trackCount = tracks.size,
+                                    previewArtworkUrls = tracks.map { it.artworkUrl }.filter { it.isNotBlank() }.distinct().take(4)
+                                ),
+                                tracks = tracks,
+                                isLoading = false
+                            )
+                        }
+                    }.onFailure { err ->
+                        if (requestId == activePlaylistRequestId) {
+                            _playlistDetail.value = PlaylistDetailState(
+                                summary = summary,
+                                isLoading = false,
+                                error = err.localizedMessage ?: "Couldn't load playlist."
+                            )
+                        }
                     }
                 }
             }
@@ -2188,6 +2242,228 @@ class MainViewModel(
 
     fun openAudioOutputPicker(activityContext: Context) {
         playerController.openNativeAudioOutputPicker(activityContext)
+    }
+
+    fun setAccentThemeMode(mode: AccentThemeMode) {
+        viewModelScope.launch {
+            prefsManager.setAccentThemeMode(mode)
+        }
+    }
+
+    fun clearSnackbarEvent(eventId: Long) {
+        _snackbarEvent.update { current -> if (current?.id == eventId) null else current }
+    }
+
+    fun dismissSharedLinkSheet() {
+        sharedLinkJob?.cancel()
+        sharedLinkJob = null
+        _sharedLinkState.value = SharedLinkSheetState.Hidden
+    }
+
+    fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action ?: return
+        val rawPayload = when (action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            Intent.ACTION_VIEW -> intent.dataString
+            else -> return
+        }
+        if (rawPayload.isNullOrBlank()) return
+        val signature = "$action|$rawPayload"
+        if (signature == lastHandledIntentSignature) return
+        lastHandledIntentSignature = signature
+
+        when (val parsed = YouTubeLinkParser.parseFromSharedText(rawPayload)) {
+            null -> {
+                showToast("Unsupported or invalid YouTube link")
+            }
+            is ParsedYouTubeLink.TrackLink -> {
+                sharedLinkJob?.cancel()
+                _sharedLinkState.value = SharedLinkSheetState.Loading(parsed.url)
+                sharedLinkJob = viewModelScope.launch {
+                    musicRepo.fetchTrackByUrl(parsed.videoId, parsed.url)
+                        .onSuccess { track ->
+                            _sharedLinkState.value = SharedLinkSheetState.Ready(track)
+                        }
+                        .onFailure {
+                            _sharedLinkState.value = SharedLinkSheetState.Hidden
+                            showToast("Couldn't load shared track")
+                        }
+                }
+            }
+            is ParsedYouTubeLink.PlaylistLink -> {
+                val placeholder = PlaylistSummary(
+                    id = "shared_${parsed.url.hashCode()}",
+                    title = "Loading Playlist…",
+                    subtitle = "Shared from YouTube",
+                    artworkUrl = "",
+                    url = parsed.url,
+                    isLocal = false
+                )
+                openPlaylist(placeholder)
+            }
+            is ParsedYouTubeLink.ChannelLink -> {
+                openArtist(
+                    artistName = parsed.displayHint,
+                    channelUrl = parsed.channelUrl
+                )
+            }
+        }
+    }
+
+    fun saveRemotePlaylistCopy(summary: PlaylistSummary, tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        viewModelScope.launch {
+            val cleanTitle = summary.title.trim().ifBlank { "Saved Playlist" }
+            val now = System.currentTimeMillis()
+            database.withTransaction {
+                val newId = dao.insertPlaylist(
+                    PlaylistEntity(
+                        name = cleanTitle,
+                        description = summary.subtitle.ifBlank { "Imported from YouTube" },
+                        coverUrl = summary.artworkUrl.ifBlank { tracks.firstOrNull()?.artworkUrl.orEmpty() },
+                        createdAt = now,
+                        updatedAt = now
+                    )
+                )
+                tracks.distinctBy { it.id }.forEachIndexed { idx, track ->
+                    dao.addTrackToPlaylist(
+                        PlaylistTrackCrossRef(
+                            playlistId = newId,
+                            trackId = track.id,
+                            title = track.title,
+                            artist = track.artist,
+                            artworkUrl = track.artworkUrl,
+                            streamPageUrl = track.streamPageUrl,
+                            durationMs = track.durationMs,
+                            addedAt = now,
+                            position = idx
+                        )
+                    )
+                }
+            }
+            showToast("Saved \"$cleanTitle\" to Library")
+        }
+    }
+
+    fun removeDuplicatesFromLocalPlaylist(playlistId: Long, duplicateTracks: List<Track>) {
+        if (playlistId <= 0L || duplicateTracks.isEmpty()) return
+        val dupIds = duplicateTracks.map { it.id }.toSet()
+        viewModelScope.launch {
+            val existingRefs = dao.observePlaylistTracks(playlistId).first()
+            val removedRefs = existingRefs.filter { it.trackId in dupIds }
+            if (removedRefs.isEmpty()) return@launch
+
+            database.withTransaction {
+                removedRefs.forEach { ref ->
+                    dao.removeTrackFromPlaylist(playlistId, ref.trackId)
+                }
+                dao.touchPlaylistUpdatedAt(playlistId)
+            }
+
+            val refreshedRefs = dao.observePlaylistTracks(playlistId).first()
+            updateOpenPlaylistFromRefs(playlistId, refreshedRefs)
+
+            val count = removedRefs.size
+            val msg = if (count == 1) "Removed 1 duplicate" else "Removed $count duplicates"
+            val eventId = snackbarEventSeq.incrementAndGet()
+            _snackbarEvent.value = SnackbarActionEvent(
+                id = eventId,
+                message = msg,
+                actionLabel = "Undo",
+                onAction = {
+                    viewModelScope.launch {
+                        database.withTransaction {
+                            removedRefs.forEach { ref ->
+                                dao.addTrackToPlaylist(ref)
+                            }
+                            dao.touchPlaylistUpdatedAt(playlistId)
+                        }
+                        val restoredRefs = dao.observePlaylistTracks(playlistId).first()
+                        updateOpenPlaylistFromRefs(playlistId, restoredRefs)
+                    }
+                }
+            )
+        }
+    }
+
+    private fun updateOpenPlaylistFromRefs(playlistId: Long, refs: List<PlaylistTrackCrossRef>) {
+        _playlistDetail.update { latest ->
+            if (latest != null && latest.summary.localPlaylistId == playlistId) {
+                val sort = runCatching { PlaylistTrackSort.valueOf(latest.summary.sortOrder) }
+                    .getOrDefault(PlaylistTrackSort.CUSTOM)
+                val sorted = sortPlaylistRefs(refs, sort)
+                latest.copy(
+                    summary = latest.summary.copy(
+                        trackCount = sorted.size,
+                        previewArtworkUrls = sorted.map { it.artworkUrl }.filter { it.isNotBlank() }.distinct().take(4)
+                    ),
+                    tracks = sorted
+                )
+            } else {
+                latest
+            }
+        }
+    }
+
+    fun onHomeQuickChipClick(chip: HomeQuickChip) {
+        when (chip.kind) {
+            HomeQuickChipKind.CONTINUE_LISTENING -> {
+                val current = playback.value.currentTrack
+                if (current != null) {
+                    if (!playback.value.isPlaying) {
+                        playerController.togglePlayPause()
+                    }
+                    openNowPlaying()
+                }
+            }
+            HomeQuickChipKind.TIME_OF_DAY_MIX -> {
+                _activeHomeMoodChipId.value = chip.id
+                homeMoodChipJob?.cancel()
+                homeMoodChipJob = viewModelScope.launch {
+                    val bucket = recommender.currentBucket()
+                    val history = dao.getRecentHistory(200)
+                    val ranked = rankTimeOfDayMix(history, bucket, limit = 20)
+                    if (ranked.size >= 3) {
+                        playerController.playTracks(ranked, 0, "home_tod_${bucket.name.lowercase()}")
+                    } else {
+                        val fallbackQuery = when (bucket) {
+                            TimeOfDayBucket.MORNING -> "morning feel good music"
+                            TimeOfDayBucket.AFTERNOON -> "afternoon upbeat pop hits"
+                            TimeOfDayBucket.EVENING -> "evening chill r&b indie"
+                            TimeOfDayBucket.LATE_NIGHT -> "late night lo-fi ambient chill"
+                        }
+                        musicRepo.searchSongs(fallbackQuery).onSuccess { tracks ->
+                            val picked = tracks.take(20)
+                            if (picked.isNotEmpty()) {
+                                playerController.playTracks(picked, 0, "home_tod_${bucket.name.lowercase()}")
+                            } else {
+                                showToast("No tracks found for ${chip.label}")
+                            }
+                        }.onFailure {
+                            showToast("Couldn't load ${chip.label}")
+                        }
+                    }
+                }
+            }
+            HomeQuickChipKind.MOOD -> {
+                _activeHomeMoodChipId.value = chip.id
+                homeMoodChipJob?.cancel()
+                homeMoodChipJob = viewModelScope.launch {
+                    val q = chip.query.ifBlank { "${chip.label} music playlist" }
+                    musicRepo.searchSongs(q).onSuccess { tracks ->
+                        val picked = tracks.take(20)
+                        if (picked.isNotEmpty()) {
+                            playerController.playTracks(picked, 0, "home_mood_${chip.id}")
+                        } else {
+                            showToast("No tracks found for ${chip.label}")
+                        }
+                    }.onFailure {
+                        showToast("Couldn't load ${chip.label} mix")
+                    }
+                }
+            }
+        }
     }
 
     private fun TrackStatsEntity.toTrack() = Track(

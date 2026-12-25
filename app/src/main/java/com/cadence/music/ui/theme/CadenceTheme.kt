@@ -164,13 +164,134 @@ val CadenceShapes = Shapes(
     extraLarge = RoundedCornerShape(28.dp)
 )
 
+private fun linearizeChannel(channel: Float): Double {
+    val c = channel.toDouble().coerceIn(0.0, 1.0)
+    return if (c <= 0.03928) c / 12.92 else Math.pow((c + 0.055) / 1.055, 2.4)
+}
+
+internal fun relativeLuminance(color: Color): Double =
+    0.2126 * linearizeChannel(color.red) +
+        0.7152 * linearizeChannel(color.green) +
+        0.0722 * linearizeChannel(color.blue)
+
+internal fun contrastRatio(fg: Color, bg: Color): Double {
+    val l1 = relativeLuminance(fg)
+    val l2 = relativeLuminance(bg)
+    val lighter = maxOf(l1, l2)
+    val darker = minOf(l1, l2)
+    return (lighter + 0.05) / (darker + 0.05)
+}
+
+/**
+ * Shifts [candidate] lightness toward white (on dark surfaces) or black (on light surfaces)
+ * until its contrast ratio is >= [minContrast] against BOTH [canvas] and [elevatedSurface].
+ */
+internal fun clampAccentForContrast(
+    candidate: Color,
+    canvas: Color,
+    elevatedSurface: Color,
+    isDark: Boolean,
+    fallback: Color,
+    minContrast: Double = 4.5
+): Color {
+    if (candidate == Color.Unspecified || candidate.alpha <= 0f) return fallback
+    val opaque = candidate.copy(alpha = 1f)
+    if (contrastRatio(opaque, canvas) >= minContrast &&
+        contrastRatio(opaque, elevatedSurface) >= minContrast
+    ) {
+        return opaque
+    }
+    val target = if (isDark) Color.White else Color.Black
+    for (step in 1..20) {
+        val t = step * 0.045f
+        val adjusted = Color(
+            red = opaque.red + (target.red - opaque.red) * t,
+            green = opaque.green + (target.green - opaque.green) * t,
+            blue = opaque.blue + (target.blue - opaque.blue) * t,
+            alpha = 1f
+        )
+        if (contrastRatio(adjusted, canvas) >= minContrast &&
+            contrastRatio(adjusted, elevatedSurface) >= minContrast
+        ) {
+            return adjusted
+        }
+    }
+    return fallback
+}
+
 @Composable
 fun CadenceTheme(
     darkTheme: Boolean = true,
+    accentThemeMode: com.cadence.music.data.model.AccentThemeMode = com.cadence.music.data.model.AccentThemeMode.CRIMSON,
+    dynamicSeedColor: Color? = null,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
-    val extras = if (darkTheme) DarkCadenceColors else LightCadenceColors
+    val baseScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    val baseExtras = if (darkTheme) DarkCadenceColors else LightCadenceColors
+    val context = androidx.compose.ui.platform.LocalContext.current
+
+    val resolvedTargetAccent: Color = when (accentThemeMode) {
+        com.cadence.music.data.model.AccentThemeMode.CRIMSON -> baseExtras.accent
+        com.cadence.music.data.model.AccentThemeMode.MATERIAL_YOU -> {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                val dynamicScheme = if (darkTheme) {
+                    androidx.compose.material3.dynamicDarkColorScheme(context)
+                } else {
+                    androidx.compose.material3.dynamicLightColorScheme(context)
+                }
+                dynamicScheme.primary
+            } else {
+                baseExtras.accent
+            }
+        }
+        com.cadence.music.data.model.AccentThemeMode.TRACK_ADAPTIVE -> {
+            dynamicSeedColor ?: baseExtras.accent
+        }
+    }
+
+    val resolvedTargetAccentText = if (accentThemeMode == com.cadence.music.data.model.AccentThemeMode.CRIMSON) {
+        baseExtras.accentText
+    } else {
+        clampAccentForContrast(
+            candidate = resolvedTargetAccent,
+            canvas = baseExtras.canvas,
+            elevatedSurface = baseExtras.elevatedSurface,
+            isDark = darkTheme,
+            fallback = baseExtras.accentText,
+            minContrast = 4.5
+        )
+    }
+
+    val isReducedMotion = rememberIsReducedMotion()
+    val animSpec = if (isReducedMotion) {
+        androidx.compose.animation.core.snap()
+    } else {
+        androidx.compose.animation.core.tween<Color>(
+            durationMillis = MotionTokens.AmbientTintDurationMs,
+            easing = MotionTokens.StandardEaseOut
+        )
+    }
+
+    val animatedAccent = androidx.compose.animation.animateColorAsState(
+        targetValue = resolvedTargetAccent,
+        animationSpec = animSpec,
+        label = "cadence_accent"
+    ).value
+    val animatedAccentText = androidx.compose.animation.animateColorAsState(
+        targetValue = resolvedTargetAccentText,
+        animationSpec = animSpec,
+        label = "cadence_accent_text"
+    ).value
+
+    val onAccent = if (contrastRatio(Color.White, animatedAccent) >= 3.2) Color.White else Color(0xFF111113)
+    val colorScheme = baseScheme.copy(
+        primary = animatedAccent,
+        onPrimary = onAccent
+    )
+    val extras = baseExtras.copy(
+        accent = animatedAccent,
+        accentText = animatedAccentText
+    )
 
     CompositionLocalProvider(LocalCadenceColors provides extras) {
         MaterialTheme(
@@ -181,3 +302,4 @@ fun CadenceTheme(
         )
     }
 }
+

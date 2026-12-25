@@ -47,10 +47,12 @@ import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.LibraryAdd
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
@@ -429,7 +431,9 @@ fun PlaylistDetailScreen(
     onDeleteCollectionDownloads: (String) -> Unit = {},
     onCancelDownload: (String) -> Unit = {},
     onRetryDownload: (String) -> Unit = {},
-    onDeleteDownload: (String) -> Unit = {}
+    onDeleteDownload: (String) -> Unit = {},
+    onRemoveDuplicates: (Long, List<Track>) -> Unit = { _, _ -> },
+    onSaveCopyToLibrary: (PlaylistSummary, List<Track>) -> Unit = { _, _ -> }
 ) {
     val extras = LocalCadenceColors.current
     val context = LocalContext.current
@@ -448,6 +452,8 @@ fun PlaylistDetailScreen(
     var showDeleteConfirm by rememberSaveable { mutableStateOf(false) }
     var showThemeSheet by rememberSaveable { mutableStateOf(false) }
     var showAddMusicSheet by rememberSaveable { mutableStateOf(false) }
+    var showFilterBar by rememberSaveable(state.summary.id) { mutableStateOf(false) }
+    var filterQuery by rememberSaveable(state.summary.id) { mutableStateOf("") }
 
     val activeSort = remember(state.summary.sortOrder) {
         runCatching { PlaylistTrackSort.valueOf(state.summary.sortOrder) }.getOrDefault(PlaylistTrackSort.CUSTOM)
@@ -498,6 +504,21 @@ fun PlaylistDetailScreen(
     val animMid by animateColorAsState(targetMid, tintSpec, label = "pl_wall_mid")
 
     val displayTracks = remember(state.tracks) { state.tracks.distinctBy { it.id } }
+    val duplicateTracks = remember(state.tracks, isLocal) {
+        if (isLocal) com.cadence.music.util.PlaylistCleaner.findDuplicateTracks(state.tracks) else emptyList()
+    }
+    val trimmedFilter = filterQuery.trim()
+    val isFiltering = trimmedFilter.isNotEmpty()
+    val filteredTracks = remember(displayTracks, trimmedFilter) {
+        if (trimmedFilter.isEmpty()) {
+            displayTracks
+        } else {
+            val needle = trimmedFilter.lowercase()
+            displayTracks.filter { track ->
+                track.title.lowercase().contains(needle) || track.artist.lowercase().contains(needle)
+            }
+        }
+    }
     val totalDurationMs = remember(displayTracks) { displayTracks.sumOf { it.durationMs.coerceAtLeast(0L) } }
     val totalMinutes = (totalDurationMs / 60_000L).coerceAtLeast(0L)
     val existingIds = remember(displayTracks) { displayTracks.map { it.id }.toSet() }
@@ -920,36 +941,72 @@ fun PlaylistDetailScreen(
                             color = extras.secondaryText,
                             textAlign = TextAlign.Center
                         )
-                        if (isRemoteAlbum) {
+                        if (isRemoteAlbum && state.tracks.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(12.dp))
-                            OutlinedButton(
-                                onClick = {
-                                    onToggleSaveAlbum(
-                                        state.summary.copy(
-                                            artworkUrl = primaryArtUrl,
-                                            trackCount = state.tracks.size.takeIf { it > 0 } ?: state.summary.trackCount
-                                        )
-                                    )
-                                },
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    contentColor = if (isSavedAlbum) extras.accent else MaterialTheme.colorScheme.onBackground
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("album_save_full_button")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Icon(
-                                    imageVector = if (isSavedAlbum) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(19.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = if (isSavedAlbum) "Saved in Albums" else "Save Album",
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        onToggleSaveAlbum(
+                                            state.summary.copy(
+                                                artworkUrl = primaryArtUrl,
+                                                trackCount = state.tracks.size.takeIf { it > 0 } ?: state.summary.trackCount
+                                            )
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        contentColor = if (isSavedAlbum) extras.accent else MaterialTheme.colorScheme.onBackground
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("album_save_full_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (isSavedAlbum) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isSavedAlbum) "Saved" else "Save Album",
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        onSaveCopyToLibrary(
+                                            state.summary.copy(artworkUrl = primaryArtUrl),
+                                            displayTracks
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        contentColor = extras.accentText
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("playlist_save_copy_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.LibraryAdd,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Save Copy",
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                         Spacer(modifier = Modifier.height(16.dp))
@@ -1102,8 +1159,141 @@ fun PlaylistDetailScreen(
                 )
             }
         } else {
+            item(contentType = "playlist_tools") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        item(key = "filter_toggle") {
+                            FilterChip(
+                                selected = showFilterBar || isFiltering,
+                                onClick = {
+                                    if (showFilterBar && filterQuery.isNotEmpty()) {
+                                        filterQuery = ""
+                                    }
+                                    showFilterBar = !showFilterBar
+                                },
+                                label = { Text("Filter tracks", fontWeight = FontWeight.Medium) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Search,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = extras.elevatedSurface,
+                                    labelColor = MaterialTheme.colorScheme.onSurface,
+                                    iconColor = extras.secondaryText,
+                                    selectedContainerColor = extras.accent.copy(alpha = 0.16f),
+                                    selectedLabelColor = extras.accentText,
+                                    selectedLeadingIconColor = extras.accentText
+                                ),
+                                border = null,
+                                modifier = Modifier.testTag("playlist_filter_toggle_chip")
+                            )
+                        }
+                        if (isLocal && duplicateTracks.isNotEmpty()) {
+                            item(key = "remove_duplicates") {
+                                FilterChip(
+                                    selected = true,
+                                    onClick = {
+                                        onRemoveDuplicates(state.summary.localPlaylistId, duplicateTracks)
+                                    },
+                                    label = {
+                                        Text(
+                                            text = if (duplicateTracks.size == 1) "Remove 1 duplicate"
+                                            else "Remove ${duplicateTracks.size} duplicates",
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteSweep,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = extras.accent.copy(alpha = 0.16f),
+                                        selectedLabelColor = extras.accentText,
+                                        selectedLeadingIconColor = extras.accentText
+                                    ),
+                                    border = null,
+                                    modifier = Modifier.testTag("playlist_remove_duplicates_chip")
+                                )
+                            }
+                        }
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(visible = showFilterBar) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            OutlinedTextField(
+                                value = filterQuery,
+                                onValueChange = { filterQuery = it },
+                                placeholder = { Text("Filter by title or artist") },
+                                singleLine = true,
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Search,
+                                        contentDescription = null,
+                                        tint = extras.secondaryText
+                                    )
+                                },
+                                trailingIcon = {
+                                    if (filterQuery.isNotEmpty()) {
+                                        IconButton(
+                                            onClick = { filterQuery = "" },
+                                            modifier = Modifier.testTag("playlist_filter_clear_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Clear filter",
+                                                tint = extras.secondaryText
+                                            )
+                                        }
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("playlist_filter_input")
+                            )
+                            if (isFiltering) {
+                                Text(
+                                    text = "Showing ${filteredTracks.size} of ${displayTracks.size}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = extras.secondaryText,
+                                    modifier = Modifier.padding(start = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (filteredTracks.isEmpty() && isFiltering) {
+                item(contentType = "playlist_filter_empty") {
+                    Text(
+                        text = "No matching tracks for \"$trimmedFilter\".",
+                        color = extras.secondaryText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 32.dp, vertical = 24.dp),
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+
             itemsIndexed(
-                items = displayTracks,
+                items = filteredTracks,
                 key = { _, t -> "pt_${t.id}" },
                 contentType = { _, _ -> "track_row" }
             ) { idx, track ->
@@ -1123,17 +1313,17 @@ fun PlaylistDetailScreen(
                         track = track,
                         isCurrent = track.id == currentTrackId,
                         isFavorite = track.id in favoriteIds,
-                        onClick = { onPlayTracks(displayTracks, idx, "$scopePrefix:${state.summary.id}") },
+                        onClick = { onPlayTracks(filteredTracks, idx, "$scopePrefix:${state.summary.id}") },
                         onPlayNext = { onPlayNext(track) },
                         onAddToQueue = { onAddToQueue(track) },
                         onToggleFavorite = { onToggleFavorite(track) },
                         onAddToPlaylist = { onAddToPlaylist(track) },
                         onDislike = { onDislike(track) },
                         onOpenArtist = { onOpenArtist(track) },
-                        onMoveUp = if (isLocal && idx > 0) {
+                        onMoveUp = if (isLocal && !isFiltering && idx > 0) {
                             { onMoveTrack(state.summary.localPlaylistId, idx, idx - 1) }
                         } else null,
-                        onMoveDown = if (isLocal && idx < displayTracks.lastIndex) {
+                        onMoveDown = if (isLocal && !isFiltering && idx < filteredTracks.lastIndex) {
                             { onMoveTrack(state.summary.localPlaylistId, idx, idx + 1) }
                         } else null,
                         onRemoveFromPlaylist = if (isLocal) {
@@ -1350,7 +1540,8 @@ fun SettingsScreen(
     onClearHistorySelectively: () -> Unit,
     migrationState: com.cadence.music.data.download.DownloadMigrationState = com.cadence.music.data.download.DownloadMigrationState(),
     onMigrateDownloads: () -> Unit = {},
-    onSelectContentSource: (com.cadence.music.data.model.ContentSourceMode) -> Unit = {}
+    onSelectContentSource: (com.cadence.music.data.model.ContentSourceMode) -> Unit = {},
+    onSelectAccentTheme: (com.cadence.music.data.model.AccentThemeMode) -> Unit = {}
 ) {
     val extras = LocalCadenceColors.current
     var showClearHistoryConfirm by rememberSaveable { mutableStateOf(false) }
@@ -1417,13 +1608,55 @@ fun SettingsScreen(
                 shape = RoundedCornerShape(16.dp),
                 color = extras.elevatedSurface
             ) {
-                SettingSwitchRow(
-                    title = "True OLED Dark Mode",
-                    subtitle = "Pure #000000 dark canvas default",
-                    checked = prefs.isDarkMode,
-                    onCheckedChange = { onToggleDarkMode() },
-                    testTag = "settings_dark_mode_switch"
-                )
+                Column {
+                    SettingSwitchRow(
+                        title = "True OLED Dark Mode",
+                        subtitle = "Pure #000000 dark canvas default",
+                        checked = prefs.isDarkMode,
+                        onCheckedChange = { onToggleDarkMode() },
+                        testTag = "settings_dark_mode_switch"
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = extras.hairline)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        val supportsMaterialYou = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Accent Theme",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = prefs.accentThemeMode.description,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = extras.secondaryText
+                            )
+                        }
+                        SegmentedChipRow(
+                            options = com.cadence.music.data.model.AccentThemeMode.entries,
+                            selectedOption = prefs.accentThemeMode,
+                            labelFor = { it.label },
+                            keyFor = { it.name },
+                            testTagFor = { "settings_accent_theme_${it.name.lowercase()}" },
+                            onSelect = onSelectAccentTheme,
+                            colorSpec = chipColorSpec,
+                            animateSelection = true,
+                            enabledFor = { mode ->
+                                mode != com.cadence.music.data.model.AccentThemeMode.MATERIAL_YOU || supportsMaterialYou
+                            },
+                            subLabelFor = { mode ->
+                                if (mode == com.cadence.music.data.model.AccentThemeMode.MATERIAL_YOU && !supportsMaterialYou) {
+                                    "Android 12+"
+                                } else null
+                            }
+                        )
+                    }
+                }
             }
         }
 
@@ -1971,7 +2204,9 @@ private fun <T> SegmentedChipRow(
     colorSpec: androidx.compose.animation.core.AnimationSpec<Color>,
     shape: RoundedCornerShape = RoundedCornerShape(10.dp),
     useLargeLabel: Boolean = false,
-    animateSelection: Boolean = false
+    animateSelection: Boolean = false,
+    enabledFor: (T) -> Boolean = { true },
+    subLabelFor: ((T) -> String?)? = null
 ) {
     val extras = LocalCadenceColors.current
     Row(
@@ -1980,10 +2215,20 @@ private fun <T> SegmentedChipRow(
     ) {
         options.forEach { option ->
             val key = keyFor(option)
-            val selected = option == selectedOption
+            val isEnabled = enabledFor(option)
+            val selected = option == selectedOption && isEnabled
+            val subLabel = subLabelFor?.invoke(option)
             val chipInteraction = remember(key) { MutableInteractionSource() }
-            val targetBg = if (selected) extras.accent else MaterialTheme.colorScheme.surfaceContainerHighest
-            val targetFg = if (selected) Color.White else MaterialTheme.colorScheme.onSurface
+            val targetBg = when {
+                selected -> extras.accent
+                !isEnabled -> MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.48f)
+                else -> MaterialTheme.colorScheme.surfaceContainerHighest
+            }
+            val targetFg = when {
+                selected -> Color.White
+                !isEnabled -> extras.tertiaryText
+                else -> MaterialTheme.colorScheme.onSurface
+            }
             val containerColor = if (animateSelection) {
                 animateColorAsState(
                     targetValue = targetBg,
@@ -2006,20 +2251,28 @@ private fun <T> SegmentedChipRow(
                 modifier = Modifier
                     .weight(1f)
                     .height(48.dp)
-                    .pressScale(chipInteraction, pressedScale = 0.94f)
-                    .clip(shape)
-                    .selectable(
-                        selected = selected,
-                        role = Role.RadioButton,
-                        interactionSource = chipInteraction,
-                        indication = androidx.compose.material3.ripple()
-                    ) { onSelect(option) }
+                    .then(
+                        if (isEnabled) {
+                            Modifier
+                                .pressScale(chipInteraction, pressedScale = 0.94f)
+                                .clip(shape)
+                                .selectable(
+                                    selected = selected,
+                                    role = Role.RadioButton,
+                                    interactionSource = chipInteraction,
+                                    indication = androidx.compose.material3.ripple()
+                                ) { onSelect(option) }
+                        } else {
+                            Modifier.clip(shape)
+                        }
+                    )
                     .testTag(testTagFor(option)),
                 shape = shape,
                 color = containerColor
             ) {
-                Box(
-                    contentAlignment = Alignment.Center,
+                Column(
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp)
                 ) {
                     Text(
@@ -2030,6 +2283,15 @@ private fun <T> SegmentedChipRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (!subLabel.isNullOrBlank()) {
+                        Text(
+                            text = subLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = extras.tertiaryText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
