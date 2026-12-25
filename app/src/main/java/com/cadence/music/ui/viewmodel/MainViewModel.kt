@@ -1924,25 +1924,14 @@ class MainViewModel(
             playerController.updateCurrentFavoriteState(nextFav)
         }
         viewModelScope.launch {
-            try {
-                val isNowFav = recommender.toggleFavorite(track)
-                if (playback.value.currentTrack?.id == track.id) {
-                    playerController.updateCurrentFavoriteState(isNowFav)
-                }
-                showToast(if (isNowFav) "Added to Favorites" else "Removed from Favorites")
-            } catch (e: CancellationException) {
-                if (playback.value.currentTrack?.id == track.id) {
-                    playerController.updateCurrentFavoriteState(previousFav)
-                }
-                throw e
-            } catch (_: Throwable) {
-                if (playback.value.currentTrack?.id == track.id) {
-                    playerController.updateCurrentFavoriteState(previousFav)
-                }
-                showToast("Couldn't update favorite")
-            } finally {
-                _optimisticFavorites.update { it - track.id }
-            }
+            executeFavoriteToggle(
+                previousFav = previousFav,
+                isCurrentTrack = { playback.value.currentTrack?.id == track.id },
+                updateCurrentFavorite = playerController::updateCurrentFavoriteState,
+                persistToggle = { recommender.toggleFavorite(track) },
+                clearOptimistic = { _optimisticFavorites.update { it - track.id } },
+                showToast = ::showToast
+            )
         }
     }
 
@@ -2224,5 +2213,34 @@ class MainViewModelFactory(private val container: AppContainer) : ViewModelProvi
             return MainViewModel(container) as T
         }
         throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
+    }
+}
+
+internal suspend fun executeFavoriteToggle(
+    previousFav: Boolean,
+    isCurrentTrack: () -> Boolean,
+    updateCurrentFavorite: (Boolean) -> Unit,
+    persistToggle: suspend () -> Boolean,
+    clearOptimistic: () -> Unit,
+    showToast: (String) -> Unit
+) {
+    try {
+        val isNowFav = persistToggle()
+        if (isCurrentTrack()) {
+            updateCurrentFavorite(isNowFav)
+        }
+        showToast(if (isNowFav) "Added to Favorites" else "Removed from Favorites")
+    } catch (e: CancellationException) {
+        if (isCurrentTrack()) {
+            updateCurrentFavorite(previousFav)
+        }
+        throw e
+    } catch (_: Throwable) {
+        if (isCurrentTrack()) {
+            updateCurrentFavorite(previousFav)
+        }
+        showToast("Couldn't update favorite")
+    } finally {
+        clearOptimistic()
     }
 }

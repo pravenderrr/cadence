@@ -88,7 +88,9 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.runtime.State
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -145,7 +147,7 @@ fun CadenceArtworkImage(
     }
     var loadFailed by remember(activeUrl, cacheTier) { mutableStateOf(false) }
 
-    val model: Any? = remember(activeUrl, targetSizePx, memoryCacheKey, disableCrossfade) {
+    val model: Any? = remember(context, activeUrl, targetSizePx, memoryCacheKey, disableCrossfade) {
         val rawData: Any? = when {
             activeUrl.isBlank() -> null
             activeUrl.startsWith("/") -> File(activeUrl)
@@ -224,7 +226,6 @@ fun ArtworkImage(
     modifier: Modifier = Modifier,
     shape: Shape = RoundedCornerShape(10.dp),
     iconSize: Dp = 24.dp,
-    @Suppress("UNUSED_PARAMETER") preferHighRes: Boolean = true,
     targetSizePx: Int? = null,
     kind: ArtworkKind = ArtworkKind.SQUARE,
     cacheTier: ArtworkCacheTier = if (targetSizePx == 128) ArtworkCacheTier.BACKDROP_128 else ArtworkCacheTier.THUMB,
@@ -289,19 +290,12 @@ fun SinglePlaylistCover(
 }
 
 @Composable
-fun ShimmerBox(
-    modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(10.dp)
-) {
-    val extras = LocalCadenceColors.current
+private fun rememberSharedShimmerShift(): State<Float>? {
     val isResumed = rememberIsAppResumed()
     val isReducedMotion = rememberIsReducedMotion()
-    if (!isResumed || isReducedMotion) {
-        Box(modifier = modifier.clip(shape).background(extras.shimmerBase))
-        return
-    }
+    if (!isResumed || isReducedMotion) return null
     val transition = rememberInfiniteTransition(label = "shimmer")
-    val shiftState = transition.animateFloat(
+    return transition.animateFloat(
         initialValue = -350f,
         targetValue = 900f,
         animationSpec = infiniteRepeatable(
@@ -310,6 +304,20 @@ fun ShimmerBox(
         ),
         label = "shimmer_shift"
     )
+}
+
+@Composable
+fun ShimmerBox(
+    modifier: Modifier = Modifier,
+    shape: Shape = RoundedCornerShape(10.dp),
+    sharedShiftState: State<Float>? = null
+) {
+    val extras = LocalCadenceColors.current
+    val shiftState = sharedShiftState ?: rememberSharedShimmerShift()
+    if (shiftState == null) {
+        Box(modifier = modifier.clip(shape).background(extras.shimmerBase))
+        return
+    }
     Box(
         modifier = modifier
             .clip(shape)
@@ -334,31 +342,33 @@ fun ShimmerBox(
 
 @Composable
 fun HomeShimmerSkeleton() {
+    val sharedShift = rememberSharedShimmerShift()
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 20.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
-        ShimmerBox(modifier = Modifier.width(180.dp).height(24.dp))
+        ShimmerBox(modifier = Modifier.width(180.dp).height(24.dp), sharedShiftState = sharedShift)
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             repeat(2) {
                 ShimmerBox(
                     modifier = Modifier.width(240.dp).height(300.dp),
-                    shape = RoundedCornerShape(16.dp)
+                    shape = RoundedCornerShape(16.dp),
+                    sharedShiftState = sharedShift
                 )
             }
         }
-        ShimmerBox(modifier = Modifier.width(140.dp).height(22.dp))
+        ShimmerBox(modifier = Modifier.width(140.dp).height(22.dp), sharedShiftState = sharedShift)
         repeat(4) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                ShimmerBox(modifier = Modifier.size(54.dp), shape = RoundedCornerShape(8.dp))
+                ShimmerBox(modifier = Modifier.size(54.dp), shape = RoundedCornerShape(8.dp), sharedShiftState = sharedShift)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ShimmerBox(modifier = Modifier.width(190.dp).height(14.dp))
-                    ShimmerBox(modifier = Modifier.width(120.dp).height(12.dp))
+                    ShimmerBox(modifier = Modifier.width(190.dp).height(14.dp), sharedShiftState = sharedShift)
+                    ShimmerBox(modifier = Modifier.width(120.dp).height(12.dp), sharedShiftState = sharedShift)
                 }
             }
         }
@@ -367,6 +377,7 @@ fun HomeShimmerSkeleton() {
 
 @Composable
 fun ListShimmerSkeleton(rows: Int = 6) {
+    val sharedShift = rememberSharedShimmerShift()
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -379,13 +390,13 @@ fun ListShimmerSkeleton(rows: Int = 6) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                ShimmerBox(modifier = Modifier.size(52.dp), shape = RoundedCornerShape(8.dp))
+                ShimmerBox(modifier = Modifier.size(52.dp), shape = RoundedCornerShape(8.dp), sharedShiftState = sharedShift)
                 Column(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    ShimmerBox(modifier = Modifier.fillMaxWidth(0.7f).height(14.dp))
-                    ShimmerBox(modifier = Modifier.fillMaxWidth(0.45f).height(12.dp))
+                    ShimmerBox(modifier = Modifier.fillMaxWidth(0.7f).height(14.dp), sharedShiftState = sharedShift)
+                    ShimmerBox(modifier = Modifier.fillMaxWidth(0.45f).height(12.dp), sharedShiftState = sharedShift)
                 }
             }
         }
@@ -617,11 +628,13 @@ fun TrackRowItem(
                 )
             }
             Box(contentAlignment = Alignment.Center) {
+                val artTargetPx = with(LocalDensity.current) { 48.dp.roundToPx() }
                 ArtworkImage(
                     url = track.artworkUrl,
                     contentDescription = track.title,
                     modifier = Modifier.size(48.dp),
-                    shape = RoundedCornerShape(8.dp)
+                    shape = RoundedCornerShape(8.dp),
+                    targetSizePx = artTargetPx
                 )
                 if (isCurrent) {
                     Box(
@@ -932,7 +945,8 @@ fun AddToPlaylistDialog(
     onCreateNewAndSelect: (String) -> Unit
 ) {
     var newName by remember { mutableStateOf("") }
-    var showCreateField by remember { mutableStateOf(playlists.isEmpty()) }
+    var showCreateField by remember { mutableStateOf(false) }
+    val inCreateMode = showCreateField || playlists.isEmpty()
     var checkedIds by remember(track.id) { mutableStateOf(initialSelectedIds) }
     var lastSyncedIds by remember(track.id) { mutableStateOf(initialSelectedIds) }
     val extras = LocalCadenceColors.current
@@ -958,7 +972,7 @@ fun AddToPlaylistDialog(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (playlists.isNotEmpty() && !showCreateField) {
+                if (!inCreateMode) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1063,7 +1077,7 @@ fun AddToPlaylistDialog(
             }
         },
         confirmButton = {
-            if (showCreateField) {
+            if (inCreateMode) {
                 TextButton(
                     onClick = {
                         if (newName.isNotBlank()) {

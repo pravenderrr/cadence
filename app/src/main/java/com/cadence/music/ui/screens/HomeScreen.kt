@@ -134,6 +134,12 @@ fun HomeScreen(
             }
         }
     }
+    val topPicks = remember(feed.topPicks) { feed.topPicks.distinctBy { it.id } }
+    val recentlyPlayed = remember(feed.recentlyPlayed) { feed.recentlyPlayed.distinctBy { it.id } }
+    val quickPickColumns = remember(feed.quickPicks) { feed.quickPicks.distinctBy { it.id }.chunked(4) }
+    val listenAgain = remember(feed.listenAgain) { feed.listenAgain.distinctBy { it.id } }
+    val forgottenFavorites = remember(feed.forgottenFavorites) { feed.forgottenFavorites.distinctBy { it.id } }
+    val stationsPreview = remember(feed.stations) { feed.stations.take(6) }
 
     PullToRefreshBox(
         isRefreshing = isRefreshing,
@@ -238,16 +244,16 @@ fun HomeScreen(
         }
 
         if (errorMessage != null) {
-            item {
+            item(contentType = "home_error_banner") {
                 OfflineBanner(message = errorMessage, onRetry = onRetry)
             }
         }
 
-        if (isLoading && feed.topPicks.isEmpty() && feed.recentlyPlayed.isEmpty()) {
+        if (isLoading && topPicks.isEmpty() && recentlyPlayed.isEmpty()) {
             item(contentType = "home_loading") { HomeShimmerSkeleton() }
         } else {
             // Vertical editorial Top Picks
-            if (feed.topPicks.isNotEmpty()) {
+            if (topPicks.isNotEmpty()) {
                 item(contentType = "shelf_top_picks") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         SectionHeader(title = "Top Picks")
@@ -256,7 +262,7 @@ fun HomeScreen(
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             itemsIndexed(
-                                items = feed.topPicks.distinctBy { it.id },
+                                items = topPicks,
                                 key = { _, t -> "home_tp_${t.id}" },
                                 contentType = { _, _ -> "top_pick_card" }
                             ) { _, track ->
@@ -271,8 +277,8 @@ fun HomeScreen(
             }
 
             // Square Recently Played Carousel
-            if (feed.recentlyPlayed.isNotEmpty()) {
-                item {
+            if (recentlyPlayed.isNotEmpty()) {
+                item(contentType = "shelf_recently_played") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         SectionHeader(title = "Recently Played")
                         LazyRow(
@@ -280,8 +286,9 @@ fun HomeScreen(
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             itemsIndexed(
-                                items = feed.recentlyPlayed.distinctBy { it.id },
-                                key = { _, t -> "home_rp_${t.id}" }
+                                items = recentlyPlayed,
+                                key = { _, t -> "home_rp_${t.id}" },
+                                contentType = { _, _ -> "square_track_card" }
                             ) { _, track ->
                                 SquareTrackCard(
                                     track = track,
@@ -295,9 +302,8 @@ fun HomeScreen(
             }
 
             // 4-Row Swipeable Quick Picks Grid
-            if (feed.quickPicks.isNotEmpty()) {
+            if (quickPickColumns.isNotEmpty()) {
                 item(contentType = "shelf_quick_picks") {
-                    val columns = feed.quickPicks.distinctBy { it.id }.chunked(4)
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         SectionHeader(
                             title = "Quick Picks",
@@ -309,7 +315,7 @@ fun HomeScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             items(
-                                items = columns,
+                                items = quickPickColumns,
                                 key = { col -> "home_qp_col_${col.joinToString("_") { it.id }}" },
                                 contentType = { "quick_pick_col" }
                             ) { colTracks ->
@@ -345,8 +351,8 @@ fun HomeScreen(
             }
 
             // Listen Again (14-day behavioral window)
-            if (feed.listenAgain.isNotEmpty()) {
-                item {
+            if (listenAgain.isNotEmpty()) {
+                item(contentType = "shelf_listen_again") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         SectionHeader(title = "Listen Again")
                         LazyRow(
@@ -354,8 +360,9 @@ fun HomeScreen(
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             itemsIndexed(
-                                items = feed.listenAgain.distinctBy { it.id },
-                                key = { _, t -> "home_la_${t.id}" }
+                                items = listenAgain,
+                                key = { _, t -> "home_la_${t.id}" },
+                                contentType = { _, _ -> "square_track_card" }
                             ) { _, track ->
                                 SquareTrackCard(
                                     track = track,
@@ -369,8 +376,8 @@ fun HomeScreen(
             }
 
             // Forgotten Favorites (30+ days unplayed favorites)
-            if (feed.forgottenFavorites.isNotEmpty()) {
-                item {
+            if (forgottenFavorites.isNotEmpty()) {
+                item(contentType = "shelf_forgotten_favorites") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         SectionHeader(title = "Forgotten Favorites")
                         LazyRow(
@@ -378,8 +385,9 @@ fun HomeScreen(
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             itemsIndexed(
-                                items = feed.forgottenFavorites.distinctBy { it.id },
-                                key = { _, t -> "home_ff_${t.id}" }
+                                items = forgottenFavorites,
+                                key = { _, t -> "home_ff_${t.id}" },
+                                contentType = { _, _ -> "square_track_card" }
                             ) { _, track ->
                                 SquareTrackCard(
                                     track = track,
@@ -394,14 +402,18 @@ fun HomeScreen(
 
             // Mixes
             if (feed.madeForYou.isNotEmpty()) {
-                item {
+                item(contentType = "shelf_mixes") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         SectionHeader(title = "Mixes")
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            items(feed.madeForYou, key = { it.id }) { mix ->
+                            items(
+                                items = feed.madeForYou,
+                                key = { it.id },
+                                contentType = { "mix_card" }
+                            ) { mix ->
                                 Column(
                                     modifier = Modifier
                                         .width(164.dp)
@@ -414,8 +426,7 @@ fun HomeScreen(
                                         contentDescription = mix.title,
                                         modifier = Modifier.size(164.dp),
                                         shape = RoundedCornerShape(12.dp),
-                                        iconSize = 36.dp,
-                                        preferHighRes = true
+                                        iconSize = 36.dp
                                     )
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Text(
@@ -433,15 +444,19 @@ fun HomeScreen(
             }
 
             // Stations
-            if (feed.stations.isNotEmpty()) {
-                item {
+            if (stationsPreview.isNotEmpty()) {
+                item(contentType = "shelf_stations") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         SectionHeader(title = "Stations")
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            items(feed.stations.take(6), key = { it.id }) { station ->
+                            items(
+                                items = stationsPreview,
+                                key = { it.id },
+                                contentType = { "station_card" }
+                            ) { station ->
                                 Surface(
                                     modifier = Modifier
                                         .width(156.dp)
@@ -523,8 +538,7 @@ private fun TopPickCard(
                 contentDescription = track.title,
                 modifier = Modifier.fillMaxSize(),
                 shape = RoundedCornerShape(16.dp),
-                iconSize = 48.dp,
-                preferHighRes = true
+                iconSize = 48.dp
             )
             Box(
                 modifier = Modifier

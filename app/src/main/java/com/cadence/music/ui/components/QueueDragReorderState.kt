@@ -219,10 +219,10 @@ object QueueReorderMath {
 class QueueDragReorderState(
     val listState: LazyListState,
     private val scope: CoroutineScope,
-    private val edgeZonePx: Float,
-    private val maxAutoScrollPxPerSec: Float,
-    private val onPickupHaptic: () -> Unit,
-    private val onSwapHaptic: () -> Unit,
+    private var edgeZonePx: Float,
+    private var maxAutoScrollPxPerSec: Float,
+    private var onPickupHaptic: () -> Unit,
+    private var onSwapHaptic: () -> Unit,
     private val onCommitMove: (fromIndex: Int, toIndex: Int) -> Unit
 ) {
     val entries = mutableStateListOf<QueueDragEntry>()
@@ -255,6 +255,18 @@ class QueueDragReorderState(
     private var autoScrollJob: Job? = null
     private var settleJob: Job? = null
     private var lastKnownDraggedOffsetPx: Int? = null
+
+    fun updateConfig(
+        edgeZonePx: Float,
+        maxAutoScrollPxPerSec: Float,
+        onPickupHaptic: () -> Unit,
+        onSwapHaptic: () -> Unit
+    ) {
+        this.edgeZonePx = edgeZonePx
+        this.maxAutoScrollPxPerSec = maxAutoScrollPxPerSec
+        this.onPickupHaptic = onPickupHaptic
+        this.onSwapHaptic = onSwapHaptic
+    }
 
     fun updateListRootOrigin(originInRoot: Offset) {
         listRootOrigin = originInRoot
@@ -429,6 +441,8 @@ class QueueDragReorderState(
 
     fun onDragCancel() {
         cancelAutoScroll()
+        // Never wipe or revert an already-committed reorder while its spring settle runs.
+        if (isSettling && pendingCommit != null) return
         settleJob?.cancel()
         pendingCommit = null
         dragOffsetPx = 0f

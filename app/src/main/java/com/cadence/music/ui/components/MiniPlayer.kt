@@ -38,9 +38,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -88,7 +87,7 @@ fun MiniPlayer(
     val extras = LocalCadenceColors.current
     val haptic = LocalHapticFeedback.current
     val cardInteraction = remember { MutableInteractionSource() }
-    var dragAccumulated by remember { mutableFloatStateOf(0f) }
+    val latestOnExpand by rememberUpdatedState(onExpand)
 
     val isReducedMotion = rememberIsReducedMotion()
     val shape = RoundedCornerShape(16.dp)
@@ -101,12 +100,13 @@ fun MiniPlayer(
             .clip(shape)
             .border(0.5.dp, extras.hairline, shape)
             .pointerInput(Unit) {
+                var dragAccumulated = 0f
                 detectVerticalDragGestures(
                     onDragStart = { dragAccumulated = 0f },
                     onDragEnd = {
                         if (dragAccumulated < -48f) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onExpand()
+                            latestOnExpand()
                         }
                         dragAccumulated = 0f
                     },
@@ -294,16 +294,21 @@ private fun MiniPlayerProgressRail(
 ) {
     // Keep State un-delegated so reading `.value` inside drawBehind skips recomposition completely.
     val snapState = progressFlow?.collectAsStateWithLifecycle()
-    val progressProvider: () -> Float = remember(trackId, fallbackPositionMs, fallbackDurationMs, snapState) {
+    val latestFallbackPositionMs by rememberUpdatedState(fallbackPositionMs)
+    val latestFallbackDurationMs by rememberUpdatedState(fallbackDurationMs)
+    val progressProvider: () -> Float = remember(trackId, snapState) {
         {
             if (snapState != null) {
                 val snap = snapState.value
                 if (snap.trackId == trackId && snap.durationMs > 0L) {
                     (snap.positionMs.toFloat() / snap.durationMs.toFloat()).coerceIn(0f, 1f)
                 } else 0f
-            } else if (fallbackDurationMs > 0L) {
-                (fallbackPositionMs.toFloat() / fallbackDurationMs.toFloat()).coerceIn(0f, 1f)
-            } else 0f
+            } else {
+                val dur = latestFallbackDurationMs
+                if (dur > 0L) {
+                    (latestFallbackPositionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                } else 0f
+            }
         }
     }
     MiniPlayerProgressRailBar(

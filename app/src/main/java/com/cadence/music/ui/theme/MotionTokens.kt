@@ -32,13 +32,16 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -135,12 +138,28 @@ object MotionTokens {
         if (reducedMotion) snap<IntOffset>() else tween<IntOffset>(durationMs, easing = ExitEaseIn)
 }
 
+val LocalAnimatorDurationScale = compositionLocalOf<Float?> { null }
+val LocalIsAppResumed = compositionLocalOf<Boolean?> { null }
+
+private val RestBarHeights = floatArrayOf(0.28f, 0.44f, 0.28f)
+
 /**
- * Reads system `ANIMATOR_DURATION_SCALE` live via a lifecycle-aware [ContentObserver]
- * (and refreshes on every ON_RESUME), never caching once or touching non-public Compose locals.
+ * Installs a single root ContentObserver and LifecycleEventObserver so child rows
+ * read motion scale and foreground status without registering per-row observers.
  */
 @Composable
-fun rememberAnimatorDurationScale(): Float {
+fun ProvideCadenceMotionLocals(content: @Composable () -> Unit) {
+    val animatorScale = observeAnimatorDurationScale()
+    val isResumed = observeIsAppResumed()
+    CompositionLocalProvider(
+        LocalAnimatorDurationScale provides animatorScale,
+        LocalIsAppResumed provides isResumed,
+        content = content
+    )
+}
+
+@Composable
+private fun observeAnimatorDurationScale(): Float {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -179,15 +198,19 @@ fun rememberAnimatorDurationScale(): Float {
     return scale
 }
 
+/**
+ * Reads system `ANIMATOR_DURATION_SCALE` from [LocalAnimatorDurationScale] when provided
+ * by [ProvideCadenceMotionLocals], falling back to a local observer otherwise.
+ */
+@Composable
+fun rememberAnimatorDurationScale(): Float =
+    LocalAnimatorDurationScale.current ?: observeAnimatorDurationScale()
+
 @Composable
 fun rememberIsReducedMotion(): Boolean = rememberAnimatorDurationScale() <= 0f
 
-/**
- * Tracks whether the host Lifecycle is currently RESUMED so infinite animations
- * (breathing mesh gradient, live equalizer bars) automatically pause in background.
- */
 @Composable
-fun rememberIsAppResumed(): Boolean {
+private fun observeIsAppResumed(): Boolean {
     val lifecycleOwner = LocalLifecycleOwner.current
     var isResumed by remember(lifecycleOwner) {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
@@ -207,6 +230,14 @@ fun rememberIsAppResumed(): Boolean {
     }
     return isResumed
 }
+
+/**
+ * Tracks whether the host Lifecycle is currently RESUMED so infinite animations
+ * (breathing mesh gradient, live equalizer bars) automatically pause in background.
+ */
+@Composable
+fun rememberIsAppResumed(): Boolean =
+    LocalIsAppResumed.current ?: observeIsAppResumed()
 
 /**
  * Zero-recomposition tactile spring press-scale.
@@ -255,13 +286,19 @@ fun Modifier.applePressScale(
  */
 fun Modifier.artworkBackdropBlur(radiusDp: Dp = 42.dp): Modifier =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        this.graphicsLayer {
-            val radiusPx = radiusDp.toPx().coerceAtLeast(1f)
-            renderEffect = android.graphics.RenderEffect.createBlurEffect(
-                radiusPx,
-                radiusPx,
-                android.graphics.Shader.TileMode.CLAMP
-            ).asComposeRenderEffect()
+        composed {
+            val density = LocalDensity.current
+            val radiusPx = with(density) { radiusDp.toPx().coerceAtLeast(1f) }
+            val cachedEffect = remember(radiusPx) {
+                android.graphics.RenderEffect.createBlurEffect(
+                    radiusPx,
+                    radiusPx,
+                    android.graphics.Shader.TileMode.CLAMP
+                ).asComposeRenderEffect()
+            }
+            this.graphicsLayer {
+                renderEffect = cachedEffect
+            }
         }
     } else {
         this
@@ -390,9 +427,8 @@ fun LiveEqualizerBars(
             val gap = size.width * 0.16f
             val barWidth = (size.width - gap * (barCount - 1)) / barCount
             val radius = CornerRadius(barWidth / 2f, barWidth / 2f)
-            val rest = floatArrayOf(0.28f, 0.44f, 0.28f)
             for (index in 0 until barCount) {
-                val h = (size.height * rest[index]).coerceAtLeast(barWidth)
+                val h = (size.height * RestBarHeights[index]).coerceAtLeast(barWidth)
                 drawRoundRect(
                     color = color,
                     topLeft = Offset(index * (barWidth + gap), size.height - h),

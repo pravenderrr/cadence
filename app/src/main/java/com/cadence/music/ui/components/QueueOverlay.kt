@@ -38,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -99,15 +100,26 @@ fun QueueOverlay(
     val listState = rememberLazyListState()
     val latestOnMoveItem by rememberUpdatedState(onMoveItem)
 
+    val latestHaptic by rememberUpdatedState(haptic)
+
     val dragState = remember(listState, scope) {
         QueueDragReorderState(
             listState = listState,
             scope = scope,
             edgeZonePx = edgeZonePx,
             maxAutoScrollPxPerSec = maxAutoScrollPxPerSec,
-            onPickupHaptic = { haptic.performHapticFeedback(HapticFeedbackType.LongPress) },
-            onSwapHaptic = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) },
+            onPickupHaptic = { latestHaptic.performHapticFeedback(HapticFeedbackType.LongPress) },
+            onSwapHaptic = { latestHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) },
             onCommitMove = { from, to -> latestOnMoveItem(from, to) }
+        )
+    }
+
+    SideEffect {
+        dragState.updateConfig(
+            edgeZonePx = edgeZonePx,
+            maxAutoScrollPxPerSec = maxAutoScrollPxPerSec,
+            onPickupHaptic = { latestHaptic.performHapticFeedback(HapticFeedbackType.LongPress) },
+            onSwapHaptic = { latestHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
         )
     }
 

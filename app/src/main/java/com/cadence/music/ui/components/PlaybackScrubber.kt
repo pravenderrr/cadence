@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -31,6 +32,8 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -82,6 +85,9 @@ fun PlaybackScrubber(
     isCrossfading: Boolean = false,
     isTrackReadyForProgress: Boolean = isPlaying && !isBuffering && !isExtracting && !isCrossfading
 ) {
+    val latestOnSeek by rememberUpdatedState(onSeek)
+    var showRemainingTime by rememberSaveable { mutableStateOf(true) }
+
     key(trackId) {
         val haptic = LocalHapticFeedback.current
         val isResumed = rememberIsAppResumed()
@@ -106,7 +112,6 @@ fun PlaybackScrubber(
 
         var isScrubbing by remember { mutableStateOf(false) }
         var dragFraction by remember { mutableFloatStateOf(0f) }
-        var showRemainingTime by remember { mutableStateOf(true) }
 
         fun safeTargetFromFraction(rawFraction: Float): Long? {
             if (!rawFraction.isFinite() || effectiveDurationMs <= 0L) return null
@@ -204,7 +209,7 @@ fun PlaybackScrubber(
                             if (TrackContentFilter.debugLoggingEnabled) {
                                 Log.d("CadenceSeek", "control=scrubber_tap trackId=$trackId targetMs=$targetMs durMs=$effectiveDurationMs")
                             }
-                            onSeek(targetMs)
+                            latestOnSeek(targetMs)
                         }
                     }
                     .pointerInput(effectiveDurationMs) {
@@ -235,7 +240,7 @@ fun PlaybackScrubber(
                                     if (TrackContentFilter.debugLoggingEnabled) {
                                         Log.d("CadenceSeek", "control=scrubber_drag trackId=$trackId targetMs=$targetMs durMs=$effectiveDurationMs")
                                     }
-                                    onSeek(targetMs)
+                                    latestOnSeek(targetMs)
                                 }
                             },
                             onDragCancel = {
@@ -312,11 +317,9 @@ fun PlaybackScrubber(
                 } else {
                     displayedSeconds.longValue * 1_000L
                 }
-                Text(
-                    text = formatTime(shownMs),
-                    color = Color.White.copy(alpha = 0.68f),
-                    style = MaterialTheme.typography.labelMedium,
+                Box(
                     modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
@@ -327,9 +330,16 @@ fun PlaybackScrubber(
                                 Log.d("CadenceSeek", "control=elapsed_time_label trackId=$trackId action=toggle_display")
                             }
                         }
-                        .padding(vertical = 4.dp, horizontal = 2.dp)
-                        .testTag("now_playing_elapsed_time")
-                )
+                        .testTag("now_playing_elapsed_time"),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    Text(
+                        text = formatTime(shownMs),
+                        color = Color.White.copy(alpha = 0.68f),
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(horizontal = 2.dp)
+                    )
+                }
                 if (showQualityBadge && qualityBadge.isNotBlank()) {
                     val badgeText = remember(qualityBadge) {
                         AudioFormatHelper.formatExistingLabel(qualityBadge)
@@ -360,15 +370,9 @@ fun PlaybackScrubber(
                         }
                     }
                 }
-                Text(
-                    text = if (showRemainingTime) {
-                        formatRemaining(shownMs, effectiveDurationMs)
-                    } else {
-                        formatTime(effectiveDurationMs)
-                    },
-                    color = Color.White.copy(alpha = 0.68f),
-                    style = MaterialTheme.typography.labelMedium,
+                Box(
                     modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
@@ -379,9 +383,20 @@ fun PlaybackScrubber(
                                 Log.d("CadenceSeek", "control=remaining_time_label trackId=$trackId action=toggle_display")
                             }
                         }
-                        .padding(vertical = 4.dp, horizontal = 2.dp)
-                        .testTag("now_playing_remaining_time")
-                )
+                        .testTag("now_playing_remaining_time"),
+                    contentAlignment = Alignment.CenterEnd
+                ) {
+                    Text(
+                        text = if (showRemainingTime) {
+                            formatRemaining(shownMs, effectiveDurationMs)
+                        } else {
+                            formatTime(effectiveDurationMs)
+                        },
+                        color = Color.White.copy(alpha = 0.68f),
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(horizontal = 2.dp)
+                    )
+                }
             }
         }
     }

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -59,6 +60,7 @@ fun RadioScreen(
 ) {
     val extras = LocalCadenceColors.current
     val ptrState = rememberPullToRefreshState()
+    val gridRows = remember(stations) { stations.drop(1).chunked(2) }
     if (onBack != null) {
         BackHandler(onBack = onBack)
     }
@@ -111,8 +113,8 @@ fun RadioScreen(
 
         val featured = stations.firstOrNull()
         if (featured != null) {
-            item {
-                val featuredInteraction = remember { MutableInteractionSource() }
+            item(key = "featured_${featured.id}", contentType = "featured_station") {
+                val featuredInteraction = remember(featured.id) { MutableInteractionSource() }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -164,15 +166,17 @@ fun RadioScreen(
             }
         }
 
-        val gridStations = stations.drop(1)
-        items(gridStations.chunked(2).size, contentType = { "station_row" }) { rowIndex ->
-            val pair = gridStations.chunked(2)[rowIndex]
+        items(
+            items = gridRows,
+            key = { pair -> "station_row_${pair.joinToString("_") { it.id }}" },
+            contentType = { "station_row" }
+        ) { pair ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 pair.forEach { station ->
-                    val stationInteraction = remember { MutableInteractionSource() }
+                    val stationInteraction = remember(station.id) { MutableInteractionSource() }
                     Box(
                         modifier = Modifier
                             .weight(1f)

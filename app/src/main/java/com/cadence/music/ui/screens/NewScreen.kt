@@ -108,6 +108,10 @@ fun NewScreen(
             }
         }
     }
+    val featuredBanners = remember(feed.featuredBanners) { feed.featuredBanners.distinctBy { it.id } }
+    val latestColumns = remember(feed.latestSongs) { feed.latestSongs.distinctBy { it.id }.chunked(3) }
+    val moodRows = remember(feed.moodsAndGenres) { feed.moodsAndGenres.chunked(2) }
+    val dedupedTopCharts = remember(feed.topCharts) { feed.topCharts.distinctBy { it.id } }
 
     PullToRefreshBox(
         isRefreshing = isRefreshing,
@@ -150,24 +154,25 @@ fun NewScreen(
         }
 
         if (errorMessage != null) {
-            item { OfflineBanner(message = errorMessage, onRetry = onRetry) }
+            item(contentType = "new_error_banner") { OfflineBanner(message = errorMessage, onRetry = onRetry) }
         }
 
-        if (isLoading && feed.featuredBanners.isEmpty() && feed.topCharts.isEmpty()) {
-            item { ListShimmerSkeleton(rows = 8) }
+        if (isLoading && featuredBanners.isEmpty() && dedupedTopCharts.isEmpty()) {
+            item(contentType = "new_loading") { ListShimmerSkeleton(rows = 8) }
         } else {
             // Featured Hero Banners
-            if (feed.featuredBanners.isNotEmpty()) {
-                item {
+            if (featuredBanners.isNotEmpty()) {
+                item(contentType = "new_featured_shelf") {
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 20.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         itemsIndexed(
-                            items = feed.featuredBanners.distinctBy { it.id },
-                            key = { _, t -> "new_hero_${t.id}" }
+                            items = featuredBanners,
+                            key = { _, t -> "new_hero_${t.id}" },
+                            contentType = { _, _ -> "featured_banner_card" }
                         ) { _, track ->
-                            val heroInteraction = remember { MutableInteractionSource() }
+                            val heroInteraction = remember(track.id) { MutableInteractionSource() }
                             Column(
                                 modifier = Modifier
                                     .width(300.dp)
@@ -202,8 +207,7 @@ fun NewScreen(
                                         .fillMaxWidth()
                                         .height(176.dp),
                                     shape = RoundedCornerShape(14.dp),
-                                    iconSize = 44.dp,
-                                    preferHighRes = true
+                                    iconSize = 44.dp
                                 )
                             }
                         }
@@ -212,9 +216,8 @@ fun NewScreen(
             }
 
             // 3-row horizontal Latest Songs
-            if (feed.latestSongs.isNotEmpty()) {
-                item {
-                    val columns = feed.latestSongs.distinctBy { it.id }.chunked(3)
+            if (latestColumns.isNotEmpty()) {
+                item(contentType = "new_latest_shelf") {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         SectionHeader(title = "Latest Songs")
                         LazyRow(
@@ -222,8 +225,9 @@ fun NewScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             items(
-                                items = columns,
-                                key = { col -> "new_latest_col_${col.joinToString("_") { it.id }}" }
+                                items = latestColumns,
+                                key = { col -> "new_latest_col_${col.joinToString("_") { it.id }}" },
+                                contentType = { "latest_song_col" }
                             ) { col ->
                                 Column(modifier = Modifier.fillParentMaxWidth(0.92f)) {
                                     col.forEachIndexed { rowIdx, track ->
@@ -257,20 +261,20 @@ fun NewScreen(
             }
 
             // Browse by Mood & Genre Grid
-            item {
+            item(contentType = "new_moods_grid") {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     SectionHeader(title = "Moods & Genres")
                     Column(
                         modifier = Modifier.padding(horizontal = 20.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        feed.moodsAndGenres.chunked(2).forEach { pair ->
+                        moodRows.forEach { pair ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 pair.forEach { mood ->
-                                    val moodInteraction = remember { MutableInteractionSource() }
+                                    val moodInteraction = remember(mood.title) { MutableInteractionSource() }
                                     Box(
                                         modifier = Modifier
                                             .weight(1f)
@@ -305,16 +309,16 @@ fun NewScreen(
             }
 
             // Numbered Top Charts
-            if (feed.topCharts.isNotEmpty()) {
-                item {
+            if (dedupedTopCharts.isNotEmpty()) {
+                item(contentType = "section_header") {
                     SectionHeader(
                         title = "Top Charts",
                         actionLabel = "Play All",
-                        onActionClick = { onPlayTracks(feed.topCharts, 0, "new_charts") }
+                        onActionClick = { onPlayTracks(dedupedTopCharts, 0, "new_charts") }
                     )
                 }
                 itemsIndexed(
-                    items = feed.topCharts.distinctBy { it.id },
+                    items = dedupedTopCharts,
                     key = { _, t -> "new_chart_${t.id}" },
                     contentType = { _, _ -> "track_row" }
                 ) { idx, track ->
@@ -330,7 +334,7 @@ fun NewScreen(
                         onAddToPlaylist = { onAddToPlaylist(track) },
                         onDislike = { onDislike(track) },
                         onOpenArtist = { onOpenArtist(track) },
-                        showDivider = idx < feed.topCharts.lastIndex,
+                        showDivider = idx < dedupedTopCharts.lastIndex,
                         downloadState = downloadMap[track.id],
                         onDownload = { onDownloadTrack(track) },
                         onCancelDownload = { onCancelDownload(track.id) },

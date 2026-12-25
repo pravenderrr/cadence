@@ -26,11 +26,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -181,7 +184,9 @@ fun LibraryScreen(
     onOpenDownloadedCollection: (collectionId: String, title: String) -> Unit = { _, _ -> },
     onOpenSettings: () -> Unit = {},
     collectionViewMode: CollectionViewMode = CollectionViewMode.GRID,
-    onToggleCollectionViewMode: () -> Unit = {}
+    onToggleCollectionViewMode: () -> Unit = {},
+    listState: LazyListState = rememberLazyListState(),
+    gridState: LazyGridState = rememberLazyGridState()
 ) {
     val extras = LocalCadenceColors.current
     val haptics = LocalHapticFeedback.current
@@ -192,8 +197,6 @@ fun LibraryScreen(
     var playlistToDelete by remember { mutableStateOf<PlaylistEntity?>(null) }
     var showSortMenu by remember { mutableStateOf(false) }
     val ptrState = rememberPullToRefreshState()
-    val listState = rememberLazyListState()
-    val gridState = rememberLazyGridState()
     val isReducedMotion = rememberIsReducedMotion()
     val collapseFraction by remember {
         derivedStateOf {
@@ -334,6 +337,58 @@ fun LibraryScreen(
                 )
                 PlaylistListSort.OLDEST -> playlists.sortedWith(
                     compareByDescending<PlaylistEntity> { it.isPinned }.thenBy { it.createdAt }
+                )
+            }
+        }
+        val completedDownloads = remember(downloads) {
+            downloads.filter { it.status == DownloadStatus.COMPLETED.name }
+        }
+        val activeOrFailedDownloads = remember(downloads) {
+            downloads.filter { it.status != DownloadStatus.COMPLETED.name }
+        }
+        val hasPausedDownloads = remember(activeOrFailedDownloads) {
+            activeOrFailedDownloads.any { DownloadStatus.fromName(it.status) == DownloadStatus.PAUSED }
+        }
+        val groupedCollections = remember(completedDownloads) {
+            completedDownloads
+                .filter { it.collectionId.isNotBlank() && it.collectionTitle.isNotBlank() }
+                .groupBy { it.collectionId }
+        }
+        val groupedCollectionEntries = remember(groupedCollections) {
+            groupedCollections.entries.toList()
+        }
+        val groupedCollectionPairs = remember(groupedCollectionEntries) {
+            groupedCollectionEntries.chunked(2)
+        }
+        val offlineTracks = remember(completedDownloads) {
+            completedDownloads.map { e ->
+                Track(
+                    id = e.trackId,
+                    title = e.title,
+                    artist = e.artist,
+                    artworkUrl = e.localArtworkPath.ifBlank { e.artworkUrl },
+                    durationMs = e.durationMs,
+                    streamPageUrl = e.streamPageUrl,
+                    album = e.album,
+                    qualityLabel = AudioFormatHelper.formatExistingLabel(e.formatLabel)
+                )
+            }
+        }
+        val pinnedRows = remember(playlists, savedAlbums) {
+            val items: List<PinnedLibraryItem> =
+                playlists.filter { it.isPinned }.map { PinnedLibraryItem.PinnedPlaylist(it) } +
+                    savedAlbums.filter { it.isPinned }.map { PinnedLibraryItem.PinnedAlbum(it) }
+            items.chunked(2)
+        }
+        val historyTracks = remember(recentHistory) {
+            recentHistory.map {
+                Track(
+                    id = it.trackId,
+                    title = it.title,
+                    artist = it.artist,
+                    artworkUrl = it.artworkUrl,
+                    durationMs = it.durationMs,
+                    streamPageUrl = it.streamPageUrl
                 )
             }
         }
@@ -515,60 +570,14 @@ fun LibraryScreen(
                             span = { GridItemSpan(maxLineSpan) },
                             contentType = "sort_bar"
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "${playlists.size} playlists",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = extras.secondaryText
-                                )
-                                Box {
-                                    FilterChip(
-                                        selected = true,
-                                        onClick = { showSortMenu = true },
-                                        label = { Text(playlistListSort.label, fontWeight = FontWeight.SemiBold) },
-                                        leadingIcon = {
-                                            Icon(
-                                                Icons.Rounded.Sort,
-                                                contentDescription = "Sort playlists",
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = extras.elevatedSurface,
-                                            selectedLabelColor = extras.accent,
-                                            selectedLeadingIconColor = extras.accent
-                                        ),
-                                        border = null,
-                                        modifier = Modifier.testTag("playlists_sort_button")
-                                    )
-                                    DropdownMenu(
-                                        expanded = showSortMenu,
-                                        onDismissRequest = { showSortMenu = false }
-                                    ) {
-                                        PlaylistListSort.entries.forEach { option ->
-                                            DropdownMenuItem(
-                                                text = {
-                                                    Text(
-                                                        text = option.label,
-                                                        color = if (option == playlistListSort) extras.accent else MaterialTheme.colorScheme.onSurface,
-                                                        fontWeight = if (option == playlistListSort) FontWeight.Bold else FontWeight.Normal
-                                                    )
-                                                },
-                                                onClick = {
-                                                    showSortMenu = false
-                                                    onSelectPlaylistSort(option)
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                            PlaylistSortBar(
+                                playlistCount = playlists.size,
+                                selectedSort = playlistListSort,
+                                menuExpanded = showSortMenu,
+                                onToggleMenu = { showSortMenu = it },
+                                onSelectSort = onSelectPlaylistSort,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                            )
                         }
 
                         gridItems(
@@ -593,8 +602,8 @@ fun LibraryScreen(
                                 coverTheme = pl.coverTheme,
                                 previewArtworkUrls = previews
                             )
-                            var menuOpen by remember { mutableStateOf(false) }
-                            val cardInteraction = remember { MutableInteractionSource() }
+                            var menuOpen by remember(pl.id) { mutableStateOf(false) }
+                            val cardInteraction = remember(pl.id) { MutableInteractionSource() }
 
                             Column(
                                 modifier = Modifier
@@ -731,8 +740,8 @@ fun LibraryScreen(
                                 isPinned = album.isPinned,
                                 isAlbum = true
                             )
-                            var menuOpen by remember { mutableStateOf(false) }
-                            val albumInteraction = remember { MutableInteractionSource() }
+                            var menuOpen by remember(album.albumUrl) { mutableStateOf(false) }
+                            val albumInteraction = remember(album.albumUrl) { MutableInteractionSource() }
 
                             Column(
                                 modifier = Modifier
@@ -859,8 +868,8 @@ fun LibraryScreen(
                             key = { "gart_${it.artistKey}" },
                             contentType = { "artist_grid_card" }
                         ) { artist ->
-                            var menuOpen by remember { mutableStateOf(false) }
-                            val artistInteraction = remember { MutableInteractionSource() }
+                            var menuOpen by remember(artist.artistKey) { mutableStateOf(false) }
+                            val artistInteraction = remember(artist.artistKey) { MutableInteractionSource() }
 
                             Column(
                                 modifier = Modifier
@@ -993,9 +1002,6 @@ fun LibraryScreen(
         when (activeFilter) {
             LibraryFilter.NONE -> {
                 item(contentType = "menu") {
-                    val completedCount = remember(downloads) {
-                        downloads.count { it.status == DownloadStatus.COMPLETED.name }
-                    }
                     Column(modifier = Modifier.padding(top = 8.dp)) {
                         LibraryMenuRow("Playlists", Icons.AutoMirrored.Rounded.QueueMusic, playlists.size) {
                             onSelectFilter(LibraryFilter.PLAYLISTS)
@@ -1006,7 +1012,7 @@ fun LibraryScreen(
                         LibraryMenuRow("Artists", Icons.Rounded.Person, savedArtists.size) {
                             onSelectFilter(LibraryFilter.ARTISTS)
                         }
-                        LibraryMenuRow("Downloaded", Icons.Rounded.DownloadDone, completedCount) {
+                        LibraryMenuRow("Downloaded", Icons.Rounded.DownloadDone, completedDownloads.size) {
                             onSelectFilter(LibraryFilter.DOWNLOADED)
                         }
                         LibraryMenuRow("Favorites", Icons.Rounded.Star, favorites.size) {
@@ -1018,7 +1024,7 @@ fun LibraryScreen(
                     }
                 }
 
-                item {
+                item(contentType = "section_header") {
                     Spacer(modifier = Modifier.height(24.dp))
                     SectionHeader(
                         title = "Pinned",
@@ -1028,12 +1034,8 @@ fun LibraryScreen(
                     Spacer(modifier = Modifier.height(12.dp))
                 }
 
-                val pinnedItems: List<PinnedLibraryItem> =
-                    playlists.filter { it.isPinned }.map { PinnedLibraryItem.PinnedPlaylist(it) } +
-                        savedAlbums.filter { it.isPinned }.map { PinnedLibraryItem.PinnedAlbum(it) }
-
-                if (pinnedItems.isEmpty()) {
-                    item {
+                if (pinnedRows.isEmpty()) {
+                    item(contentType = "empty") {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1060,9 +1062,18 @@ fun LibraryScreen(
                         }
                     }
                 } else {
-                    val chunked = pinnedItems.chunked(2)
-                    items(chunked.size) { rowIdx ->
-                        val pair = chunked[rowIdx]
+                    items(
+                        items = pinnedRows,
+                        key = { pair ->
+                            "pin_row_" + pair.joinToString("_") { item ->
+                                when (item) {
+                                    is PinnedLibraryItem.PinnedPlaylist -> "pl_${item.entity.id}"
+                                    is PinnedLibraryItem.PinnedAlbum -> "alb_${item.entity.albumUrl.hashCode()}"
+                                }
+                            }
+                        },
+                        contentType = { "pinned_row" }
+                    ) { pair ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1214,88 +1225,27 @@ fun LibraryScreen(
 
             LibraryFilter.PLAYLISTS -> {
                 if (playlists.isEmpty()) {
-                    item {
+                    item(contentType = "empty") {
                         EmptyFilterState("No playlists yet", "Tap + above to create your first playlist.")
                     }
                 } else {
                     // Sort control bar
-                    item {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 20.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "${playlists.size} playlists",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = extras.secondaryText
-                            )
-                            Box {
-                                FilterChip(
-                                    selected = true,
-                                    onClick = { showSortMenu = true },
-                                    label = { Text(playlistListSort.label, fontWeight = FontWeight.SemiBold) },
-                                    leadingIcon = {
-                                        Icon(
-                                            Icons.Rounded.Sort,
-                                            contentDescription = "Sort playlists",
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = extras.elevatedSurface,
-                                        selectedLabelColor = extras.accent,
-                                        selectedLeadingIconColor = extras.accent
-                                    ),
-                                    border = null,
-                                    modifier = Modifier.testTag("playlists_sort_button")
-                                )
-                                DropdownMenu(
-                                    expanded = showSortMenu,
-                                    onDismissRequest = { showSortMenu = false }
-                                ) {
-                                    PlaylistListSort.entries.forEach { option ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    text = option.label,
-                                                    color = if (option == playlistListSort) extras.accent else MaterialTheme.colorScheme.onSurface,
-                                                    fontWeight = if (option == playlistListSort) FontWeight.Bold else FontWeight.Normal
-                                                )
-                                            },
-                                            onClick = {
-                                                showSortMenu = false
-                                                onSelectPlaylistSort(option)
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    val sortedPlaylists = when (playlistListSort) {
-                        PlaylistListSort.PINNED_RECENT -> playlists.sortedWith(
-                            compareByDescending<PlaylistEntity> { it.isPinned }.thenByDescending { it.updatedAt }
-                        )
-                        PlaylistListSort.NAME_ASC -> playlists.sortedWith(
-                            compareByDescending<PlaylistEntity> { it.isPinned }.thenBy { it.name.lowercase() }
-                        )
-                        PlaylistListSort.NAME_DESC -> playlists.sortedWith(
-                            compareByDescending<PlaylistEntity> { it.isPinned }.thenByDescending { it.name.lowercase() }
-                        )
-                        PlaylistListSort.MOST_SONGS -> playlists.sortedWith(
-                            compareByDescending<PlaylistEntity> { it.isPinned }
-                                .thenByDescending { playlistTrackCounts[it.id] ?: 0 }
-                        )
-                        PlaylistListSort.OLDEST -> playlists.sortedWith(
-                            compareByDescending<PlaylistEntity> { it.isPinned }.thenBy { it.createdAt }
+                    item(key = "list_pl_sort", contentType = "sort_bar") {
+                        PlaylistSortBar(
+                            playlistCount = playlists.size,
+                            selectedSort = playlistListSort,
+                            menuExpanded = showSortMenu,
+                            onToggleMenu = { showSortMenu = it },
+                            onSelectSort = onSelectPlaylistSort,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
                         )
                     }
 
-                    itemsIndexed(sortedPlaylists, key = { _, p -> "pl_${p.id}" }) { _, pl ->
+                    itemsIndexed(
+                        items = sortedPlaylists,
+                        key = { _, p -> "pl_${p.id}" },
+                        contentType = { _, _ -> "playlist_row" }
+                    ) { _, pl ->
                         val count = playlistTrackCounts[pl.id] ?: 0
                         val subtitle = buildString {
                             if (pl.isPinned) append("Pinned · ")
@@ -1426,14 +1376,18 @@ fun LibraryScreen(
 
             LibraryFilter.ALBUMS -> {
                 if (savedAlbums.isEmpty()) {
-                    item {
+                    item(contentType = "empty") {
                         EmptyFilterState(
                             "No saved albums yet",
                             "Open any album and tap Save Album to keep it in your library."
                         )
                     }
                 } else {
-                    itemsIndexed(savedAlbums, key = { _, a -> "alb_${a.albumUrl}" }) { _, album ->
+                    itemsIndexed(
+                        items = savedAlbums,
+                        key = { _, a -> "alb_${a.albumUrl}" },
+                        contentType = { _, _ -> "album_row" }
+                    ) { _, album ->
                         val summary = PlaylistSummary(
                             id = "album_${album.albumUrl.hashCode()}",
                             title = album.title,
@@ -1558,14 +1512,18 @@ fun LibraryScreen(
 
             LibraryFilter.ARTISTS -> {
                 if (savedArtists.isEmpty()) {
-                    item {
+                    item(contentType = "empty") {
                         EmptyFilterState(
                             "No saved artists yet",
                             "Open any artist page and tap Save Artist to add them here."
                         )
                     }
                 } else {
-                    itemsIndexed(savedArtists, key = { _, a -> "sart_${a.artistKey}" }) { _, artist ->
+                    itemsIndexed(
+                        items = savedArtists,
+                        key = { _, a -> "sart_${a.artistKey}" },
+                        contentType = { _, _ -> "artist_row" }
+                    ) { _, artist ->
                         var menuOpen by remember { mutableStateOf(false) }
 
                         Row(
@@ -1663,12 +1621,6 @@ fun LibraryScreen(
                         )
                     }
                 } else {
-                    val completedItems = downloads.filter { it.status == DownloadStatus.COMPLETED.name }
-                    val activeOrFailed = downloads.filter { it.status != DownloadStatus.COMPLETED.name }
-                    val groupedCollections = completedItems
-                        .filter { it.collectionId.isNotBlank() && it.collectionTitle.isNotBlank() }
-                        .groupBy { it.collectionId }
-
                     item(contentType = "storage_summary") {
                         Surface(
                             modifier = Modifier
@@ -1684,7 +1636,7 @@ fun LibraryScreen(
                             ) {
                                 Column {
                                     Text(
-                                        text = "${completedItems.size} songs offline",
+                                        text = "${completedDownloads.size} songs offline",
                                         style = MaterialTheme.typography.titleMedium,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
@@ -1704,8 +1656,7 @@ fun LibraryScreen(
                         }
                     }
 
-                    if (activeOrFailed.isNotEmpty()) {
-                        val hasPaused = activeOrFailed.any { DownloadStatus.fromName(it.status) == DownloadStatus.PAUSED }
+                    if (activeOrFailedDownloads.isNotEmpty()) {
                         item(contentType = "section_header") {
                             Spacer(modifier = Modifier.height(10.dp))
                             Row(
@@ -1716,10 +1667,10 @@ fun LibraryScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 SectionHeader(
-                                    title = if (hasPaused) "In Progress / Paused" else "In Progress / Failed",
+                                    title = if (hasPausedDownloads) "In Progress / Paused" else "In Progress / Failed",
                                     modifier = Modifier.weight(1f)
                                 )
-                                if (hasPaused) {
+                                if (hasPausedDownloads) {
                                     TextButton(
                                         onClick = {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1736,7 +1687,7 @@ fun LibraryScreen(
                                 }
                             }
                         }
-                        itemsIndexed(activeOrFailed, key = { _, d -> "dl_act_${d.trackId}" }, contentType = { _, _ -> "dl_row" }) { _, dl ->
+                        itemsIndexed(activeOrFailedDownloads, key = { _, d -> "dl_act_${d.trackId}" }, contentType = { _, _ -> "dl_row" }) { _, dl ->
                             val status = DownloadStatus.fromName(dl.status)
                             Row(
                                 modifier = Modifier
@@ -1825,17 +1776,16 @@ fun LibraryScreen(
                         }
                     }
 
-                    if (groupedCollections.isNotEmpty()) {
+                    if (groupedCollectionEntries.isNotEmpty()) {
                         item(contentType = "section_header") {
                             Spacer(modifier = Modifier.height(12.dp))
                             SectionHeader(title = "Albums & Playlists")
                             Spacer(modifier = Modifier.height(6.dp))
                         }
                         if (collectionViewMode == CollectionViewMode.GRID) {
-                            val pairs = groupedCollections.entries.toList().chunked(2)
                             itemsIndexed(
-                                items = pairs,
-                                key = { idx, pair -> "dl_col_row_${idx}_${pair.first().key}" },
+                                items = groupedCollectionPairs,
+                                key = { _, pair -> "dl_col_row_${pair.joinToString("_") { it.key }}" },
                                 contentType = { _, _ -> "dl_collection_grid_row" }
                             ) { _, pair ->
                                 Row(
@@ -1959,25 +1909,13 @@ fun LibraryScreen(
                         }
                     }
 
-                    if (completedItems.isNotEmpty()) {
-                        val offlineTracks = completedItems.map { e ->
-                            Track(
-                                id = e.trackId,
-                                title = e.title,
-                                artist = e.artist,
-                                artworkUrl = e.localArtworkPath.ifBlank { e.artworkUrl },
-                                durationMs = e.durationMs,
-                                streamPageUrl = e.streamPageUrl,
-                                album = e.album,
-                                qualityLabel = AudioFormatHelper.formatExistingLabel(e.formatLabel)
-                            )
-                        }
+                    if (completedDownloads.isNotEmpty()) {
                         item(contentType = "section_header") {
                             Spacer(modifier = Modifier.height(12.dp))
                             SectionHeader(title = "Songs")
                         }
                         itemsIndexed(offlineTracks, key = { _, t -> "dl_${t.id}" }, contentType = { _, _ -> "track_row" }) { idx, track ->
-                            val entity = completedItems[idx]
+                            val entity = completedDownloads[idx]
                             val metaLabel = buildString {
                                 val fmt = AudioFormatHelper.formatExistingLabel(entity.formatLabel)
                                 if (fmt.isNotBlank()) append("$fmt · ")
@@ -2043,16 +1981,6 @@ fun LibraryScreen(
             }
 
             LibraryFilter.HISTORY -> {
-                val historyTracks = recentHistory.map {
-                    Track(
-                        id = it.trackId,
-                        title = it.title,
-                        artist = it.artist,
-                        artworkUrl = it.artworkUrl,
-                        durationMs = it.durationMs,
-                        streamPageUrl = it.streamPageUrl
-                    )
-                }
                 if (historyTracks.isEmpty()) {
                     item(contentType = "empty") { EmptyFilterState("No listening history", "Your recent plays will show up here.") }
                 } else {
@@ -2135,6 +2063,70 @@ private fun LibraryMenuRow(
                 thickness = 0.5.dp,
                 color = extras.hairline
             )
+        }
+    }
+}
+
+@Composable
+private fun PlaylistSortBar(
+    playlistCount: Int,
+    selectedSort: PlaylistListSort,
+    menuExpanded: Boolean,
+    onToggleMenu: (Boolean) -> Unit,
+    onSelectSort: (PlaylistListSort) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val extras = LocalCadenceColors.current
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = if (playlistCount == 1) "1 playlist" else "$playlistCount playlists",
+            style = MaterialTheme.typography.labelMedium,
+            color = extras.secondaryText
+        )
+        Box {
+            FilterChip(
+                selected = true,
+                onClick = { onToggleMenu(true) },
+                label = { Text(selectedSort.label, fontWeight = FontWeight.SemiBold) },
+                leadingIcon = {
+                    Icon(
+                        Icons.Rounded.Sort,
+                        contentDescription = "Sort playlists",
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = extras.elevatedSurface,
+                    selectedLabelColor = extras.accent,
+                    selectedLeadingIconColor = extras.accent
+                ),
+                border = null,
+                modifier = Modifier.testTag("playlists_sort_button")
+            )
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { onToggleMenu(false) }
+            ) {
+                PlaylistListSort.entries.forEach { option ->
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = option.label,
+                                color = if (option == selectedSort) extras.accent else MaterialTheme.colorScheme.onSurface,
+                                fontWeight = if (option == selectedSort) FontWeight.Bold else FontWeight.Normal
+                            )
+                        },
+                        onClick = {
+                            onToggleMenu(false)
+                            onSelectSort(option)
+                        }
+                    )
+                }
+            }
         }
     }
 }

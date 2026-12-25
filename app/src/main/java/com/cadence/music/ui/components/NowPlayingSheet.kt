@@ -5,12 +5,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -35,9 +30,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -91,19 +88,26 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -175,9 +179,10 @@ fun NowPlayingSheet(
 ) {
     val track = playback.currentTrack ?: return
     val context = LocalContext.current
+    val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
-    var overlayMode by remember { mutableStateOf(NowPlayingOverlayMode.ARTWORK) }
-    var moreExpanded by remember { mutableStateOf(false) }
+    var overlayMode by rememberSaveable { mutableStateOf(NowPlayingOverlayMode.ARTWORK) }
+    var moreExpanded by rememberSaveable { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
         onVisibilityChange(true)
@@ -242,29 +247,71 @@ fun NowPlayingSheet(
     val isReducedMotion = rememberIsReducedMotion()
     val tintSpec = if (isReducedMotion) snap<Color>()
         else tween(MotionTokens.AmbientTintDurationMs, easing = MotionTokens.StandardEaseOut)
-    val animA by animateColorAsState(colorA, tintSpec, label = "meshA")
-    val animB by animateColorAsState(colorB, tintSpec, label = "meshB")
-    val animC by animateColorAsState(colorC, tintSpec, label = "meshC")
+    val animAState = animateColorAsState(colorA, tintSpec, label = "meshA")
+    val animBState = animateColorAsState(colorB, tintSpec, label = "meshB")
+    val animCState = animateColorAsState(colorC, tintSpec, label = "meshC")
 
-    // Pause infinite mesh drift automatically when manually paused, backgrounded, or reduced motion
+    // Persistent mesh drift phase (never resets when pausing/resuming or branching transitions)
     val isResumed = rememberIsAppResumed()
     val isArtExpanded = playback.isArtExpanded
     val shouldDriftMesh = isArtExpanded && isResumed && !isReducedMotion
-    val phaseState = if (shouldDriftMesh) {
-        val driftTransition = rememberInfiniteTransition(label = "mesh_drift")
-        driftTransition.animateFloat(
-            initialValue = 0f,
-            targetValue = (2f * Math.PI).toFloat(),
-            animationSpec = infiniteRepeatable(tween(18_000, easing = LinearEasing), RepeatMode.Restart),
-            label = "mesh_phase"
-        )
-    } else {
-        remember { mutableFloatStateOf(0f) }
+    val phaseState = remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(shouldDriftMesh) {
+        if (!shouldDriftMesh) return@LaunchedEffect
+        val twoPi = (2.0 * Math.PI).toFloat()
+        val speedRadPerSec = twoPi / 18f
+        var lastNanos = 0L
+        while (true) {
+            withFrameNanos { nowNanos ->
+                if (lastNanos != 0L) {
+                    val dtSec = ((nowNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.1f)
+                    phaseState.floatValue = (phaseState.floatValue + dtSec * speedRadPerSec) % twoPi
+                }
+                lastNanos = nowNanos
+            }
+        }
     }
 
-    // Drag-down-to-dismiss state (isolated to header & artwork surface, never fights Lyrics/Queue scroll)
+    // Shared density-scaled drag-down-to-dismiss gesture with VelocityTracker
     val coroutineScope = rememberCoroutineScope()
     val dismissOffsetY = remember { Animatable(0f) }
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+    val latestHaptic by rememberUpdatedState(haptic)
+    val dismissDistanceThresholdPx = with(density) { 100.dp.toPx() }
+    val dismissVelocityThresholdPx = with(density) { 900.dp.toPx() }
+    val dismissDragModifier = remember(dismissOffsetY, coroutineScope, dismissDistanceThresholdPx, dismissVelocityThresholdPx) {
+        Modifier.pointerInput(dismissDistanceThresholdPx, dismissVelocityThresholdPx) {
+            val velocityTracker = VelocityTracker()
+            detectVerticalDragGestures(
+                onDragStart = {
+                    velocityTracker.resetTracking()
+                },
+                onDragEnd = {
+                    val velocityY = velocityTracker.calculateVelocity().y
+                    if (dismissOffsetY.value > dismissDistanceThresholdPx || velocityY > dismissVelocityThresholdPx) {
+                        latestHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestOnDismiss()
+                    } else {
+                        coroutineScope.launch {
+                            dismissOffsetY.animateTo(0f, MotionTokens.AppleSpringFluid)
+                        }
+                    }
+                },
+                onDragCancel = {
+                    coroutineScope.launch {
+                        dismissOffsetY.animateTo(0f, MotionTokens.AppleSpringFluid)
+                    }
+                },
+                onVerticalDrag = { change, dragAmount ->
+                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                    coroutineScope.launch {
+                        val next = (dismissOffsetY.value + dragAmount).coerceAtLeast(0f)
+                        dismissOffsetY.snapTo(next)
+                    }
+                }
+            )
+        }
+    }
 
     val favScaleAnim = remember { Animatable(1f) }
     LaunchedEffect(isFavorite, isReducedMotion) {
@@ -325,7 +372,7 @@ fun NowPlayingSheet(
                 .artworkBackdropBlur(radiusDp = 44.dp)
         )
 
-        // Pre-cached Palette Mesh Gradient (zero per-frame Brush allocations!)
+        // Pre-cached tintable Palette Mesh Gradient (zero per-frame Brush allocations even during color fades!)
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -334,13 +381,13 @@ fun NowPlayingSheet(
                     val h = size.height
                     val radiusA = maxOf(w, h) * 0.72f
                     val radiusB = maxOf(w, h) * 0.68f
-                    val brushA = Brush.radialGradient(
-                        colors = listOf(animA.copy(alpha = 0.92f), Color.Transparent),
+                    val whiteMaskA = Brush.radialGradient(
+                        colors = listOf(Color.White.copy(alpha = 0.92f), Color.Transparent),
                         center = Offset.Zero,
                         radius = radiusA
                     )
-                    val brushB = Brush.radialGradient(
-                        colors = listOf(animB.copy(alpha = 0.88f), Color.Transparent),
+                    val whiteMaskB = Brush.radialGradient(
+                        colors = listOf(Color.White.copy(alpha = 0.88f), Color.Transparent),
                         center = Offset.Zero,
                         radius = radiusB
                     )
@@ -351,20 +398,29 @@ fun NowPlayingSheet(
                             Color.Black.copy(alpha = 0.56f)
                         )
                     )
-                    val baseFill = animC.copy(alpha = 0.60f)
 
                     onDrawBehind {
-                        val phase = phaseState.value
-                        drawRect(color = baseFill)
+                        val phase = phaseState.floatValue
+                        drawRect(color = animCState.value.copy(alpha = 0.60f))
                         val ax = w * (0.28f + 0.16f * cos(phase))
                         val ay = h * (0.24f + 0.10f * sin(phase))
                         translate(left = ax, top = ay) {
-                            drawCircle(brush = brushA, radius = radiusA, center = Offset.Zero)
+                            drawCircle(
+                                brush = whiteMaskA,
+                                radius = radiusA,
+                                center = Offset.Zero,
+                                colorFilter = ColorFilter.tint(animAState.value, BlendMode.Modulate)
+                            )
                         }
                         val bx = w * (0.76f + 0.14f * sin(phase * 1.1f))
                         val by = h * (0.62f + 0.12f * cos(phase * 0.9f))
                         translate(left = bx, top = by) {
-                            drawCircle(brush = brushB, radius = radiusB, center = Offset.Zero)
+                            drawCircle(
+                                brush = whiteMaskB,
+                                radius = radiusB,
+                                center = Offset.Zero,
+                                colorFilter = ColorFilter.tint(animBState.value, BlendMode.Modulate)
+                            )
                         }
                         drawRect(brush = scrimBrush)
                     }
@@ -385,31 +441,7 @@ fun NowPlayingSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .pointerInput(Unit) {
-                        detectVerticalDragGestures(
-                            onDragEnd = {
-                                if (dismissOffsetY.value > 220f) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onDismiss()
-                                } else {
-                                    coroutineScope.launch {
-                                        dismissOffsetY.animateTo(0f, MotionTokens.AppleSpringFluid)
-                                    }
-                                }
-                            },
-                            onDragCancel = {
-                                coroutineScope.launch {
-                                    dismissOffsetY.animateTo(0f, MotionTokens.AppleSpringFluid)
-                                }
-                            },
-                            onVerticalDrag = { _, dragAmount ->
-                                coroutineScope.launch {
-                                    val next = (dismissOffsetY.value + dragAmount).coerceAtLeast(0f)
-                                    dismissOffsetY.snapTo(next)
-                                }
-                            }
-                        )
-                    }
+                    .then(dismissDragModifier)
                     .padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -562,35 +594,11 @@ fun NowPlayingSheet(
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .pointerInput(Unit) {
-                                        detectVerticalDragGestures(
-                                            onDragEnd = {
-                                                if (dismissOffsetY.value > 200f) {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    onDismiss()
-                                                } else {
-                                                    coroutineScope.launch {
-                                                        dismissOffsetY.animateTo(0f, MotionTokens.AppleSpringFluid)
-                                                    }
-                                                }
-                                            },
-                                            onDragCancel = {
-                                                coroutineScope.launch {
-                                                    dismissOffsetY.animateTo(0f, MotionTokens.AppleSpringFluid)
-                                                }
-                                            },
-                                            onVerticalDrag = { _, dragAmount ->
-                                                coroutineScope.launch {
-                                                    val next = (dismissOffsetY.value + dragAmount).coerceAtLeast(0f)
-                                                    dismissOffsetY.snapTo(next)
-                                                }
-                                            }
-                                        )
-                                    }
+                                    .then(dismissDragModifier)
                                     .padding(horizontal = 30.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                // Lightweight pre-cached radial glow instead of heavy animated Modifier.shadow
+                                // Lightweight pre-cached radial glow tinted via ColorFilter (zero per-frame Brush allocations)
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -602,20 +610,22 @@ fun NowPlayingSheet(
                                         }
                                         .drawWithCache {
                                             val glowRadius = size.maxDimension * 0.62f
-                                            val glowBrush = Brush.radialGradient(
+                                            val glowCenter = Offset(size.width / 2f, size.height * 0.56f)
+                                            val glowMask = Brush.radialGradient(
                                                 colors = listOf(
-                                                    animA.copy(alpha = 0.62f),
-                                                    animA.copy(alpha = 0.18f),
+                                                    Color.White.copy(alpha = 0.62f),
+                                                    Color.White.copy(alpha = 0.18f),
                                                     Color.Transparent
                                                 ),
-                                                center = Offset(size.width / 2f, size.height * 0.56f),
+                                                center = glowCenter,
                                                 radius = glowRadius
                                             )
                                             onDrawBehind {
                                                 drawCircle(
-                                                    brush = glowBrush,
+                                                    brush = glowMask,
                                                     radius = glowRadius,
-                                                    center = Offset(size.width / 2f, size.height * 0.56f)
+                                                    center = glowCenter,
+                                                    colorFilter = ColorFilter.tint(animAState.value, BlendMode.Modulate)
                                                 )
                                             }
                                         }
@@ -625,7 +635,6 @@ fun NowPlayingSheet(
                                         contentDescription = track.title,
                                         shape = RoundedCornerShape(18.dp),
                                         iconSize = 64.dp,
-                                        preferHighRes = true,
                                         cacheTier = ArtworkCacheTier.FULL,
                                         disableCrossfade = true,
                                         backgroundColor = Color(0xFF141417),
@@ -694,21 +703,26 @@ fun NowPlayingSheet(
                             maxLines = 1,
                             modifier = Modifier.basicMarquee()
                         )
-                        Text(
-                            text = track.artist,
-                            color = Color.White.copy(alpha = 0.78f),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Normal,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        Box(
                             modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 .clip(RoundedCornerShape(6.dp))
                                 .clickable {
                                     onDismiss()
                                     onOpenArtist(track)
-                                }
-                                .padding(vertical = 2.dp)
-                        )
+                                },
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            Text(
+                                text = track.artist,
+                                color = Color.White.copy(alpha = 0.78f),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(vertical = 2.dp)
+                            )
+                        }
                     }
                     IconButton(
                         onClick = {
@@ -767,17 +781,21 @@ fun NowPlayingSheet(
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 48.dp)
                         .padding(horizontal = 28.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(10.dp))
                         .clickable { onRetryStream() },
                     shape = RoundedCornerShape(10.dp),
                     color = Color(0x44FF2D55)
                 ) {
-                    Text(
-                        text = "${playback.errorMessage}  Tap to retry",
-                        color = Color.White,
-                        style = MaterialTheme.typography.labelMedium,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                    )
+                    Box(contentAlignment = Alignment.CenterStart) {
+                        Text(
+                            text = "${playback.errorMessage}  Tap to retry",
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)
+                        )
+                    }
                 }
             }
 
@@ -1091,13 +1109,14 @@ fun NowPlayingSheet(
 
                 Surface(
                     modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         .clip(RoundedCornerShape(16.dp))
                         .clickable { onOpenOutputPicker() }
                         .testTag("now_playing_output_button"),
                     color = Color.White.copy(alpha = 0.14f)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
@@ -1187,11 +1206,18 @@ private fun SleepTimerDialog(
         onDismissRequest = onDismiss,
         title = { Text("Sleep Timer", fontWeight = FontWeight.Bold) },
         text = {
+            val activeMinutes = (current as? SleepTimerState.Countdown)?.let { countdown ->
+                AppConfig.SLEEP_TIMER_OPTIONS_MINUTES.firstOrNull { mins ->
+                    countdown.remainingMs in ((mins - 1) * 60_000L + 1L)..(mins * 60_000L)
+                }
+            }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 AppConfig.SLEEP_TIMER_OPTIONS_MINUTES.forEach { minutes ->
+                    val isActiveOption = activeMinutes == minutes
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .clickable { onSelectMinutes(minutes) }
                             .padding(horizontal = 12.dp, vertical = 12.dp),
@@ -1200,8 +1226,18 @@ private fun SleepTimerDialog(
                         Text(
                             text = "$minutes minutes",
                             style = MaterialTheme.typography.titleMedium,
+                            color = if (isActiveOption) Color(0xFFFF2D55) else MaterialTheme.colorScheme.onSurface,
+                            fontWeight = if (isActiveOption) FontWeight.Bold else FontWeight.Normal,
                             modifier = Modifier.weight(1f)
                         )
+                        if (isActiveOption && current is SleepTimerState.Countdown) {
+                            Text(
+                                text = formatTime(current.remainingMs),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFFFF2D55),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
                 Row(

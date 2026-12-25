@@ -34,16 +34,20 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -99,13 +103,18 @@ fun LyricsOverlay(
 
                     target is LyricsResult.Synced -> {
                         val snapState = progressFlow?.collectAsStateWithLifecycle()
-                        val effectiveProvider: () -> Long = remember(trackId, positionMs, snapState, positionMsProvider) {
-                            positionMsProvider ?: {
-                                if (snapState != null) {
-                                    val snap = snapState.value
-                                    if (trackId == null || snap.trackId == trackId) snap.positionMs else 0L
-                                } else {
-                                    positionMs
+                        val latestFallbackPosMs by rememberUpdatedState(positionMs)
+                        val latestExternalProvider by rememberUpdatedState(positionMsProvider)
+                        val effectiveProvider: () -> Long = remember(trackId, snapState) {
+                            {
+                                val ext = latestExternalProvider
+                                when {
+                                    ext != null -> ext()
+                                    snapState != null -> {
+                                        val snap = snapState.value
+                                        if (trackId == null || snap.trackId == trackId) snap.positionMs else 0L
+                                    }
+                                    else -> latestFallbackPosMs
                                 }
                             }
                         }
@@ -205,10 +214,15 @@ private fun SyncedLyricsList(
     onSeek: (Long) -> Unit
 ) {
     val listState = rememberLazyListState()
-    // Reads positionMsProvider() strictly inside derivedStateOf — never recreated on progress ticks!
+    val layoutDirection = LocalLayoutDirection.current
+    val lineTransformOrigin = remember(layoutDirection) {
+        TransformOrigin(if (layoutDirection == LayoutDirection.Rtl) 1f else 0f, 0.5f)
+    }
+    val latestPositionProvider by rememberUpdatedState(positionMsProvider)
+    // Reads latestPositionProvider() strictly inside derivedStateOf — never recreated on progress ticks!
     val activeIndex by remember(lyrics) {
         derivedStateOf {
-            val pos = positionMsProvider()
+            val pos = latestPositionProvider()
             val idx = lyrics.lines.indexOfLast { it.timeMs <= pos + 150L }
             idx.coerceAtLeast(0)
         }
@@ -285,7 +299,7 @@ private fun SyncedLyricsList(
                         val s = scaleState.value
                         scaleX = s
                         scaleY = s
-                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0.5f)
+                        transformOrigin = lineTransformOrigin
                     }
                     .clip(RoundedCornerShape(10.dp))
                     .clickable { onSeek(line.timeMs) }

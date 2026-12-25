@@ -183,6 +183,9 @@ fun SearchScreen(
             SearchFilter.entries.filter { it != SearchFilter.VIDEOS }
         }
     }
+    val dedupedSuggestions = remember(suggestions) { suggestions.distinct() }
+    val recentSearchesPreview = remember(recentSearches) { recentSearches.take(8) }
+    val moodRows = remember(moods) { moods.chunked(2) }
 
     // Fresh submitted search starts cleanly at top
     LaunchedEffect(isSearching) {
@@ -310,8 +313,8 @@ fun SearchScreen(
         }
 
         // Live debounced suggestions
-        if (suggestions.isNotEmpty() && (!hasSearched || isSearching.not())) {
-            item {
+        if (dedupedSuggestions.isNotEmpty() && !hasSearched && !isSearching) {
+            item(contentType = "search_query_suggestion") {
                 Column {
                     Row(
                         modifier = Modifier
@@ -347,7 +350,11 @@ fun SearchScreen(
                     )
                 }
             }
-            items(suggestions) { suggestion ->
+            items(
+                items = dedupedSuggestions,
+                key = { "sug_$it" },
+                contentType = { "suggestion_row" }
+            ) { suggestion ->
                 Column {
                     Row(
                         modifier = Modifier
@@ -403,7 +410,7 @@ fun SearchScreen(
                     )
                 }
                 items(
-                    items = recentSearches.take(8),
+                    items = recentSearchesPreview,
                     key = { "rs_${it.query}" },
                     contentType = { "recent_search_row" }
                 ) { entry ->
@@ -461,7 +468,11 @@ fun SearchScreen(
                 SectionHeader(title = "Browse Categories")
                 Spacer(modifier = Modifier.height(12.dp))
             }
-            items(moods.chunked(2), contentType = { "mood_row" }) { pair ->
+            items(
+                items = moodRows,
+                key = { pair -> "mood_row_${pair.joinToString("_") { it.title }}" },
+                contentType = { "mood_row" }
+            ) { pair ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -501,12 +512,16 @@ fun SearchScreen(
             }
         } else {
             // Filter tabs (Videos chip appears strictly in Music & Videos mode)
-            item {
+            item(contentType = "search_filter_bar") {
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(visibleFilters) { f ->
+                    items(
+                        items = visibleFilters,
+                        key = { "filter_${it.name}" },
+                        contentType = { "filter_chip" }
+                    ) { f ->
                         val selected = f == filter
                         FilterChip(
                             selected = selected,
@@ -528,19 +543,19 @@ fun SearchScreen(
             }
 
             if (errorMessage != null) {
-                item {
+                item(contentType = "search_error_banner") {
                     Spacer(modifier = Modifier.height(8.dp))
                     OfflineBanner(message = errorMessage, onRetry = { onSubmitSearch(null) })
                 }
             }
 
             if (isSearching) {
-                item {
+                item(contentType = "search_loading") {
                     Spacer(modifier = Modifier.height(10.dp))
                     ListShimmerSkeleton(rows = 7)
                 }
             } else if (results.isEmpty && hasSearched && errorMessage == null) {
-                item {
+                item(contentType = "search_empty") {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -575,7 +590,7 @@ fun SearchScreen(
                 val showPlaylists = filter == SearchFilter.ALL || filter == SearchFilter.PLAYLISTS
 
                 if (showSongs && results.songs.isNotEmpty()) {
-                    item {
+                    item(contentType = "section_header") {
                         Spacer(modifier = Modifier.height(8.dp))
                         SectionHeader(title = "Songs")
                     }
@@ -606,7 +621,7 @@ fun SearchScreen(
                 }
 
                 if (showVideos && results.videos.isNotEmpty()) {
-                    item {
+                    item(contentType = "section_header") {
                         Spacer(modifier = Modifier.height(16.dp))
                         SectionHeader(title = "Videos")
                     }
@@ -637,12 +652,16 @@ fun SearchScreen(
                 }
 
                 if (showArtists && results.artists.isNotEmpty()) {
-                    item {
+                    item(contentType = "section_header") {
                         Spacer(modifier = Modifier.height(16.dp))
                         SectionHeader(title = "Artists")
                         Spacer(modifier = Modifier.height(8.dp))
                     }
-                    items(results.artists, key = { "ar_${it.id}" }) { artist ->
+                    items(
+                        items = results.artists,
+                        key = { "ar_${it.id}" },
+                        contentType = { "artist_row" }
+                    ) { artist ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -676,23 +695,31 @@ fun SearchScreen(
                 }
 
                 if (showAlbums && results.albums.isNotEmpty()) {
-                    item {
+                    item(contentType = "section_header") {
                         Spacer(modifier = Modifier.height(16.dp))
                         SectionHeader(title = "Albums")
                         Spacer(modifier = Modifier.height(8.dp))
                     }
-                    items(results.albums, key = { "al_${it.id}" }) { album ->
+                    items(
+                        items = results.albums,
+                        key = { "al_${it.id}" },
+                        contentType = { "album_row" }
+                    ) { album ->
                         PlaylistSearchRow(album) { onOpenPlaylist(album) }
                     }
                 }
 
                 if (showPlaylists && results.playlists.isNotEmpty()) {
-                    item {
+                    item(contentType = "section_header") {
                         Spacer(modifier = Modifier.height(16.dp))
                         SectionHeader(title = "Playlists")
                         Spacer(modifier = Modifier.height(8.dp))
                     }
-                    items(results.playlists, key = { "pl_${it.id}" }) { pl ->
+                    items(
+                        items = results.playlists,
+                        key = { "pl_${it.id}" },
+                        contentType = { "playlist_row" }
+                    ) { pl ->
                         PlaylistSearchRow(pl) { onOpenPlaylist(pl) }
                     }
                 }

@@ -15,16 +15,21 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -169,6 +174,8 @@ fun ArtistDetailScreen(
             )
         }
     ) {
+    val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -177,10 +184,8 @@ fun ArtistDetailScreen(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = {}
-            )
-            .windowInsetsPadding(WindowInsets.statusBars)
-            .windowInsetsPadding(WindowInsets.navigationBars),
-        contentPadding = PaddingValues(bottom = 120.dp)
+            ),
+        contentPadding = PaddingValues(top = statusBarTop, bottom = 120.dp + navBarBottom)
     ) {
         item(contentType = "artist_header") {
             val hasBanner = state.artist.bannerUrl.isNotBlank()
@@ -491,9 +496,10 @@ fun PlaylistDetailScreen(
     val animTop by animateColorAsState(targetTop, tintSpec, label = "pl_wall_top")
     val animMid by animateColorAsState(targetMid, tintSpec, label = "pl_wall_mid")
 
-    val totalDurationMs = remember(state.tracks) { state.tracks.sumOf { it.durationMs.coerceAtLeast(0L) } }
+    val displayTracks = remember(state.tracks) { state.tracks.distinctBy { it.id } }
+    val totalDurationMs = remember(displayTracks) { displayTracks.sumOf { it.durationMs.coerceAtLeast(0L) } }
     val totalMinutes = (totalDurationMs / 60_000L).coerceAtLeast(0L)
-    val existingIds = remember(state.tracks) { state.tracks.map { it.id }.toSet() }
+    val existingIds = remember(displayTracks) { displayTracks.map { it.id }.toSet() }
     val collectionId = state.summary.id
     val collectionTitle = state.summary.title
 
@@ -652,6 +658,7 @@ fun PlaylistDetailScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .imePadding()
                     .heightIn(min = 380.dp, max = 640.dp)
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 24.dp),
@@ -751,6 +758,7 @@ fun PlaylistDetailScreen(
             )
         }
     ) {
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -759,9 +767,8 @@ fun PlaylistDetailScreen(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = {}
-            )
-            .windowInsetsPadding(WindowInsets.navigationBars),
-        contentPadding = PaddingValues(bottom = 140.dp)
+            ),
+        contentPadding = PaddingValues(bottom = 140.dp + navBarBottom)
     ) {
         // Apple Music-style Transition Wall Art Header
         item(contentType = "playlist_header") {
@@ -1097,8 +1104,8 @@ fun PlaylistDetailScreen(
             }
         } else {
             itemsIndexed(
-                items = state.tracks,
-                key = { idx, t -> "pt_${idx}_${t.id}" },
+                items = displayTracks,
+                key = { _, t -> "pt_${t.id}" },
                 contentType = { _, _ -> "track_row" }
             ) { idx, track ->
                 val dlEntity = downloadMap[track.id]
@@ -1117,7 +1124,7 @@ fun PlaylistDetailScreen(
                         track = track,
                         isCurrent = track.id == currentTrackId,
                         isFavorite = track.id in favoriteIds,
-                        onClick = { onPlayTracks(state.tracks, idx, "$scopePrefix:${state.summary.id}") },
+                        onClick = { onPlayTracks(displayTracks, idx, "$scopePrefix:${state.summary.id}") },
                         onPlayNext = { onPlayNext(track) },
                         onAddToQueue = { onAddToQueue(track) },
                         onToggleFavorite = { onToggleFavorite(track) },
@@ -1127,7 +1134,7 @@ fun PlaylistDetailScreen(
                         onMoveUp = if (isLocal && idx > 0) {
                             { onMoveTrack(state.summary.localPlaylistId, idx, idx - 1) }
                         } else null,
-                        onMoveDown = if (isLocal && idx < state.tracks.lastIndex) {
+                        onMoveDown = if (isLocal && idx < displayTracks.lastIndex) {
                             { onMoveTrack(state.summary.localPlaylistId, idx, idx + 1) }
                         } else null,
                         onRemoveFromPlaylist = if (isLocal) {
@@ -1360,6 +1367,16 @@ fun SettingsScreen(
         )
     }
 
+    val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val isReducedMotion = rememberIsReducedMotion()
+    val chipColorSpec = remember(isReducedMotion) {
+        if (isReducedMotion) {
+            snap()
+        } else {
+            tween<Color>(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut)
+        }
+    }
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -1368,13 +1385,16 @@ fun SettingsScreen(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = {}
-            )
-            .windowInsetsPadding(WindowInsets.statusBars)
-            .windowInsetsPadding(WindowInsets.navigationBars),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 120.dp),
+            ),
+        contentPadding = PaddingValues(
+            start = 20.dp,
+            end = 20.dp,
+            top = 12.dp + statusBarTop,
+            bottom = 120.dp + navBarBottom
+        ),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        item {
+        item(contentType = "settings_header") {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onBack, modifier = Modifier.testTag("settings_back_button")) {
                     Icon(
@@ -1392,7 +1412,7 @@ fun SettingsScreen(
         }
 
         // APPEARANCE
-        item {
+        item(contentType = "settings_appearance") {
             SettingsGroupHeader("APPEARANCE")
             Spacer(modifier = Modifier.height(8.dp))
             Surface(
@@ -1411,7 +1431,7 @@ fun SettingsScreen(
         }
 
         // PLAYBACK & CONTENT
-        item {
+        item(contentType = "settings_playback") {
             SettingsGroupHeader("PLAYBACK & CONTENT")
             Spacer(modifier = Modifier.height(8.dp))
             Surface(
@@ -1438,41 +1458,23 @@ fun SettingsScreen(
                             color = extras.secondaryText
                         )
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        com.cadence.music.data.model.ContentSourceMode.entries.forEach { mode ->
-                            val selected = prefs.contentSourceMode == mode
-                            Surface(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable { onSelectContentSource(mode) }
-                                    .testTag("settings_content_source_${mode.name.lowercase()}"),
-                                color = if (selected) extras.accent else MaterialTheme.colorScheme.surfaceContainerHighest
-                            ) {
-                                Box(
-                                    modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = if (mode == com.cadence.music.data.model.ContentSourceMode.OFFICIAL_MUSIC_ONLY) {
-                                            "Official Music"
-                                        } else {
-                                            "Music & Videos"
-                                        },
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                    SegmentedChipRow(
+                        options = com.cadence.music.data.model.ContentSourceMode.entries,
+                        selectedOption = prefs.contentSourceMode,
+                        labelFor = { mode ->
+                            if (mode == com.cadence.music.data.model.ContentSourceMode.OFFICIAL_MUSIC_ONLY) {
+                                "Official Music"
+                            } else {
+                                "Music & Videos"
                             }
-                        }
-                    }
+                        },
+                        keyFor = { it.name },
+                        testTagFor = { "settings_content_source_${it.name.lowercase()}" },
+                        onSelect = onSelectContentSource,
+                        shape = RoundedCornerShape(12.dp),
+                        useLargeLabel = true,
+                        colorSpec = chipColorSpec
+                    )
                 }
             }
             Spacer(modifier = Modifier.height(10.dp))
@@ -1517,7 +1519,7 @@ fun SettingsScreen(
         }
 
         // STREAMING AUDIO QUALITY
-        item {
+        item(contentType = "settings_stream_quality") {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -1542,40 +1544,21 @@ fun SettingsScreen(
                             color = extras.secondaryText
                         )
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        AudioQualityPreset.entries.forEach { preset ->
-                            val selected = prefs.streamingQuality == preset
-                            Surface(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .clickable { onSelectStreamingQuality(preset) }
-                                    .testTag("settings_stream_quality_${preset.name.lowercase()}"),
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (selected) extras.accent else MaterialTheme.colorScheme.surfaceContainerHighest
-                            ) {
-                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
-                                    Text(
-                                        text = preset.label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    SegmentedChipRow(
+                        options = AudioQualityPreset.entries,
+                        selectedOption = prefs.streamingQuality,
+                        labelFor = { it.label },
+                        keyFor = { it.name },
+                        testTagFor = { "settings_stream_quality_${it.name.lowercase()}" },
+                        onSelect = onSelectStreamingQuality,
+                        colorSpec = chipColorSpec
+                    )
                 }
             }
         }
 
         // CROSSFADE
-        item {
+        item(contentType = "settings_crossfade") {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -1600,60 +1583,22 @@ fun SettingsScreen(
                             color = extras.secondaryText
                         )
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val isReducedMotion = rememberIsReducedMotion()
-                        val chipColorSpec = if (isReducedMotion) {
-                            snap()
-                        } else {
-                            tween<Color>(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut)
-                        }
-                        AppConfig.CROSSFADE_OPTIONS_SECONDS.forEach { seconds ->
-                            val selected = prefs.crossfadeSeconds == seconds
-                            val chipInteraction = remember { MutableInteractionSource() }
-                            val containerColor by animateColorAsState(
-                                targetValue = if (selected) extras.accent else MaterialTheme.colorScheme.surfaceContainerHighest,
-                                animationSpec = chipColorSpec,
-                                label = "crossfade_chip_bg_$seconds"
-                            )
-                            val labelColor by animateColorAsState(
-                                targetValue = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
-                                animationSpec = chipColorSpec,
-                                label = "crossfade_chip_fg_$seconds"
-                            )
-                            Surface(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .pressScale(chipInteraction, pressedScale = 0.94f)
-                                    .clickable(
-                                        interactionSource = chipInteraction,
-                                        indication = androidx.compose.material3.ripple()
-                                    ) { onSelectCrossfadeSeconds(seconds) }
-                                    .testTag("settings_crossfade_$seconds"),
-                                shape = RoundedCornerShape(10.dp),
-                                color = containerColor
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = if (seconds == 0) "Off" else "${seconds}s",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        color = labelColor,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    SegmentedChipRow(
+                        options = AppConfig.CROSSFADE_OPTIONS_SECONDS,
+                        selectedOption = prefs.crossfadeSeconds,
+                        labelFor = { seconds -> if (seconds == 0) "Off" else "${seconds}s" },
+                        keyFor = { it },
+                        testTagFor = { "settings_crossfade_$it" },
+                        onSelect = onSelectCrossfadeSeconds,
+                        colorSpec = chipColorSpec,
+                        animateSelection = true
+                    )
                 }
             }
         }
 
         // OFFLINE & DOWNLOADS
-        item {
+        item(contentType = "settings_downloads") {
             SettingsGroupHeader("OFFLINE & DOWNLOADS")
             Spacer(modifier = Modifier.height(8.dp))
             Surface(
@@ -1681,34 +1626,15 @@ fun SettingsScreen(
                                 color = extras.secondaryText
                             )
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            AudioQualityPreset.entries.forEach { preset ->
-                                val selected = prefs.downloadQuality == preset
-                                Surface(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .clickable { onSelectDownloadQuality(preset) }
-                                        .testTag("settings_download_quality_${preset.name.lowercase()}"),
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = if (selected) extras.accent else MaterialTheme.colorScheme.surfaceContainerHighest
-                                ) {
-                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
-                                        Text(
-                                            text = preset.label,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                            color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                        SegmentedChipRow(
+                            options = AudioQualityPreset.entries,
+                            selectedOption = prefs.downloadQuality,
+                            labelFor = { it.label },
+                            keyFor = { it.name },
+                            testTagFor = { "settings_download_quality_${it.name.lowercase()}" },
+                            onSelect = onSelectDownloadQuality,
+                            colorSpec = chipColorSpec
+                        )
                     }
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = extras.hairline)
                     SettingSwitchRow(
@@ -1829,7 +1755,7 @@ fun SettingsScreen(
         }
 
         // LYRICS & DISPLAY
-        item {
+        item(contentType = "settings_lyrics") {
             SettingsGroupHeader("LYRICS & DISPLAY")
             Spacer(modifier = Modifier.height(8.dp))
             Surface(
@@ -1858,7 +1784,7 @@ fun SettingsScreen(
         }
 
         // DISCOVERY & REGION (full-width card)
-        item {
+        item(contentType = "settings_region") {
             SettingsGroupHeader("DISCOVERY & REGION")
             Spacer(modifier = Modifier.height(8.dp))
             Surface(
@@ -1885,44 +1811,23 @@ fun SettingsScreen(
                             color = extras.secondaryText
                         )
                     }
-                    val regions = listOf(
-                        listOf("IN", "US", "GB", "CA"),
-                        listOf("AU", "JP", "DE", "BR")
-                    )
-                    regions.forEach { rowRegions ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            rowRegions.forEach { region ->
-                                val selected = prefs.countryCode == region
-                                Surface(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .clickable { onSelectRegion(region) },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = if (selected) extras.accent else MaterialTheme.colorScheme.surfaceContainerHighest
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = region,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                            color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                    RegionRows.forEach { rowRegions ->
+                        SegmentedChipRow(
+                            options = rowRegions,
+                            selectedOption = prefs.countryCode,
+                            labelFor = { it },
+                            keyFor = { it },
+                            testTagFor = { "settings_region_${it.lowercase()}" },
+                            onSelect = onSelectRegion,
+                            colorSpec = chipColorSpec
+                        )
                     }
                 }
             }
         }
 
         // RECOMMENDATION COOLDOWN (full-width card)
-        item {
+        item(contentType = "settings_cooldown") {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -1947,38 +1852,21 @@ fun SettingsScreen(
                             color = extras.secondaryText
                         )
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        listOf(0 to "Off", 1 to "1h", 3 to "3h", 6 to "6h", 12 to "12h").forEach { (hours, label) ->
-                            val selected = prefs.cooldownHours == hours
-                            Surface(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .clickable { onSelectCooldownHours(hours) },
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (selected) extras.accent else MaterialTheme.colorScheme.surfaceContainerHighest
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    SegmentedChipRow(
+                        options = CooldownOptions,
+                        selectedOption = CooldownOptions.firstOrNull { it.first == prefs.cooldownHours },
+                        labelFor = { it.second },
+                        keyFor = { it.first },
+                        testTagFor = { "settings_cooldown_${it.first}" },
+                        onSelect = { onSelectCooldownHours(it.first) },
+                        colorSpec = chipColorSpec
+                    )
                 }
             }
         }
 
         // STORAGE & PRIVACY
-        item {
+        item(contentType = "settings_storage") {
             SettingsGroupHeader("STORAGE & PRIVACY")
             Spacer(modifier = Modifier.height(8.dp))
             Surface(
@@ -2019,7 +1907,7 @@ fun SettingsScreen(
         }
 
         // ABOUT
-        item {
+        item(contentType = "settings_about") {
             SettingsGroupHeader("ABOUT")
             Spacer(modifier = Modifier.height(8.dp))
             Surface(
@@ -2062,6 +1950,95 @@ private fun SettingsGroupHeader(title: String) {
     )
 }
 
+private val RegionRows = listOf(
+    listOf("IN", "US", "GB", "CA"),
+    listOf("AU", "JP", "DE", "BR")
+)
+
+private val CooldownOptions = listOf(
+    0 to "Off",
+    1 to "1h",
+    3 to "3h",
+    6 to "6h",
+    12 to "12h"
+)
+
+@Composable
+private fun <T> SegmentedChipRow(
+    options: List<T>,
+    selectedOption: T?,
+    labelFor: (T) -> String,
+    keyFor: (T) -> Any,
+    testTagFor: (T) -> String,
+    onSelect: (T) -> Unit,
+    colorSpec: androidx.compose.animation.core.AnimationSpec<Color>,
+    shape: RoundedCornerShape = RoundedCornerShape(10.dp),
+    useLargeLabel: Boolean = false,
+    animateSelection: Boolean = false
+) {
+    val extras = LocalCadenceColors.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        options.forEach { option ->
+            val key = keyFor(option)
+            val selected = option == selectedOption
+            val chipInteraction = remember(key) { MutableInteractionSource() }
+            val targetBg = if (selected) extras.accent else MaterialTheme.colorScheme.surfaceContainerHighest
+            val targetFg = if (selected) Color.White else MaterialTheme.colorScheme.onSurface
+            val containerColor = if (animateSelection) {
+                animateColorAsState(
+                    targetValue = targetBg,
+                    animationSpec = colorSpec,
+                    label = "seg_chip_bg_$key"
+                ).value
+            } else {
+                targetBg
+            }
+            val labelColor = if (animateSelection) {
+                animateColorAsState(
+                    targetValue = targetFg,
+                    animationSpec = colorSpec,
+                    label = "seg_chip_fg_$key"
+                ).value
+            } else {
+                targetFg
+            }
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .pressScale(chipInteraction, pressedScale = 0.94f)
+                    .clip(shape)
+                    .selectable(
+                        selected = selected,
+                        role = Role.RadioButton,
+                        interactionSource = chipInteraction,
+                        indication = androidx.compose.material3.ripple()
+                    ) { onSelect(option) }
+                    .testTag(testTagFor(option)),
+                shape = shape,
+                color = containerColor
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp)
+                ) {
+                    Text(
+                        text = labelFor(option),
+                        style = if (useLargeLabel) MaterialTheme.typography.labelLarge else MaterialTheme.typography.labelMedium,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        color = labelColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun SettingActionRow(
     title: String,
@@ -2073,6 +2050,7 @@ private fun SettingActionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 56.dp)
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -2090,9 +2068,14 @@ private fun SettingActionRow(
                 color = extras.secondaryText
             )
         }
-        TextButton(onClick = onClick) {
-            Text(actionLabel, color = extras.accent, fontWeight = FontWeight.SemiBold)
-        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = actionLabel,
+            style = MaterialTheme.typography.labelLarge,
+            color = extras.accent,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
     }
 }
 
@@ -2108,8 +2091,14 @@ private fun SettingSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .heightIn(min = 56.dp)
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .padding(horizontal = 16.dp, vertical = 14.dp)
+            .testTag(testTag),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
@@ -2127,12 +2116,11 @@ private fun SettingSwitchRow(
         Spacer(modifier = Modifier.width(12.dp))
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
                 checkedTrackColor = extras.accent
-            ),
-            modifier = Modifier.testTag(testTag)
+            )
         )
     }
 }

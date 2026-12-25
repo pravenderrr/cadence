@@ -47,7 +47,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.GridView
@@ -69,7 +71,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -79,6 +83,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -86,6 +91,8 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.cadence.music.CadenceApp
+import com.cadence.music.data.model.ArtistDetailState
+import com.cadence.music.data.model.PlaylistDetailState
 import com.cadence.music.ui.components.AddToPlaylistDialog
 import com.cadence.music.ui.components.MiniPlayer
 import com.cadence.music.ui.components.NowPlayingSheet
@@ -101,6 +108,7 @@ import com.cadence.music.ui.screens.SettingsScreen
 import com.cadence.music.ui.theme.CadenceTheme
 import com.cadence.music.ui.theme.LocalCadenceColors
 import com.cadence.music.ui.theme.MotionTokens
+import com.cadence.music.ui.theme.ProvideCadenceMotionLocals
 import com.cadence.music.ui.theme.pressScale
 import com.cadence.music.ui.theme.rememberIsReducedMotion
 import com.cadence.music.ui.viewmodel.CadenceTab
@@ -129,7 +137,9 @@ class MainActivity : ComponentActivity() {
                 }
 
                 CadenceNotificationPermissionRequest()
-                CadenceRoot(viewModel = viewModel)
+                ProvideCadenceMotionLocals {
+                    CadenceRoot(viewModel = viewModel)
+                }
             }
         }
     }
@@ -169,66 +179,24 @@ private fun CadenceRoot(viewModel: MainViewModel) {
     val activeTab by viewModel.activeTab.collectAsStateWithLifecycle()
     val playback by viewModel.playback.collectAsStateWithLifecycle()
     val favoriteIds by viewModel.favoriteIds.collectAsStateWithLifecycle()
-    val favorites by viewModel.favorites.collectAsStateWithLifecycle()
-    val recentHistory by viewModel.recentHistory.collectAsStateWithLifecycle()
-    val savedArtists by viewModel.savedArtists.collectAsStateWithLifecycle()
-    val savedArtistKeys by viewModel.savedArtistKeys.collectAsStateWithLifecycle()
-    val savedAlbums by viewModel.savedAlbums.collectAsStateWithLifecycle()
-    val savedAlbumUrls by viewModel.savedAlbumUrls.collectAsStateWithLifecycle()
-    val pinnedAlbumUrls by viewModel.pinnedAlbumUrls.collectAsStateWithLifecycle()
-    val localPlaylists by viewModel.localPlaylists.collectAsStateWithLifecycle()
-    val playlistTrackCounts by viewModel.playlistTrackCounts.collectAsStateWithLifecycle()
-    val playlistPreviews by viewModel.playlistPreviews.collectAsStateWithLifecycle()
-    val playlistListSort by viewModel.playlistListSort.collectAsStateWithLifecycle()
-    val selectedPlaylistIdsForDialog by viewModel.selectedPlaylistIdsForDialog.collectAsStateWithLifecycle()
-    val playlistSuggestions by viewModel.playlistSuggestions.collectAsStateWithLifecycle()
-    val isLoadingSuggestions by viewModel.isLoadingSuggestions.collectAsStateWithLifecycle()
-    val addMusicQuery by viewModel.addMusicQuery.collectAsStateWithLifecycle()
-    val addMusicResults by viewModel.addMusicResults.collectAsStateWithLifecycle()
-    val isSearchingAddMusic by viewModel.isSearchingAddMusic.collectAsStateWithLifecycle()
 
-    val homeFeed by viewModel.homeFeed.collectAsStateWithLifecycle()
-    val isLoadingHome by viewModel.isLoadingHome.collectAsStateWithLifecycle()
-    val homeError by viewModel.homeError.collectAsStateWithLifecycle()
-
-    val newFeed by viewModel.newFeed.collectAsStateWithLifecycle()
-    val isLoadingNew by viewModel.isLoadingNew.collectAsStateWithLifecycle()
-    val newError by viewModel.newError.collectAsStateWithLifecycle()
-
-    val radioStations by viewModel.radioStations.collectAsStateWithLifecycle()
-
-    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
-    val searchSuggestions by viewModel.searchSuggestions.collectAsStateWithLifecycle()
-    val searchFilter by viewModel.searchFilter.collectAsStateWithLifecycle()
-    val isSearching by viewModel.isSearching.collectAsStateWithLifecycle()
-    val isLoadingMoreSearch by viewModel.isLoadingMoreSearch.collectAsStateWithLifecycle()
-    val hasMoreSearch by viewModel.hasMoreSearch.collectAsStateWithLifecycle()
-    val searchFocusClearTick by viewModel.searchFocusClearTick.collectAsStateWithLifecycle()
-    val homeReselectTick by viewModel.homeReselectTick.collectAsStateWithLifecycle()
-    val newReselectTick by viewModel.newReselectTick.collectAsStateWithLifecycle()
-    val hasSearched by viewModel.hasSearched.collectAsStateWithLifecycle()
-    val searchError by viewModel.searchError.collectAsStateWithLifecycle()
-
-    val libraryFilter by viewModel.libraryFilter.collectAsStateWithLifecycle()
     val artistDetail by viewModel.artistDetail.collectAsStateWithLifecycle()
     val playlistDetail by viewModel.playlistDetail.collectAsStateWithLifecycle()
     val showNowPlaying by viewModel.showNowPlaying.collectAsStateWithLifecycle()
     val showSettings by viewModel.showSettings.collectAsStateWithLifecycle()
     val trackForPlaylist by viewModel.trackForPlaylistDialog.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
-
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
-    val totalDownloadBytes by viewModel.totalDownloadBytes.collectAsStateWithLifecycle()
-    val downloadMigrationState by viewModel.downloadMigrationState.collectAsStateWithLifecycle()
-    val recentSearches by viewModel.recentSearches.collectAsStateWithLifecycle()
 
-    val isRefreshingHome by viewModel.isRefreshingHome.collectAsStateWithLifecycle()
-    val isRefreshingNew by viewModel.isRefreshingNew.collectAsStateWithLifecycle()
-    val isRefreshingRadio by viewModel.isRefreshingRadio.collectAsStateWithLifecycle()
-    val isRefreshingLibrary by viewModel.isRefreshingLibrary.collectAsStateWithLifecycle()
-    val isRefreshingSearch by viewModel.isRefreshingSearch.collectAsStateWithLifecycle()
-    val isRefreshingPlaylist by viewModel.isRefreshingPlaylist.collectAsStateWithLifecycle()
-    val isRefreshingArtist by viewModel.isRefreshingArtist.collectAsStateWithLifecycle()
+    // Retain last non-null overlay payloads so exit animations slide out actual content
+    var lastPlaylistDetail by remember { mutableStateOf<PlaylistDetailState?>(null) }
+    if (playlistDetail != null) {
+        lastPlaylistDetail = playlistDetail
+    }
+    var lastArtistDetail by remember { mutableStateOf<ArtistDetailState?>(null) }
+    if (artistDetail != null) {
+        lastArtistDetail = artistDetail
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(toastMessage) {
@@ -258,6 +226,8 @@ private fun CadenceRoot(viewModel: MainViewModel) {
     val homeListState = rememberLazyListState()
     val newListState = rememberLazyListState()
     val searchListState = rememberLazyListState()
+    val libraryListState = rememberLazyListState()
+    val libraryGridState = rememberLazyGridState()
 
     val isReducedMotion = rememberIsReducedMotion()
     val navBarBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -319,6 +289,11 @@ private fun CadenceRoot(viewModel: MainViewModel) {
             ) { tab ->
             when (tab) {
                 CadenceTab.HOME -> {
+                    val homeFeed by viewModel.homeFeed.collectAsStateWithLifecycle()
+                    val isLoadingHome by viewModel.isLoadingHome.collectAsStateWithLifecycle()
+                    val homeError by viewModel.homeError.collectAsStateWithLifecycle()
+                    val isRefreshingHome by viewModel.isRefreshingHome.collectAsStateWithLifecycle()
+                    val homeReselectTick by viewModel.homeReselectTick.collectAsStateWithLifecycle()
                     val homeDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
                     HomeScreen(
                         feed = homeFeed,
@@ -360,6 +335,11 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                 }
 
                 CadenceTab.NEW -> {
+                    val newFeed by viewModel.newFeed.collectAsStateWithLifecycle()
+                    val isLoadingNew by viewModel.isLoadingNew.collectAsStateWithLifecycle()
+                    val newError by viewModel.newError.collectAsStateWithLifecycle()
+                    val isRefreshingNew by viewModel.isRefreshingNew.collectAsStateWithLifecycle()
+                    val newReselectTick by viewModel.newReselectTick.collectAsStateWithLifecycle()
                     val newDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
                     NewScreen(
                         feed = newFeed,
@@ -396,16 +376,31 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     )
                 }
 
-                CadenceTab.RADIO -> RadioScreen(
-                    stations = radioStations,
-                    bottomContentPadding = bottomContentPadding,
-                    onPlayStation = viewModel::playRadioStation,
-                    onBack = { viewModel.selectTab(CadenceTab.HOME) },
-                    isRefreshing = isRefreshingRadio,
-                    onRefresh = viewModel::refreshRadio
-                )
+                CadenceTab.RADIO -> {
+                    val radioStations by viewModel.radioStations.collectAsStateWithLifecycle()
+                    val isRefreshingRadio by viewModel.isRefreshingRadio.collectAsStateWithLifecycle()
+                    RadioScreen(
+                        stations = radioStations,
+                        bottomContentPadding = bottomContentPadding,
+                        onPlayStation = viewModel::playRadioStation,
+                        onBack = { viewModel.selectTab(CadenceTab.HOME) },
+                        isRefreshing = isRefreshingRadio,
+                        onRefresh = viewModel::refreshRadio
+                    )
+                }
 
                 CadenceTab.LIBRARY -> {
+                    val libraryFilter by viewModel.libraryFilter.collectAsStateWithLifecycle()
+                    val favorites by viewModel.favorites.collectAsStateWithLifecycle()
+                    val recentHistory by viewModel.recentHistory.collectAsStateWithLifecycle()
+                    val savedArtists by viewModel.savedArtists.collectAsStateWithLifecycle()
+                    val savedAlbums by viewModel.savedAlbums.collectAsStateWithLifecycle()
+                    val localPlaylists by viewModel.localPlaylists.collectAsStateWithLifecycle()
+                    val playlistTrackCounts by viewModel.playlistTrackCounts.collectAsStateWithLifecycle()
+                    val playlistPreviews by viewModel.playlistPreviews.collectAsStateWithLifecycle()
+                    val playlistListSort by viewModel.playlistListSort.collectAsStateWithLifecycle()
+                    val totalDownloadBytes by viewModel.totalDownloadBytes.collectAsStateWithLifecycle()
+                    val isRefreshingLibrary by viewModel.isRefreshingLibrary.collectAsStateWithLifecycle()
                     val libraryDownloads by viewModel.downloads.collectAsStateWithLifecycle()
                     val libraryDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
                     val libraryDownloadTelemetry by viewModel.activeDownloadTelemetry.collectAsStateWithLifecycle()
@@ -462,12 +457,26 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                         onOpenDownloadedCollection = viewModel::openDownloadedCollection,
                         onOpenSettings = viewModel::openSettings,
                         collectionViewMode = prefs.collectionViewMode,
-                        onToggleCollectionViewMode = viewModel::toggleCollectionViewMode
+                        onToggleCollectionViewMode = viewModel::toggleCollectionViewMode,
+                        listState = libraryListState,
+                        gridState = libraryGridState
                     )
                 }
 
                 CadenceTab.SEARCH -> {
+                    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+                    val searchSuggestions by viewModel.searchSuggestions.collectAsStateWithLifecycle()
+                    val searchFilter by viewModel.searchFilter.collectAsStateWithLifecycle()
                     val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
+                    val isSearching by viewModel.isSearching.collectAsStateWithLifecycle()
+                    val isLoadingMoreSearch by viewModel.isLoadingMoreSearch.collectAsStateWithLifecycle()
+                    val hasMoreSearch by viewModel.hasMoreSearch.collectAsStateWithLifecycle()
+                    val searchFocusClearTick by viewModel.searchFocusClearTick.collectAsStateWithLifecycle()
+                    val hasSearched by viewModel.hasSearched.collectAsStateWithLifecycle()
+                    val searchError by viewModel.searchError.collectAsStateWithLifecycle()
+                    val recentSearches by viewModel.recentSearches.collectAsStateWithLifecycle()
+                    val isRefreshingSearch by viewModel.isRefreshingSearch.collectAsStateWithLifecycle()
+                    val newFeed by viewModel.newFeed.collectAsStateWithLifecycle()
                     val searchDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
                     SearchScreen(
                         query = searchQuery,
@@ -543,7 +552,16 @@ private fun CadenceRoot(viewModel: MainViewModel) {
             exit = overlayExit
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                playlistDetail?.let { detail ->
+                val detailToShow = playlistDetail ?: lastPlaylistDetail
+                detailToShow?.let { detail ->
+                    val playlistSuggestions by viewModel.playlistSuggestions.collectAsStateWithLifecycle()
+                    val isLoadingSuggestions by viewModel.isLoadingSuggestions.collectAsStateWithLifecycle()
+                    val addMusicQuery by viewModel.addMusicQuery.collectAsStateWithLifecycle()
+                    val addMusicResults by viewModel.addMusicResults.collectAsStateWithLifecycle()
+                    val isSearchingAddMusic by viewModel.isSearchingAddMusic.collectAsStateWithLifecycle()
+                    val savedAlbumUrls by viewModel.savedAlbumUrls.collectAsStateWithLifecycle()
+                    val pinnedAlbumUrls by viewModel.pinnedAlbumUrls.collectAsStateWithLifecycle()
+                    val isRefreshingPlaylist by viewModel.isRefreshingPlaylist.collectAsStateWithLifecycle()
                     val playlistDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
                     PlaylistDetailScreen(
                         state = detail,
@@ -601,7 +619,10 @@ private fun CadenceRoot(viewModel: MainViewModel) {
             exit = overlayExit
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                artistDetail?.let { detail ->
+                val detailToShow = artistDetail ?: lastArtistDetail
+                detailToShow?.let { detail ->
+                    val savedArtistKeys by viewModel.savedArtistKeys.collectAsStateWithLifecycle()
+                    val isRefreshingArtist by viewModel.isRefreshingArtist.collectAsStateWithLifecycle()
                     val artistDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
                     ArtistDetailScreen(
                         state = detail,
@@ -637,6 +658,7 @@ private fun CadenceRoot(viewModel: MainViewModel) {
             exit = overlayExit
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
+                val downloadMigrationState by viewModel.downloadMigrationState.collectAsStateWithLifecycle()
                 SettingsScreen(
                     prefs = prefs,
                     currentOutputName = playback.currentOutputName,
@@ -730,6 +752,7 @@ private fun CadenceRoot(viewModel: MainViewModel) {
             ) + fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.ContentExitDurationMs))
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
+                val recentHistory by viewModel.recentHistory.collectAsStateWithLifecycle()
                 val nowPlayingDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
                 NowPlayingSheet(
                     playback = playback,
@@ -770,6 +793,8 @@ private fun CadenceRoot(viewModel: MainViewModel) {
 
         // Add to Playlist modal dialog with pre-checked checkboxes
         trackForPlaylist?.let { track ->
+            val localPlaylists by viewModel.localPlaylists.collectAsStateWithLifecycle()
+            val selectedPlaylistIdsForDialog by viewModel.selectedPlaylistIdsForDialog.collectAsStateWithLifecycle()
             AddToPlaylistDialog(
                 track = track,
                 playlists = localPlaylists,
@@ -785,18 +810,26 @@ private fun CadenceRoot(viewModel: MainViewModel) {
     }
 }
 
+private data class NavTabItem(
+    val tab: CadenceTab,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector
+)
+
+private val MainNavTabs = listOf(
+    NavTabItem(CadenceTab.HOME, Icons.Rounded.Home, Icons.Outlined.Home),
+    NavTabItem(CadenceTab.NEW, Icons.Rounded.GridView, Icons.Outlined.GridView),
+    NavTabItem(CadenceTab.SEARCH, Icons.Rounded.Search, Icons.Outlined.Search),
+    NavTabItem(CadenceTab.LIBRARY, Icons.Rounded.LibraryMusic, Icons.Outlined.LibraryMusic)
+)
+
 @Composable
 private fun TranslucentBottomNavBar(
     activeTab: CadenceTab,
     onSelectTab: (CadenceTab) -> Unit
 ) {
     val extras = LocalCadenceColors.current
-    val navTabs = listOf(
-        CadenceTab.HOME,
-        CadenceTab.NEW,
-        CadenceTab.SEARCH,   // Search placed where Radio used to be
-        CadenceTab.LIBRARY
-    )
+    val isReducedMotion = rememberIsReducedMotion()
     // Layered translucent frosted scrim + 0.5dp top inner hairline (ZERO foreground blur so text/icons stay razor sharp)
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -829,16 +862,10 @@ private fun TranslucentBottomNavBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceAround
             ) {
-                navTabs.forEach { tab ->
+                MainNavTabs.forEach { navItem ->
+                    val tab = navItem.tab
                     val selected = tab == activeTab
-                    val icon: ImageVector = when (tab) {
-                        CadenceTab.HOME -> if (selected) Icons.Rounded.Home else Icons.Outlined.Home
-                        CadenceTab.NEW -> if (selected) Icons.Rounded.GridView else Icons.Outlined.GridView
-                        CadenceTab.SEARCH -> if (selected) Icons.Rounded.Search else Icons.Outlined.Search
-                        CadenceTab.LIBRARY -> if (selected) Icons.Rounded.LibraryMusic else Icons.Outlined.LibraryMusic
-                        CadenceTab.RADIO -> Icons.Rounded.Home
-                    }
-                    val isReducedMotion = rememberIsReducedMotion()
+                    val icon = if (selected) navItem.selectedIcon else navItem.unselectedIcon
                     val targetTint = if (selected) extras.accent else extras.secondaryText
                     val tint by animateColorAsState(
                         targetValue = targetTint,
@@ -846,7 +873,7 @@ private fun TranslucentBottomNavBar(
                         else tween(MotionTokens.MicroDurationMs, easing = MotionTokens.StandardEaseOut),
                         label = "nav_tab_tint"
                     )
-                    val interaction = remember { MutableInteractionSource() }
+                    val interaction = remember(tab) { MutableInteractionSource() }
 
                     Column(
                         modifier = Modifier
@@ -854,7 +881,9 @@ private fun TranslucentBottomNavBar(
                             .height(54.dp)
                             .pressScale(interaction, pressedScale = 0.90f)
                             .clip(RoundedCornerShape(12.dp))
-                            .clickable(
+                            .selectable(
+                                selected = selected,
+                                role = Role.Tab,
                                 interactionSource = interaction,
                                 indication = null
                             ) { onSelectTab(tab) }

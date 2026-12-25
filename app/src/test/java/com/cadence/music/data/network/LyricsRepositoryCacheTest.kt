@@ -158,4 +158,53 @@ class LyricsRepositoryCacheTest {
         assertTrue("IOException must NOT be negative-cached", recoveredIo is LyricsResult.Plain)
         assertEquals(2, ioCalls.get())
     }
+
+    @Test
+    fun cleanTrackTitleStripsVideoNoiseAndPreservesLiveSuffix() {
+        val repo = LyricsRepository(OkHttpClient(), stubDao())
+
+        assertEquals(
+            "Midnight Echoes",
+            repo.cleanTrackTitle("Midnight Echoes (Official Music Video)", "Cadence Artist")
+        )
+        assertEquals(
+            "Midnight Echoes",
+            repo.cleanTrackTitle("Midnight Echoes [Official Video] [4K]", "Cadence Artist")
+        )
+        assertEquals(
+            "Midnight Echoes",
+            repo.cleanTrackTitle("Cadence Artist - Midnight Echoes (feat. Guest)", "Cadence Artist")
+        )
+        assertEquals(
+            "Song - Live",
+            repo.cleanTrackTitle("Song - Live", "Cadence Artist")
+        )
+        assertEquals(
+            "Song - Live",
+            repo.cleanTrackTitle("Song - Live (Official Video)", "Cadence Artist")
+        )
+    }
+
+    @Test
+    fun parseLrcExpandsMultiTimestampLinesAndSortsFractionalSeconds() {
+        val repo = LyricsRepository(OkHttpClient(), stubDao())
+        val parsed = repo.parseLrc(
+            """
+            [00:10.50][01:20.2]Chorus line
+            [00:05.125]Intro line
+            [00:40]Plain seconds line
+            [00:50.00]
+            """.trimIndent()
+        )
+
+        assertEquals(4, parsed.size)
+        assertEquals(5_125L, parsed[0].timeMs)
+        assertEquals("Intro line", parsed[0].text)
+        assertEquals(10_500L, parsed[1].timeMs)
+        assertEquals("Chorus line", parsed[1].text)
+        assertEquals(40_000L, parsed[2].timeMs)
+        assertEquals("Plain seconds line", parsed[2].text)
+        assertEquals(80_200L, parsed[3].timeMs)
+        assertEquals("Chorus line", parsed[3].text)
+    }
 }
