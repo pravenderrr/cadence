@@ -218,21 +218,21 @@ class ParallelRangeDownloader(
         val refreshFailed = AtomicBoolean(false)
         val streamVersion = AtomicInteger(0)
         val restartFromZero = AtomicBoolean(false)
+        val mismatchRefreshedStream = AtomicReference<ExtractedStream?>(null)
         val lastStatus = AtomicInteger(206)
         val protocolRef = AtomicReference(initialProtocol)
         val chunkProgress = AtomicLongArray(chunkCount)
         val fallbackNeeded = AtomicBoolean(false)
 
-        // Pre-allocate exact file size inside cacheDir staging file (after space check)
-        ensureSufficientSpace(destFile.parentFile ?: destFile, originalTotalBytes * 2L)
+        // Pre-allocate exact file size inside cacheDir staging file (space already verified in download()).
         RandomAccessFile(destFile, "rw").use { raf ->
             raf.setLength(originalTotalBytes)
         }
 
         val perTrackSemaphore = Semaphore(AppConfig.MAX_DOWNLOAD_CHUNKS_PER_TRACK)
-        val speedAnchorTime = java.util.concurrent.atomic.AtomicLong(startMs)
-        val speedAnchorBytes = java.util.concurrent.atomic.AtomicLong(0L)
-        val currentSpeed = java.util.concurrent.atomic.AtomicLong(0L)
+        val speedAnchorTime = AtomicLong(startMs)
+        val speedAnchorBytes = AtomicLong(0L)
+        val currentSpeed = AtomicLong(0L)
 
         fun reportAggregatedProgress() {
             var sum = 0L
@@ -240,15 +240,15 @@ class ParallelRangeDownloader(
                 sum += chunkProgress.get(i)
             }
             val now = SystemClock.elapsedRealtime()
-            val dt = now - speedAnchorTime.get()
-            if (dt >= 250L) {
-                val deltaBytes = (sum - speedAnchorBytes.get()).coerceAtLeast(0L)
+            val anchorTime = speedAnchorTime.get()
+            val dt = now - anchorTime
+            if (dt >= 250L && speedAnchorTime.compareAndSet(anchorTime, now)) {
+                val prevBytes = speedAnchorBytes.getAndSet(sum)
+                val deltaBytes = (sum - prevBytes).coerceAtLeast(0L)
                 val instant = (deltaBytes * 1000L) / dt
                 val prev = currentSpeed.get()
                 val smoothed = if (prev <= 0L) instant else ((prev * 6L) + (instant * 4L)) / 10L
                 currentSpeed.set(smoothed)
-                speedAnchorTime.set(now)
-                speedAnchorBytes.set(sum)
             }
             onProgress(
                 TransferProgress(
@@ -314,7 +314,8 @@ class ParallelRangeDownloader(
                                             chunkRetries.incrementAndGet()
                                             true
                                         } else {
-                                            // Stream metadata/size changed -> discard partial temp & restart from 0
+                                            // Stream metadata/size changed -> cache fresh stream & restart from 0
+                                            mismatchRefreshedStream.set(refreshed)
                                             restartFromZero.set(true)
                                             false
                                         }
@@ -349,9 +350,9 @@ class ParallelRangeDownloader(
         }
 
         if (restartFromZero.get()) {
-            // Re-extract stream identity changed after 403 -> restart cleanly from byte 0
+            // Re-extract stream identity changed after 403 -> reuse cached refreshed stream & restart cleanly from byte 0
             runCatching { if (destFile.exists()) destFile.delete() }
-            val fresh = onRefreshStream() ?: return DownloadTransferResult(
+            val fresh = mismatchRefreshedStream.get() ?: onRefreshStream() ?: return DownloadTransferResult(
                 success = false,
                 mode = "parallel",
                 protocol = protocolRef.get(),

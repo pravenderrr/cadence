@@ -245,7 +245,7 @@ class QueueDragReorderState(
     val isBusy: Boolean
         get() = isActivelyDragging || isSettling || draggingKey != null
 
-    // Handle hit boxes mapped in LazyColumn root-relative coordinates.
+    // Handle hit boxes stored in raw root coordinates and compared against live listRootOrigin.
     private val handleBounds = HashMap<String, Rect>()
     private var listRootOrigin: Offset = Offset.Zero
     private var dragSnapshot: QueueDragSnapshot? = null
@@ -273,7 +273,7 @@ class QueueDragReorderState(
     }
 
     fun updateHandleBounds(stableKey: String, boundsInRoot: Rect) {
-        handleBounds[stableKey] = boundsInRoot.translate(-listRootOrigin.x, -listRootOrigin.y)
+        handleBounds[stableKey] = boundsInRoot
     }
 
     fun removeHandleBounds(stableKey: String) {
@@ -334,12 +334,13 @@ class QueueDragReorderState(
 
     fun findHitHandleKey(positionInList: Offset): String? {
         if (isBusy) return null
+        val pointInRoot = positionInList + listRootOrigin
         val lockedIdx = latestExternalCurrentIndex
         for (i in entries.indices) {
             if (i <= lockedIdx) continue
             val key = entries[i].stableKey
             val rect = handleBounds[key] ?: continue
-            if (rect.contains(positionInList)) return key
+            if (rect.contains(pointInRoot)) return key
         }
         return null
     }

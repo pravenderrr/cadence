@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
 import com.cadence.music.AppContainer
 import com.cadence.music.config.AppConfig
 import com.cadence.music.data.local.DownloadEntity
@@ -99,6 +100,7 @@ class MainViewModel(
     private val musicRepo = container.musicRepository
     private val lyricsRepo = container.lyricsRepository
     private val recommender = container.recommendationEngine
+    private val database = container.database
     private val dao = container.dao
     private val prefsManager = container.preferencesManager
     private val downloadManager = container.downloadManager
@@ -117,6 +119,8 @@ class MainViewModel(
 
     // Optimistic favorite toggle overrides for instant tactile feedback before Room emits.
     private val _optimisticFavorites = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    private val favoriteToggleSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val latestFavoriteTokens = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     val favoriteIds: StateFlow<Set<String>> = combine(
         dao.observeFavoriteIds().map { it.toSet() },
@@ -1919,6 +1923,8 @@ class MainViewModel(
     fun toggleFavorite(track: Track) {
         val previousFav = track.id in favoriteIds.value
         val nextFav = !previousFav
+        val token = favoriteToggleSeq.incrementAndGet()
+        latestFavoriteTokens[track.id] = token
         _optimisticFavorites.update { it + (track.id to nextFav) }
         if (playback.value.currentTrack?.id == track.id) {
             playerController.updateCurrentFavoriteState(nextFav)
@@ -1926,10 +1932,15 @@ class MainViewModel(
         viewModelScope.launch {
             executeFavoriteToggle(
                 previousFav = previousFav,
+                isLatest = { latestFavoriteTokens[track.id] == token },
                 isCurrentTrack = { playback.value.currentTrack?.id == track.id },
                 updateCurrentFavorite = playerController::updateCurrentFavoriteState,
                 persistToggle = { recommender.toggleFavorite(track) },
-                clearOptimistic = { _optimisticFavorites.update { it - track.id } },
+                clearOptimistic = {
+                    if (latestFavoriteTokens.remove(track.id, token)) {
+                        _optimisticFavorites.update { it - track.id }
+                    }
+                },
                 showToast = ::showToast
             )
         }
@@ -1964,31 +1975,33 @@ class MainViewModel(
             val toAdd = selectedIds - existingIds
             val toRemove = existingIds - selectedIds
 
-            toAdd.forEach { playlistId ->
-                val count = dao.countPlaylistTracks(playlistId)
-                dao.addTrackToPlaylist(
-                    PlaylistTrackCrossRef(
-                        playlistId = playlistId,
-                        trackId = track.id,
-                        title = track.title,
-                        artist = track.artist,
-                        artworkUrl = track.artworkUrl,
-                        streamPageUrl = track.streamPageUrl,
-                        durationMs = track.durationMs,
-                        position = count
+            database.withTransaction {
+                toAdd.forEach { playlistId ->
+                    val count = dao.countPlaylistTracks(playlistId)
+                    dao.addTrackToPlaylist(
+                        PlaylistTrackCrossRef(
+                            playlistId = playlistId,
+                            trackId = track.id,
+                            title = track.title,
+                            artist = track.artist,
+                            artworkUrl = track.artworkUrl,
+                            streamPageUrl = track.streamPageUrl,
+                            durationMs = track.durationMs,
+                            position = count
+                        )
                     )
-                )
-                val pl = dao.getPlaylistById(playlistId)
-                if (pl != null && pl.coverUrl.isBlank() && track.artworkUrl.isNotBlank()) {
-                    dao.updatePlaylist(pl.copy(coverUrl = track.artworkUrl, updatedAt = System.currentTimeMillis()))
-                } else {
+                    val pl = dao.getPlaylistById(playlistId)
+                    if (pl != null && pl.coverUrl.isBlank() && track.artworkUrl.isNotBlank()) {
+                        dao.updatePlaylist(pl.copy(coverUrl = track.artworkUrl, updatedAt = System.currentTimeMillis()))
+                    } else {
+                        dao.touchPlaylistUpdatedAt(playlistId)
+                    }
+                }
+
+                toRemove.forEach { playlistId ->
+                    dao.removeTrackFromPlaylist(playlistId, track.id)
                     dao.touchPlaylistUpdatedAt(playlistId)
                 }
-            }
-
-            toRemove.forEach { playlistId ->
-                dao.removeTrackFromPlaylist(playlistId, track.id)
-                dao.touchPlaylistUpdatedAt(playlistId)
             }
 
             // Refresh open playlist detail if affected
@@ -2222,24 +2235,29 @@ internal suspend fun executeFavoriteToggle(
     updateCurrentFavorite: (Boolean) -> Unit,
     persistToggle: suspend () -> Boolean,
     clearOptimistic: () -> Unit,
-    showToast: (String) -> Unit
+    showToast: (String) -> Unit,
+    isLatest: () -> Boolean = { true }
 ) {
     try {
         val isNowFav = persistToggle()
-        if (isCurrentTrack()) {
-            updateCurrentFavorite(isNowFav)
+        if (isLatest()) {
+            if (isCurrentTrack()) {
+                updateCurrentFavorite(isNowFav)
+            }
+            showToast(if (isNowFav) "Added to Favorites" else "Removed from Favorites")
         }
-        showToast(if (isNowFav) "Added to Favorites" else "Removed from Favorites")
     } catch (e: CancellationException) {
-        if (isCurrentTrack()) {
+        if (isLatest() && isCurrentTrack()) {
             updateCurrentFavorite(previousFav)
         }
         throw e
     } catch (_: Throwable) {
-        if (isCurrentTrack()) {
-            updateCurrentFavorite(previousFav)
+        if (isLatest()) {
+            if (isCurrentTrack()) {
+                updateCurrentFavorite(previousFav)
+            }
+            showToast("Couldn't update favorite")
         }
-        showToast("Couldn't update favorite")
     } finally {
         clearOptimistic()
     }

@@ -1,7 +1,6 @@
 package com.cadence.music.ui.components
 
 import androidx.compose.animation.Crossfade
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
@@ -14,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -35,6 +35,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -144,7 +145,7 @@ fun LyricsOverlay(
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
                                 text = "Plain lyrics via ${target.source}",
-                                color = Color.White.copy(alpha = 0.48f),
+                                color = Color.White.copy(alpha = 0.65f),
                                 style = MaterialTheme.typography.labelMedium
                             )
                         }
@@ -218,18 +219,55 @@ private fun SyncedLyricsList(
     val lineTransformOrigin = remember(layoutDirection) {
         TransformOrigin(if (layoutDirection == LayoutDirection.Rtl) 1f else 0f, 0.5f)
     }
+    val activeShadow = remember {
+        Shadow(
+            color = Color.White.copy(alpha = 0.38f),
+            offset = Offset.Zero,
+            blurRadius = 18f
+        )
+    }
     val latestPositionProvider by rememberUpdatedState(positionMsProvider)
-    // Reads latestPositionProvider() strictly inside derivedStateOf — never recreated on progress ticks!
+    // Binary search for active index strictly inside derivedStateOf — zero O(n) scans per tick.
     val activeIndex by remember(lyrics) {
         derivedStateOf {
-            val pos = latestPositionProvider()
-            val idx = lyrics.lines.indexOfLast { it.timeMs <= pos + 150L }
-            idx.coerceAtLeast(0)
+            val targetMs = latestPositionProvider() + 150L
+            val lines = lyrics.lines
+            if (lines.isEmpty()) return@derivedStateOf 0
+            var low = 0
+            var high = lines.lastIndex
+            var best = 0
+            while (low <= high) {
+                val mid = (low + high) ushr 1
+                if (lines[mid].timeMs <= targetMs) {
+                    best = mid
+                    low = mid + 1
+                } else {
+                    high = mid - 1
+                }
+            }
+            best
+        }
+    }
+
+    // Pause auto-scroll while user scrolls and for 4s after releasing; tap on a line resumes immediately.
+    var userScrolledRecently by remember(lyrics) { androidx.compose.runtime.mutableStateOf(false) }
+    var lastManualScrollReleaseMs by remember(lyrics) { androidx.compose.runtime.mutableLongStateOf(0L) }
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress) {
+            userScrolledRecently = true
+        } else if (userScrolledRecently) {
+            val releaseStamp = android.os.SystemClock.elapsedRealtime()
+            lastManualScrollReleaseMs = releaseStamp
+            kotlinx.coroutines.delay(4_000L)
+            if (!listState.isScrollInProgress && lastManualScrollReleaseMs == releaseStamp) {
+                userScrolledRecently = false
+            }
         }
     }
 
     // Smoothly center active lyric line inside the viewport
-    LaunchedEffect(activeIndex, isReducedMotion) {
+    LaunchedEffect(activeIndex, isReducedMotion, userScrolledRecently) {
+        if (userScrolledRecently || listState.isScrollInProgress) return@LaunchedEffect
         if (activeIndex in lyrics.lines.indices) {
             val viewportHeight = listState.layoutInfo.viewportSize.height
             val offset = if (viewportHeight > 0) -(viewportHeight / 3) else 0
@@ -270,30 +308,19 @@ private fun SyncedLyricsList(
                 animationSpec = if (isReducedMotion) snap() else MotionTokens.SmoothLayoutSpring,
                 label = "lyric_scale"
             )
-            val color by animateColorAsState(
-                targetValue = if (isActive) Color.White else Color.White.copy(alpha = 0.85f),
-                animationSpec = if (isReducedMotion) snap()
-                else tween(MotionTokens.ContentSwapDurationMs, easing = MotionTokens.StandardEaseOut),
-                label = "lyric_color"
-            )
 
             Text(
                 text = line.text,
                 style = TextStyle(
-                    color = color,
+                    color = Color.White,
                     fontSize = 25.sp,
                     lineHeight = 33.sp,
                     fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Bold,
-                    shadow = if (isActive) {
-                        Shadow(
-                            color = Color.White.copy(alpha = 0.38f),
-                            offset = Offset.Zero,
-                            blurRadius = 18f
-                        )
-                    } else null
+                    shadow = if (isActive) activeShadow else null
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .graphicsLayer {
                         this.alpha = alphaState.value
                         val s = scaleState.value
@@ -302,15 +329,19 @@ private fun SyncedLyricsList(
                         transformOrigin = lineTransformOrigin
                     }
                     .clip(RoundedCornerShape(10.dp))
-                    .clickable { onSeek(line.timeMs) }
-                    .padding(vertical = 4.dp, horizontal = 4.dp)
+                    .clickable(onClickLabel = "Seek to lyric line") {
+                        userScrolledRecently = false
+                        lastManualScrollReleaseMs = 0L
+                        onSeek(line.timeMs)
+                    }
+                    .padding(vertical = 8.dp, horizontal = 4.dp)
             )
         }
         item {
             Spacer(modifier = Modifier.height(24.dp))
             Text(
                 text = "Synced lyrics via ${lyrics.source}",
-                color = Color.White.copy(alpha = 0.45f),
+                color = Color.White.copy(alpha = 0.65f),
                 style = MaterialTheme.typography.labelMedium
             )
         }

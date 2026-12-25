@@ -90,6 +90,7 @@ fun MiniPlayer(
     val latestOnExpand by rememberUpdatedState(onExpand)
 
     val isReducedMotion = rememberIsReducedMotion()
+    val expandSwipeThresholdPx = with(androidx.compose.ui.platform.LocalDensity.current) { 36.dp.toPx() }
     val shape = RoundedCornerShape(16.dp)
 
     Surface(
@@ -99,12 +100,12 @@ fun MiniPlayer(
             .pressScale(cardInteraction, pressedScale = 0.985f)
             .clip(shape)
             .border(0.5.dp, extras.hairline, shape)
-            .pointerInput(Unit) {
+            .pointerInput(expandSwipeThresholdPx) {
                 var dragAccumulated = 0f
                 detectVerticalDragGestures(
                     onDragStart = { dragAccumulated = 0f },
                     onDragEnd = {
-                        if (dragAccumulated < -48f) {
+                        if (dragAccumulated < -expandSwipeThresholdPx) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             latestOnExpand()
                         }

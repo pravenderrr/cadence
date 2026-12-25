@@ -154,6 +154,7 @@ class OfflineDownloadManager(
     private val cancelledTrackIds = ConcurrentHashMap.newKeySet<String>()
     private val orphanSweepDone = AtomicBoolean(false)
     private val activeCount = AtomicInteger(0)
+    private val notificationGeneration = AtomicLong(0L)
 
     private val audioDir: File by lazy {
         File(appContext.filesDir, AppConfig.OFFLINE_DOWNLOADS_DIR_NAME).apply { mkdirs() }
@@ -344,6 +345,7 @@ class OfflineDownloadManager(
             downloadedAt = System.currentTimeMillis()
         )
 
+        val jobGen = notificationGeneration.incrementAndGet()
         lateinit var job: Job
         job = scope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -370,8 +372,10 @@ class OfflineDownloadManager(
                     _activeTelemetry.update { it - track.id }
                     val remaining = activeCount.decrementAndGet().coerceAtLeast(0)
                     if (remaining == 0) {
-                        _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
-                        stopForegroundServiceSafe()
+                        if (jobGen == notificationGeneration.get() && activeJobs.isEmpty()) {
+                            _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
+                            stopForegroundServiceSafe()
+                        }
                     } else {
                         publishNotificationState()
                     }
@@ -401,8 +405,10 @@ class OfflineDownloadManager(
             if (countIncremented) {
                 val remaining = activeCount.decrementAndGet().coerceAtLeast(0)
                 if (remaining == 0) {
-                    _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
-                    stopForegroundServiceSafe()
+                    if (jobGen == notificationGeneration.get() && activeJobs.isEmpty()) {
+                        _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
+                        stopForegroundServiceSafe()
+                    }
                 } else {
                     publishNotificationState()
                 }
@@ -1043,12 +1049,14 @@ class OfflineDownloadManager(
 
     fun pauseDownload(trackId: String) {
         pausedTrackIds.add(trackId)
-        activeJobs.remove(trackId)?.cancel()
+        val cancelledJob = activeJobs.remove(trackId)?.also { it.cancel() }
         _activeTelemetry.update { it - trackId }
-        scope.launch {
-            val existing = dao.getDownloadById(trackId)
-            if (existing != null && existing.status != DownloadStatus.COMPLETED.name) {
-                dao.updateDownloadProgress(trackId, DownloadStatus.PAUSED.name, 0)
+        if (cancelledJob == null) {
+            scope.launch {
+                val existing = dao.getDownloadById(trackId)
+                if (existing != null && existing.status != DownloadStatus.COMPLETED.name) {
+                    dao.updateDownloadProgress(trackId, DownloadStatus.PAUSED.name, 0)
+                }
             }
         }
     }
@@ -1072,7 +1080,12 @@ class OfflineDownloadManager(
             activeJobs.remove(id)?.cancel()
         }
         _activeTelemetry.value = emptyMap()
-        _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
+        // Only clear notification immediately if no active jobs are still unwinding;
+        // otherwise their generation-gated finally blocks will clear/stop cleanly.
+        if (idsToPause.isEmpty() && activeCount.get() == 0 && activeJobs.isEmpty()) {
+            _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
+            stopForegroundServiceSafe()
+        }
         return idsToPause
     }
 
@@ -1164,28 +1177,39 @@ class OfflineDownloadManager(
     }
 
     fun deleteDownload(trackId: String) {
+        cancelledTrackIds.add(trackId)
         activeJobs.remove(trackId)?.cancel()
         scope.launch {
-            dao.getDownloadById(trackId)?.let { entry ->
-                deleteFilesFor(entry)
-                cleanUpEmptyFolderFor(entry)
+            try {
+                dao.getDownloadById(trackId)?.let { entry ->
+                    deleteFilesFor(entry)
+                    cleanUpEmptyFolderFor(entry)
+                }
+                dao.deleteDownload(trackId)
+                pruneUnusedPermissions()
+            } finally {
+                cancelledTrackIds.remove(trackId)
             }
-            dao.deleteDownload(trackId)
-            pruneUnusedPermissions()
         }
     }
 
     fun deleteCollectionDownloads(collectionId: String) {
         scope.launch {
             val items = dao.getDownloadsByCollection(collectionId)
-            items.forEach { entry ->
-                activeJobs.remove(entry.trackId)?.cancel()
-                deleteFilesFor(entry)
+            val ids = items.map { it.trackId }
+            try {
+                items.forEach { entry ->
+                    cancelledTrackIds.add(entry.trackId)
+                    activeJobs.remove(entry.trackId)?.cancel()
+                    deleteFilesFor(entry)
+                }
+                dao.deleteDownloadsByCollection(collectionId)
+                // Delete empty collection subfolder in both app storage and SAF if applicable
+                items.forEach { cleanUpEmptyFolderFor(it) }
+                pruneUnusedPermissions()
+            } finally {
+                ids.forEach { cancelledTrackIds.remove(it) }
             }
-            dao.deleteDownloadsByCollection(collectionId)
-            // Delete empty collection subfolder in both app storage and SAF if applicable
-            items.forEach { cleanUpEmptyFolderFor(it) }
-            pruneUnusedPermissions()
         }
     }
 

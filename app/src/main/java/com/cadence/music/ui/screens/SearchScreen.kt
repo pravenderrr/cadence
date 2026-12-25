@@ -202,7 +202,7 @@ fun SearchScreen(
     }
 
     // Smooth infinite pagination when approaching the bottom of Search results
-    LaunchedEffect(listState, hasSearched, isSearching, isLoadingMore, hasMore, filter, results) {
+    LaunchedEffect(listState, hasSearched, isSearching, isLoadingMore, hasMore, filter) {
         if (!hasSearched || isSearching || isLoadingMore || !hasMore) return@LaunchedEffect
         snapshotFlow {
             val info = listState.layoutInfo

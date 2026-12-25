@@ -21,6 +21,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -110,6 +111,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -272,9 +275,12 @@ fun NowPlayingSheet(
         }
     }
 
-    // Shared density-scaled drag-down-to-dismiss gesture with VelocityTracker
+    // Shared density-scaled drag-down-to-dismiss gesture with VelocityTracker (zero per-move coroutine launches)
     val coroutineScope = rememberCoroutineScope()
     val dismissOffsetY = remember { Animatable(0f) }
+    val rawDragOffsetY = remember { mutableFloatStateOf(0f) }
+    val isDraggingDismiss = remember { mutableStateOf(false) }
+    val snapJobHolder = remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     val latestOnDismiss by rememberUpdatedState(onDismiss)
     val latestHaptic by rememberUpdatedState(haptic)
     val dismissDistanceThresholdPx = with(density) { 100.dp.toPx() }
@@ -284,30 +290,48 @@ fun NowPlayingSheet(
             val velocityTracker = VelocityTracker()
             detectVerticalDragGestures(
                 onDragStart = {
+                    snapJobHolder.value?.cancel()
+                    snapJobHolder.value = null
+                    rawDragOffsetY.floatValue = dismissOffsetY.value.coerceAtLeast(0f)
+                    isDraggingDismiss.value = true
                     velocityTracker.resetTracking()
                 },
                 onDragEnd = {
                     val velocityY = velocityTracker.calculateVelocity().y
-                    if (dismissOffsetY.value > dismissDistanceThresholdPx || velocityY > dismissVelocityThresholdPx) {
+                    val finalOffset = rawDragOffsetY.floatValue
+                    isDraggingDismiss.value = false
+                    if (finalOffset > dismissDistanceThresholdPx || velocityY > dismissVelocityThresholdPx) {
                         latestHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         latestOnDismiss()
+                        snapJobHolder.value?.cancel()
+                        snapJobHolder.value = coroutineScope.launch {
+                            dismissOffsetY.snapTo(finalOffset)
+                            kotlinx.coroutines.delay(450L)
+                            dismissOffsetY.snapTo(0f)
+                            rawDragOffsetY.floatValue = 0f
+                        }
                     } else {
-                        coroutineScope.launch {
+                        snapJobHolder.value?.cancel()
+                        snapJobHolder.value = coroutineScope.launch {
+                            dismissOffsetY.snapTo(finalOffset)
                             dismissOffsetY.animateTo(0f, MotionTokens.AppleSpringFluid)
+                            rawDragOffsetY.floatValue = 0f
                         }
                     }
                 },
                 onDragCancel = {
-                    coroutineScope.launch {
+                    val finalOffset = rawDragOffsetY.floatValue
+                    isDraggingDismiss.value = false
+                    snapJobHolder.value?.cancel()
+                    snapJobHolder.value = coroutineScope.launch {
+                        dismissOffsetY.snapTo(finalOffset)
                         dismissOffsetY.animateTo(0f, MotionTokens.AppleSpringFluid)
+                        rawDragOffsetY.floatValue = 0f
                     }
                 },
                 onVerticalDrag = { change, dragAmount ->
                     velocityTracker.addPosition(change.uptimeMillis, change.position)
-                    coroutineScope.launch {
-                        val next = (dismissOffsetY.value + dragAmount).coerceAtLeast(0f)
-                        dismissOffsetY.snapTo(next)
-                    }
+                    rawDragOffsetY.floatValue = (rawDragOffsetY.floatValue + dragAmount).coerceAtLeast(0f)
                 }
             )
         }
@@ -342,15 +366,15 @@ fun NowPlayingSheet(
         modifier = Modifier
             .fillMaxSize()
             .graphicsLayer {
-                translationY = dismissOffsetY.value.coerceAtLeast(0f)
-                alpha = (1f - (dismissOffsetY.value / 1400f)).coerceIn(0.65f, 1f)
+                val offset = if (isDraggingDismiss.value) rawDragOffsetY.floatValue else dismissOffsetY.value
+                val clamped = offset.coerceAtLeast(0f)
+                translationY = clamped
+                alpha = (1f - (clamped / 1400f)).coerceIn(0.65f, 1f)
             }
             .background(Color(0xFF09090B))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = {}
-            )
+            .pointerInput(Unit) {
+                detectTapGestures {}
+            }
     ) {
         // Dedicated low-res (128x128) blurred album artwork backdrop layer (NEVER blurs foreground text/icons!)
         ArtworkImage(
@@ -579,7 +603,7 @@ fun NowPlayingSheet(
                         val enter = if (isReducedMotion) {
                             fadeIn(snap())
                         } else {
-                            fadeIn(MotionTokens.enterTweenFloat(false, MotionTokens.ContentSwapDurationMs)) +
+                            fadeIn(tween(MotionTokens.ContentSwapDurationMs, easing = MotionTokens.StandardEaseOut)) +
                                 scaleIn(
                                     initialScale = 0.985f,
                                     animationSpec = tween(MotionTokens.ContentSwapDurationMs, easing = MotionTokens.StandardEaseOut)
@@ -815,8 +839,7 @@ fun NowPlayingSheet(
                 isPlayingOffline = playback.isPlayingOffline
             )
 
-            // Extra clearance so the 48.dp Shuffle touch target never sits right under elapsed time.
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             // Balanced 5-button Transport Row: [Shuffle]  [Previous]  [Play/Pause]  [Next]  [Repeat]
             val shuffleInteraction = remember { MutableInteractionSource() }
@@ -1052,7 +1075,7 @@ fun NowPlayingSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
             // System Volume Slider wired to AudioManager
             Row(
@@ -1078,6 +1101,7 @@ fun NowPlayingSheet(
                     modifier = Modifier
                         .weight(1f)
                         .padding(horizontal = 8.dp)
+                        .semantics { contentDescription = "Volume" }
                 )
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
@@ -1243,6 +1267,7 @@ private fun SleepTimerDialog(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .clickable { onSelectEndOfTrack() }
                         .padding(horizontal = 12.dp, vertical = 12.dp),

@@ -62,6 +62,7 @@ class CadencePlaybackService : MediaSessionService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val shutdownFlushScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val isReleased = AtomicBoolean(false)
+    private val isFlushingOnTaskRemoved = AtomicBoolean(false)
     @Volatile
     private var isShuttingDownForTaskRemoval = false
 
@@ -314,10 +315,18 @@ class CadencePlaybackService : MediaSessionService() {
         appContainer.playbackActionBridge.dispatchTaskRemoved(capturedPosMs, capturedDurMs, wasPlaying)
 
         // 3. Non-blocking bounded async flush on IO so main thread never blocks/ANRs during task removal.
+        isFlushingOnTaskRemoved.set(true)
         shutdownFlushScope.launch {
-            runCatching {
-                withTimeoutOrNull(400L) {
-                    appContainer.playbackActionBridge.flushOnTaskRemoved(capturedPosMs, capturedDurMs)
+            try {
+                runCatching {
+                    withTimeoutOrNull(400L) {
+                        appContainer.playbackActionBridge.flushOnTaskRemoved(capturedPosMs, capturedDurMs)
+                    }
+                }
+            } finally {
+                isFlushingOnTaskRemoved.set(false)
+                if (isReleased.get()) {
+                    runCatching { shutdownFlushScope.cancel() }
                 }
             }
         }
@@ -353,6 +362,9 @@ class CadencePlaybackService : MediaSessionService() {
     private fun releaseResourcesOnce() {
         if (!isReleased.compareAndSet(false, true)) return
         runCatching { serviceScope.cancel() }
+        if (!isFlushingOnTaskRemoved.get()) {
+            runCatching { shutdownFlushScope.cancel() }
+        }
         audioSessionListener?.let { listener ->
             runCatching { exoPlayer?.removeListener(listener) }
         }

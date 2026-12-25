@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.sp
 @Immutable
 data class CadenceExtraColors(
     val accent: Color,
+    val accentText: Color,
     val canvas: Color,
     val elevatedSurface: Color,
     val glassSurface: Color,
@@ -34,12 +35,13 @@ data class CadenceExtraColors(
 
 val DarkCadenceColors = CadenceExtraColors(
     accent = Color(0xFFFF2D55),
+    accentText = Color(0xFFFF3B60),
     canvas = Color(0xFF000000),
     elevatedSurface = Color(0xFF1C1C1E),
     glassSurface = Color(0xFC121214),
     hairline = Color(0x22FFFFFF),
     secondaryText = Color(0xFF98989F),
-    tertiaryText = Color(0xFF85858A),
+    tertiaryText = Color(0xFF8E8E93),
     shimmerBase = Color(0xFF1C1C1E),
     shimmerHighlight = Color(0xFF2C2C2E),
     isDark = true
@@ -47,6 +49,7 @@ val DarkCadenceColors = CadenceExtraColors(
 
 val LightCadenceColors = CadenceExtraColors(
     accent = Color(0xFFFA243C),
+    accentText = Color(0xFFC9002B),
     canvas = Color(0xFFFFFFFF),
     elevatedSurface = Color(0xFFF2F2F7),
     glassSurface = Color(0xFCF7F7FA),

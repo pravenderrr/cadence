@@ -142,4 +142,115 @@ class ParallelRangeDownloaderTest {
             tempFile.delete()
         }
     }
+
+    @Test
+    fun http403IdentityMismatchReusesRefreshedStreamWithoutDoubleRefresh() = runBlocking {
+        val initialSize = (AppConfig.DOWNLOAD_CHUNK_BYTES * 2L).toInt()
+        val initialPayload = ByteArray(initialSize) { idx -> (idx and 0xFF).toByte() }
+        val freshPayload = ByteArray(initialSize + 1024) { idx -> ((idx * 13 + 7) and 0xFF).toByte() }
+
+        val oldUrl = "https://rr1---sn-old.googlevideo.com/videoplayback?id=track2"
+        val freshUrl = "https://rr2---sn-new.googlevideo.com/videoplayback?id=track2"
+
+        val refreshCount = AtomicInteger(0)
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val range = req.header("Range").orEmpty()
+
+            if (url == oldUrl && range == "bytes=0-0") {
+                return@Interceptor Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(206)
+                    .message("Partial Content")
+                    .header("Content-Range", "bytes 0-0/$initialSize")
+                    .body(byteArrayOf(initialPayload[0]).toResponseBody("audio/webm".toMediaType()))
+                    .build()
+            }
+
+            if (url == oldUrl) {
+                return@Interceptor Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(403)
+                    .message("Forbidden")
+                    .body(ByteArray(0).toResponseBody("text/plain".toMediaType()))
+                    .build()
+            }
+
+            if (url == freshUrl && range == "bytes=0-0") {
+                return@Interceptor Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(206)
+                    .message("Partial Content")
+                    .header("Content-Range", "bytes 0-0/${freshPayload.size}")
+                    .body(byteArrayOf(freshPayload[0]).toResponseBody("audio/mp4".toMediaType()))
+                    .build()
+            }
+
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Length", freshPayload.size.toString())
+                .body(freshPayload.toResponseBody("audio/mp4".toMediaType()))
+                .build()
+        }
+
+        val client = OkHttpClient.Builder().addInterceptor(interceptor).build()
+        val downloader = ParallelRangeDownloader(client, Semaphore(4))
+        val initialStream = ExtractedStream(
+            trackId = "track2",
+            audioUrl = oldUrl,
+            mimeType = "audio/webm",
+            codecLabel = "OPUS",
+            bitrateKbps = 160,
+            durationMs = 180_000L,
+            extractedAtMs = 1_000L,
+            itag = 251,
+            totalBytesHint = initialSize.toLong()
+        )
+        val mismatchedFreshStream = ExtractedStream(
+            trackId = "track2",
+            audioUrl = freshUrl,
+            mimeType = "audio/mp4",
+            codecLabel = "AAC",
+            bitrateKbps = 128,
+            durationMs = 180_000L,
+            extractedAtMs = 2_000L,
+            itag = 140,
+            totalBytesHint = freshPayload.size.toLong()
+        )
+
+        val tempFile = File.createTempFile("cadence_mismatch_test_", ".m4a")
+        ShadowStatFs.registerStats(tempFile.parentFile ?: tempFile, 100_000, 100_000, 100_000)
+        try {
+            val result = downloader.download(
+                initialStream = initialStream,
+                destFile = tempFile,
+                onRefreshStream = {
+                    refreshCount.incrementAndGet()
+                    mismatchedFreshStream
+                },
+                onProgress = {}
+            )
+
+            assertTrue("Expected single-stream fallback success: $result", result.success)
+            assertEquals("single", result.mode)
+            assertEquals(freshPayload.size.toLong(), result.totalBytes)
+            assertEquals(
+                "403 identity mismatch must reuse cached refreshed stream without double refresh",
+                1,
+                refreshCount.get()
+            )
+            assertArrayEquals(freshPayload, tempFile.readBytes())
+        } finally {
+            tempFile.delete()
+        }
+    }
 }
+

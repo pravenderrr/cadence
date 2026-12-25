@@ -1165,7 +1165,8 @@ class PlayerController(
                     mixTracks = filtered,
                     excludeIds = setOf(track.id),
                     cooldownHours = prefs.cooldownHours,
-                    limit = 15
+                    limit = 15,
+                    contentSourceMode = mode
                 )
 
                 // Safeguard: discard stale completions if the user rapidly tapped another track.
@@ -1787,15 +1788,21 @@ class PlayerController(
             val prefs = preferencesManager.preferences.first()
             if (!prefs.autoFetchLyrics) {
                 _state.update {
-                    it.copy(
-                        lyrics = LyricsResult.Unavailable("Auto-fetch lyrics is turned off in Settings."),
-                        isLoadingLyrics = false
-                    )
+                    if (it.currentTrack?.id == track.id) {
+                        it.copy(
+                            lyrics = LyricsResult.Unavailable("Auto-fetch lyrics is turned off in Settings."),
+                            isLoadingLyrics = false
+                        )
+                    } else it
                 }
                 return@launch
             }
             val res = lyricsRepository.getLyrics(track)
-            _state.update { it.copy(lyrics = res, isLoadingLyrics = false) }
+            _state.update {
+                if (it.currentTrack?.id == track.id) {
+                    it.copy(lyrics = res, isLoadingLyrics = false)
+                } else it
+            }
         }
     }
 
@@ -1952,14 +1959,11 @@ class PlayerController(
         }
 
         var picked = recommendationEngine.filterLiveMixTracks(
-            mixTracks = MusicContentFilter.filterAndRankTracks(
-                activeMixTracks,
-                mode = mode,
-                enforceAutoplayDurationCap = true
-            ),
+            mixTracks = activeMixTracks,
             excludeIds = excludeIds,
             cooldownHours = prefs.cooldownHours,
-            limit = AppConfig.AUTOPLAY_BATCH_SIZE
+            limit = AppConfig.AUTOPLAY_BATCH_SIZE,
+            contentSourceMode = mode
         )
 
         if (picked.isEmpty() && activeMixHasMore) {
@@ -1977,7 +1981,8 @@ class PlayerController(
                         mixTracks = filteredMore,
                         excludeIds = excludeIds,
                         cooldownHours = prefs.cooldownHours,
-                        limit = AppConfig.AUTOPLAY_BATCH_SIZE
+                        limit = AppConfig.AUTOPLAY_BATCH_SIZE,
+                        contentSourceMode = mode
                     )
                 }
             }
@@ -2001,7 +2006,8 @@ class PlayerController(
                         mixTracks = filteredChained,
                         excludeIds = excludeIds,
                         cooldownHours = prefs.cooldownHours,
-                        limit = AppConfig.AUTOPLAY_BATCH_SIZE
+                        limit = AppConfig.AUTOPLAY_BATCH_SIZE,
+                        contentSourceMode = mode
                     )
                 }
             }
@@ -2016,7 +2022,8 @@ class PlayerController(
                 ),
                 excludeIds = excludeIds,
                 cooldownHours = prefs.cooldownHours,
-                limit = AppConfig.AUTOPLAY_BATCH_SIZE
+                limit = AppConfig.AUTOPLAY_BATCH_SIZE,
+                contentSourceMode = mode
             )
         }
 
@@ -2028,7 +2035,8 @@ class PlayerController(
                     mixTracks = audioFallback,
                     excludeIds = excludeIds,
                     cooldownHours = prefs.cooldownHours,
-                    limit = AppConfig.AUTOPLAY_BATCH_SIZE
+                    limit = AppConfig.AUTOPLAY_BATCH_SIZE,
+                    contentSourceMode = mode
                 )
             }
         }

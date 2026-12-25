@@ -62,6 +62,9 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -416,10 +419,40 @@ fun QueueOverlay(
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
-                            // 48dp drag handle bounds reported to the single list-level gesture handler.
+                            // 48dp drag handle bounds reported to the single list-level gesture handler,
+                            // plus TalkBack custom actions for accessible reordering.
+                            val minUpcomingIdx = playback.currentIndex + 1
+                            val lastIdx = displayedQueue.lastIndex
+                            val reorderActions = buildList {
+                                if (index > minUpcomingIdx) {
+                                    add(
+                                        CustomAccessibilityAction("Move up") {
+                                            if (!dragState.isBusy) {
+                                                onMoveItem(index, index - 1)
+                                                true
+                                            } else false
+                                        }
+                                    )
+                                }
+                                if (index < lastIdx) {
+                                    add(
+                                        CustomAccessibilityAction("Move down") {
+                                            if (!dragState.isBusy) {
+                                                onMoveItem(index, index + 1)
+                                                true
+                                            } else false
+                                        }
+                                    )
+                                }
+                            }
                             Box(
                                 modifier = Modifier
                                     .size(48.dp)
+                                    .semantics {
+                                        if (reorderActions.isNotEmpty()) {
+                                            customActions = reorderActions
+                                        }
+                                    }
                                     .onGloballyPositioned { coords ->
                                         dragState.updateHandleBounds(entry.stableKey, coords.boundsInRoot())
                                     },

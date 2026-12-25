@@ -190,22 +190,14 @@ fun LibraryScreen(
 ) {
     val extras = LocalCadenceColors.current
     val haptics = LocalHapticFeedback.current
-    var showCreateDialog by remember { mutableStateOf(false) }
-    var showClearHistoryConfirm by remember { mutableStateOf(false) }
-    var showDeleteAllDownloadsConfirm by remember { mutableStateOf(false) }
+    var showCreateDialog by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var showClearHistoryConfirm by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var showDeleteAllDownloadsConfirm by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     var playlistToRename by remember { mutableStateOf<PlaylistEntity?>(null) }
     var playlistToDelete by remember { mutableStateOf<PlaylistEntity?>(null) }
-    var showSortMenu by remember { mutableStateOf(false) }
+    var showSortMenu by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     val ptrState = rememberPullToRefreshState()
     val isReducedMotion = rememberIsReducedMotion()
-    val collapseFraction by remember {
-        derivedStateOf {
-            when {
-                listState.firstVisibleItemIndex > 0 -> 1f
-                else -> (listState.firstVisibleItemScrollOffset / 110f).coerceIn(0f, 1f)
-            }
-        }
-    }
 
     if (filter != LibraryFilter.NONE) {
         BackHandler { onSelectFilter(LibraryFilter.NONE) }
@@ -588,20 +580,6 @@ fun LibraryScreen(
                             val count = playlistTrackCounts[pl.id] ?: 0
                             val previews = playlistPreviews[pl.id].orEmpty()
                             val theme = PlaylistWallTheme.fromKey(pl.coverTheme)
-                            val summary = PlaylistSummary(
-                                id = "local_${pl.id}",
-                                title = pl.name,
-                                subtitle = pl.description.ifBlank { "Personal playlist" },
-                                artworkUrl = pl.coverUrl,
-                                url = "local://playlist/${pl.id}",
-                                trackCount = count,
-                                isLocal = true,
-                                localPlaylistId = pl.id,
-                                isPinned = pl.isPinned,
-                                sortOrder = pl.sortOrder,
-                                coverTheme = pl.coverTheme,
-                                previewArtworkUrls = previews
-                            )
                             var menuOpen by remember(pl.id) { mutableStateOf(false) }
                             val cardInteraction = remember(pl.id) { MutableInteractionSource() }
 
@@ -613,7 +591,24 @@ fun LibraryScreen(
                                     .clickable(
                                         interactionSource = cardInteraction,
                                         indication = androidx.compose.material3.ripple()
-                                    ) { onOpenPlaylist(summary) }
+                                    ) {
+                                        onOpenPlaylist(
+                                            PlaylistSummary(
+                                                id = "local_${pl.id}",
+                                                title = pl.name,
+                                                subtitle = pl.description.ifBlank { "Personal playlist" },
+                                                artworkUrl = pl.coverUrl,
+                                                url = "local://playlist/${pl.id}",
+                                                trackCount = count,
+                                                isLocal = true,
+                                                localPlaylistId = pl.id,
+                                                isPinned = pl.isPinned,
+                                                sortOrder = pl.sortOrder,
+                                                coverTheme = pl.coverTheme,
+                                                previewArtworkUrls = previews
+                                            )
+                                        )
+                                    }
                                     .padding(bottom = 6.dp)
                             ) {
                                 Box(
@@ -729,17 +724,6 @@ fun LibraryScreen(
                             key = { "galb_${it.albumUrl}" },
                             contentType = { "album_grid_card" }
                         ) { album ->
-                            val summary = PlaylistSummary(
-                                id = "album_${album.albumUrl.hashCode()}",
-                                title = album.title,
-                                subtitle = album.subtitle.ifBlank { "Saved album" },
-                                artworkUrl = album.artworkUrl,
-                                url = album.albumUrl,
-                                trackCount = album.trackCount,
-                                isLocal = false,
-                                isPinned = album.isPinned,
-                                isAlbum = true
-                            )
                             var menuOpen by remember(album.albumUrl) { mutableStateOf(false) }
                             val albumInteraction = remember(album.albumUrl) { MutableInteractionSource() }
 
@@ -751,7 +735,21 @@ fun LibraryScreen(
                                     .clickable(
                                         interactionSource = albumInteraction,
                                         indication = androidx.compose.material3.ripple()
-                                    ) { onOpenPlaylist(summary) }
+                                    ) {
+                                        onOpenPlaylist(
+                                            PlaylistSummary(
+                                                id = "album_${album.albumUrl}",
+                                                title = album.title,
+                                                subtitle = album.subtitle.ifBlank { "Saved album" },
+                                                artworkUrl = album.artworkUrl,
+                                                url = album.albumUrl,
+                                                trackCount = album.trackCount,
+                                                isLocal = false,
+                                                isPinned = album.isPinned,
+                                                isAlbum = true
+                                            )
+                                        )
+                                    }
                                     .padding(bottom = 6.dp)
                             ) {
                                 Box(
@@ -983,6 +981,15 @@ fun LibraryScreen(
                 }
             }
         } else {
+            val collapseFractionState = remember(listState) {
+                derivedStateOf {
+                    if (listState.firstVisibleItemIndex > 0) {
+                        1f
+                    } else {
+                        (listState.firstVisibleItemScrollOffset / 120f).coerceIn(0f, 1f)
+                    }
+                }
+            }
     LazyColumn(
         state = listState,
         modifier = Modifier
@@ -993,6 +1000,7 @@ fun LibraryScreen(
         item(contentType = "header") {
             headerBar(
                 Modifier.graphicsLayer {
+                    val collapseFraction = collapseFractionState.value
                     alpha = (1f - collapseFraction * 1.15f).coerceIn(0f, 1f)
                     translationY = -collapseFraction * 12f
                 }
@@ -1068,7 +1076,7 @@ fun LibraryScreen(
                             "pin_row_" + pair.joinToString("_") { item ->
                                 when (item) {
                                     is PinnedLibraryItem.PinnedPlaylist -> "pl_${item.entity.id}"
-                                    is PinnedLibraryItem.PinnedAlbum -> "alb_${item.entity.albumUrl.hashCode()}"
+                                    is PinnedLibraryItem.PinnedAlbum -> "alb_${item.entity.albumUrl}"
                                 }
                             }
                         },
@@ -1087,25 +1095,28 @@ fun LibraryScreen(
                                         val count = playlistTrackCounts[pl.id] ?: 0
                                         val previews = playlistPreviews[pl.id].orEmpty()
                                         val theme = PlaylistWallTheme.fromKey(pl.coverTheme)
-                                        val summary = PlaylistSummary(
-                                            id = "local_${pl.id}",
-                                            title = pl.name,
-                                            subtitle = pl.description.ifBlank { "Personal playlist" },
-                                            artworkUrl = pl.coverUrl,
-                                            url = "local://playlist/${pl.id}",
-                                            trackCount = count,
-                                            isLocal = true,
-                                            localPlaylistId = pl.id,
-                                            isPinned = true,
-                                            sortOrder = pl.sortOrder,
-                                            coverTheme = pl.coverTheme,
-                                            previewArtworkUrls = previews
-                                        )
                                         Column(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .wrapContentHeight()
-                                                .clickable { onOpenPlaylist(summary) }
+                                                .clickable {
+                                                    onOpenPlaylist(
+                                                        PlaylistSummary(
+                                                            id = "local_${pl.id}",
+                                                            title = pl.name,
+                                                            subtitle = pl.description.ifBlank { "Personal playlist" },
+                                                            artworkUrl = pl.coverUrl,
+                                                            url = "local://playlist/${pl.id}",
+                                                            trackCount = count,
+                                                            isLocal = true,
+                                                            localPlaylistId = pl.id,
+                                                            isPinned = true,
+                                                            sortOrder = pl.sortOrder,
+                                                            coverTheme = pl.coverTheme,
+                                                            previewArtworkUrls = previews
+                                                        )
+                                                    )
+                                                }
                                                 .padding(bottom = 6.dp)
                                         ) {
                                             SinglePlaylistCover(
@@ -1152,22 +1163,25 @@ fun LibraryScreen(
 
                                     is PinnedLibraryItem.PinnedAlbum -> {
                                         val album = pinned.entity
-                                        val summary = PlaylistSummary(
-                                            id = "album_${album.albumUrl.hashCode()}",
-                                            title = album.title,
-                                            subtitle = album.subtitle.ifBlank { "Saved album" },
-                                            artworkUrl = album.artworkUrl,
-                                            url = album.albumUrl,
-                                            trackCount = album.trackCount,
-                                            isLocal = false,
-                                            isPinned = true,
-                                            isAlbum = true
-                                        )
                                         Column(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .wrapContentHeight()
-                                                .clickable { onOpenPlaylist(summary) }
+                                                .clickable {
+                                                    onOpenPlaylist(
+                                                        PlaylistSummary(
+                                                            id = "album_${album.albumUrl}",
+                                                            title = album.title,
+                                                            subtitle = album.subtitle.ifBlank { "Saved album" },
+                                                            artworkUrl = album.artworkUrl,
+                                                            url = album.albumUrl,
+                                                            trackCount = album.trackCount,
+                                                            isLocal = false,
+                                                            isPinned = true,
+                                                            isAlbum = true
+                                                        )
+                                                    )
+                                                }
                                                 .padding(bottom = 6.dp)
                                         ) {
                                             ArtworkImage(
@@ -1253,27 +1267,30 @@ fun LibraryScreen(
                         }
                         val previews = playlistPreviews[pl.id].orEmpty()
                         val theme = PlaylistWallTheme.fromKey(pl.coverTheme)
-                        val summary = PlaylistSummary(
-                            id = "local_${pl.id}",
-                            title = pl.name,
-                            subtitle = pl.description.ifBlank { "Personal playlist" },
-                            artworkUrl = pl.coverUrl,
-                            url = "local://playlist/${pl.id}",
-                            trackCount = count,
-                            isLocal = true,
-                            localPlaylistId = pl.id,
-                            isPinned = pl.isPinned,
-                            sortOrder = pl.sortOrder,
-                            coverTheme = pl.coverTheme,
-                            previewArtworkUrls = previews
-                        )
-                        var menuOpen by remember { mutableStateOf(false) }
+                        var menuOpen by remember(pl.id) { mutableStateOf(false) }
 
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 64.dp)
-                                .clickable { onOpenPlaylist(summary) }
+                                .clickable {
+                                    onOpenPlaylist(
+                                        PlaylistSummary(
+                                            id = "local_${pl.id}",
+                                            title = pl.name,
+                                            subtitle = pl.description.ifBlank { "Personal playlist" },
+                                            artworkUrl = pl.coverUrl,
+                                            url = "local://playlist/${pl.id}",
+                                            trackCount = count,
+                                            isLocal = true,
+                                            localPlaylistId = pl.id,
+                                            isPinned = pl.isPinned,
+                                            sortOrder = pl.sortOrder,
+                                            coverTheme = pl.coverTheme,
+                                            previewArtworkUrls = previews
+                                        )
+                                    )
+                                }
                                 .padding(start = 20.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -1388,24 +1405,27 @@ fun LibraryScreen(
                         key = { _, a -> "alb_${a.albumUrl}" },
                         contentType = { _, _ -> "album_row" }
                     ) { _, album ->
-                        val summary = PlaylistSummary(
-                            id = "album_${album.albumUrl.hashCode()}",
-                            title = album.title,
-                            subtitle = album.subtitle.ifBlank { "Saved album" },
-                            artworkUrl = album.artworkUrl,
-                            url = album.albumUrl,
-                            trackCount = album.trackCount,
-                            isLocal = false,
-                            isPinned = album.isPinned,
-                            isAlbum = true
-                        )
-                        var menuOpen by remember { mutableStateOf(false) }
+                        var menuOpen by remember(album.albumUrl) { mutableStateOf(false) }
 
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 64.dp)
-                                .clickable { onOpenPlaylist(summary) }
+                                .clickable {
+                                    onOpenPlaylist(
+                                        PlaylistSummary(
+                                            id = "album_${album.albumUrl}",
+                                            title = album.title,
+                                            subtitle = album.subtitle.ifBlank { "Saved album" },
+                                            artworkUrl = album.artworkUrl,
+                                            url = album.albumUrl,
+                                            trackCount = album.trackCount,
+                                            isLocal = false,
+                                            isPinned = album.isPinned,
+                                            isAlbum = true
+                                        )
+                                    )
+                                }
                                 .padding(start = 20.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {

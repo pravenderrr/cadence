@@ -46,10 +46,17 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cadence.music.player.PlaybackProgress
+import com.cadence.music.ui.theme.LocalCadenceColors
 import com.cadence.music.ui.theme.MotionTokens
 import com.cadence.music.ui.theme.rememberIsAppResumed
 import com.cadence.music.util.AudioFormatHelper
@@ -192,10 +199,36 @@ fun PlaybackScrubber(
                 .fillMaxWidth()
                 .padding(horizontal = 24.dp)
         ) {
+            val activeFracForA11y = if (isScrubbing) dragFraction else livePositionFraction.floatValue
+            val a11yShownMs = if (isScrubbing) {
+                safeTargetFromFraction(dragFraction) ?: 0L
+            } else {
+                displayedSeconds.longValue * 1_000L
+            }
+            val a11yStateDesc = if (effectiveDurationMs > 0L) {
+                "${formatTime(a11yShownMs)} of ${formatTime(effectiveDurationMs)}"
+            } else {
+                formatTime(a11yShownMs)
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
+                    .height(32.dp)
+                    .semantics {
+                        progressBarRangeInfo = ProgressBarRangeInfo(
+                            current = activeFracForA11y.coerceIn(0f, 1f),
+                            range = 0f..1f
+                        )
+                        stateDescription = a11yStateDesc
+                        setProgress { target ->
+                            val clamped = target.coerceIn(0f, 1f)
+                            val targetMs = safeTargetFromFraction(clamped) ?: return@setProgress false
+                            livePositionFraction.floatValue = (targetMs.toFloat() / effectiveDurationMs.toFloat()).coerceIn(0f, 1f)
+                            displayedSeconds.longValue = targetMs / 1_000L
+                            latestOnSeek(targetMs)
+                            true
+                        }
+                    }
                     .pointerInput(effectiveDurationMs) {
                         if (effectiveDurationMs <= 0L || size.width <= 0) return@pointerInput
                         detectTapGestures { offset ->
@@ -254,7 +287,7 @@ fun PlaybackScrubber(
                 Canvas(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(24.dp)
+                        .height(20.dp)
                 ) {
                     val dragT = activeDragAnim.value
                     val trackHeight = (4.dp + 3.5.dp * dragT).toPx()
@@ -304,12 +337,13 @@ fun PlaybackScrubber(
                 }
             }
 
-            // Elapsed / Quality Badge / Remaining row (updates only once per integer second)
+            // Elapsed / Quality Badge / Remaining row (tightly tucked under the seek track)
+            val accentColor = LocalCadenceColors.current.accent
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalAlignment = Alignment.Top,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 val shownMs = if (isScrubbing) {
@@ -319,10 +353,12 @@ fun PlaybackScrubber(
                 }
                 Box(
                     modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 32.dp)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
-                            indication = null
+                            indication = null,
+                            role = Role.Button,
+                            onClickLabel = "Toggle remaining time"
                         ) {
                             showRemainingTime = !showRemainingTime
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -331,7 +367,7 @@ fun PlaybackScrubber(
                             }
                         }
                         .testTag("now_playing_elapsed_time"),
-                    contentAlignment = Alignment.CenterStart
+                    contentAlignment = Alignment.TopStart
                 ) {
                     Text(
                         text = formatTime(shownMs),
@@ -357,7 +393,7 @@ fun PlaybackScrubber(
                                 Icon(
                                     imageVector = Icons.Rounded.CheckCircle,
                                     contentDescription = "Playing offline download",
-                                    tint = Color(0xFFFF2D55),
+                                    tint = accentColor,
                                     modifier = Modifier.size(12.dp)
                                 )
                             }
@@ -372,10 +408,12 @@ fun PlaybackScrubber(
                 }
                 Box(
                     modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 32.dp)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
-                            indication = null
+                            indication = null,
+                            role = Role.Button,
+                            onClickLabel = "Toggle remaining time"
                         ) {
                             showRemainingTime = !showRemainingTime
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -384,7 +422,7 @@ fun PlaybackScrubber(
                             }
                         }
                         .testTag("now_playing_remaining_time"),
-                    contentAlignment = Alignment.CenterEnd
+                    contentAlignment = Alignment.TopEnd
                 ) {
                     Text(
                         text = if (showRemainingTime) {

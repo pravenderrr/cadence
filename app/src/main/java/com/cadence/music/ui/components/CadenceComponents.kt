@@ -590,7 +590,8 @@ fun TrackRowItem(
     val isReducedMotion = rememberIsReducedMotion()
     val favScaleAnim = remember { Animatable(1f) }
     LaunchedEffect(isFavorite, isReducedMotion) {
-        if (isFavorite && !isReducedMotion) {
+        val ctxScale = coroutineContext[androidx.compose.ui.MotionDurationScale]?.scaleFactor ?: 1f
+        if (isFavorite && !isReducedMotion && ctxScale > 0f) {
             favScaleAnim.animateTo(1.26f, MotionTokens.AppleSpringColorBouncy)
             favScaleAnim.animateTo(1.0f, MotionTokens.AppleSpringSnappy)
         } else {

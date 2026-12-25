@@ -188,14 +188,19 @@ private fun CadenceRoot(viewModel: MainViewModel) {
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
 
-    // Retain last non-null overlay payloads so exit animations slide out actual content
+    // Retain last non-null overlay payloads via LaunchedEffect so exit animations slide out actual content
     var lastPlaylistDetail by remember { mutableStateOf<PlaylistDetailState?>(null) }
-    if (playlistDetail != null) {
-        lastPlaylistDetail = playlistDetail
+    LaunchedEffect(playlistDetail) {
+        if (playlistDetail != null) lastPlaylistDetail = playlistDetail
     }
     var lastArtistDetail by remember { mutableStateOf<ArtistDetailState?>(null) }
-    if (artistDetail != null) {
-        lastArtistDetail = artistDetail
+    LaunchedEffect(artistDetail) {
+        if (artistDetail != null) lastArtistDetail = artistDetail
+    }
+    var lastNowPlayingTrack by remember { mutableStateOf<com.cadence.music.data.model.Track?>(null) }
+    val currentTrack = playback.currentTrack
+    LaunchedEffect(currentTrack) {
+        if (currentTrack != null) lastNowPlayingTrack = currentTrack
     }
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -253,10 +258,10 @@ private fun CadenceRoot(viewModel: MainViewModel) {
             AnimatedVisibility(
                 visible = !isOnline,
                 enter = fadeIn(MotionTokens.enterTweenFloat(isReducedMotion, MotionTokens.ContentSwapDurationMs)) +
-                    expandVertically(MotionTokens.enterTweenIntOffset(isReducedMotion, MotionTokens.ContentSwapDurationMs).let {
+                    expandVertically(
                         if (isReducedMotion) androidx.compose.animation.core.snap()
                         else tween(MotionTokens.ContentSwapDurationMs, easing = MotionTokens.StandardEaseOut)
-                    }),
+                    ),
                 exit = fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.ContentExitDurationMs)) +
                     shrinkVertically(
                         if (isReducedMotion) androidx.compose.animation.core.snap()
@@ -551,6 +556,11 @@ private fun CadenceRoot(viewModel: MainViewModel) {
             enter = overlayEnter,
             exit = overlayExit
         ) {
+            LaunchedEffect(transition.currentState, playlistDetail) {
+                if (playlistDetail == null && transition.currentState == EnterExitState.PostExit) {
+                    lastPlaylistDetail = null
+                }
+            }
             Box(modifier = Modifier.fillMaxSize()) {
                 val detailToShow = playlistDetail ?: lastPlaylistDetail
                 detailToShow?.let { detail ->
@@ -618,6 +628,11 @@ private fun CadenceRoot(viewModel: MainViewModel) {
             enter = overlayEnter,
             exit = overlayExit
         ) {
+            LaunchedEffect(transition.currentState, artistDetail) {
+                if (artistDetail == null && transition.currentState == EnterExitState.PostExit) {
+                    lastArtistDetail = null
+                }
+            }
             Box(modifier = Modifier.fillMaxSize()) {
                 val detailToShow = artistDetail ?: lastArtistDetail
                 detailToShow?.let { detail ->
@@ -751,12 +766,22 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                 animationSpec = if (isReducedMotion) androidx.compose.animation.core.snap() else MotionTokens.SettleSpringIntOffset
             ) + fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.ContentExitDurationMs))
         ) {
+            LaunchedEffect(transition.currentState, showNowPlaying, currentTrack) {
+                if ((!showNowPlaying || currentTrack == null) && transition.currentState == EnterExitState.PostExit) {
+                    lastNowPlayingTrack = null
+                }
+            }
             Box(modifier = Modifier.fillMaxSize()) {
                 val recentHistory by viewModel.recentHistory.collectAsStateWithLifecycle()
                 val nowPlayingDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
+                val retainedPlayback = if (playback.currentTrack == null && lastNowPlayingTrack != null) {
+                    playback.copy(currentTrack = lastNowPlayingTrack)
+                } else {
+                    playback
+                }
                 NowPlayingSheet(
-                    playback = playback,
-                    isFavorite = playback.currentTrack?.id in favoriteIds,
+                    playback = retainedPlayback,
+                    isFavorite = retainedPlayback.currentTrack?.id in favoriteIds,
                     recentHistory = recentHistory,
                     onDismiss = viewModel::closeNowPlaying,
                     onPlayPause = viewModel.playerController::togglePlayPause,
@@ -912,7 +937,7 @@ private fun TranslucentBottomNavBar(
                         ) { iconVector ->
                             Icon(
                                 imageVector = iconVector,
-                                contentDescription = tab.label,
+                                contentDescription = null,
                                 tint = tint,
                                 modifier = Modifier.size(24.dp)
                             )

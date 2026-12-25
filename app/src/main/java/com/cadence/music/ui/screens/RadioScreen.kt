@@ -157,7 +157,7 @@ fun RadioScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = "Play station",
+                            contentDescription = null,
                             tint = Color.White,
                             modifier = Modifier.size(28.dp)
                         )

@@ -7,6 +7,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -87,12 +88,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -174,18 +177,15 @@ fun ArtistDetailScreen(
             )
         }
     ) {
-    val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = {}
-            ),
-        contentPadding = PaddingValues(top = statusBarTop, bottom = 120.dp + navBarBottom)
+            .pointerInput(Unit) {
+                detectTapGestures {}
+            },
+        contentPadding = PaddingValues(bottom = 120.dp + navBarBottom)
     ) {
         item(contentType = "artist_header") {
             val hasBanner = state.artist.bannerUrl.isNotBlank()
@@ -221,6 +221,7 @@ fun ArtistDetailScreen(
                     onClick = onBack,
                     modifier = Modifier
                         .align(Alignment.TopStart)
+                        .windowInsetsPadding(WindowInsets.statusBars)
                         .padding(8.dp)
                         .testTag("artist_back_button")
                 ) {
@@ -442,11 +443,11 @@ fun PlaylistDetailScreen(
         else -> "playlist"
     }
     val isRemoteAlbum = !isLocal && !isOfflineCollection && state.summary.url.startsWith("http")
-    var showSortMenu by remember { mutableStateOf(false) }
-    var showRenameDialog by remember { mutableStateOf(false) }
-    var showDeleteConfirm by remember { mutableStateOf(false) }
-    var showThemeSheet by remember { mutableStateOf(false) }
-    var showAddMusicSheet by remember { mutableStateOf(false) }
+    var showSortMenu by rememberSaveable { mutableStateOf(false) }
+    var showRenameDialog by rememberSaveable { mutableStateOf(false) }
+    var showDeleteConfirm by rememberSaveable { mutableStateOf(false) }
+    var showThemeSheet by rememberSaveable { mutableStateOf(false) }
+    var showAddMusicSheet by rememberSaveable { mutableStateOf(false) }
 
     val activeSort = remember(state.summary.sortOrder) {
         runCatching { PlaylistTrackSort.valueOf(state.summary.sortOrder) }.getOrDefault(PlaylistTrackSort.CUSTOM)
@@ -467,9 +468,9 @@ fun PlaylistDetailScreen(
     val ptrState = rememberPullToRefreshState()
 
     LaunchedEffect(primaryArtUrl, selectedTheme) {
+        autoTopColor = Color(selectedTheme.topHex)
+        autoMidColor = Color(selectedTheme.midHex)
         if (selectedTheme != PlaylistWallTheme.AUTO || primaryArtUrl.isBlank()) {
-            autoTopColor = Color(selectedTheme.topHex)
-            autoMidColor = Color(selectedTheme.midHex)
             return@LaunchedEffect
         }
         val colors = PaletteCache.extractFor(
@@ -595,7 +596,7 @@ fun PlaylistDetailScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     contentPadding = PaddingValues(vertical = 4.dp)
                 ) {
-                    items(PlaylistWallTheme.entries, key = { it.name }) { theme ->
+                    items(PlaylistWallTheme.entries, key = { it.name }, contentType = { "theme_swatch" }) { theme ->
                         val isSelected = theme == selectedTheme
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -763,11 +764,9 @@ fun PlaylistDetailScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = {}
-            ),
+            .pointerInput(Unit) {
+                detectTapGestures {}
+            },
         contentPadding = PaddingValues(bottom = 140.dp + navBarBottom)
     ) {
         // Apple Music-style Transition Wall Art Header
@@ -1354,7 +1353,7 @@ fun SettingsScreen(
     onSelectContentSource: (com.cadence.music.data.model.ContentSourceMode) -> Unit = {}
 ) {
     val extras = LocalCadenceColors.current
-    var showClearHistoryConfirm by remember { mutableStateOf(false) }
+    var showClearHistoryConfirm by rememberSaveable { mutableStateOf(false) }
     BackHandler(onBack = onBack)
 
     if (showClearHistoryConfirm) {
@@ -1381,11 +1380,9 @@ fun SettingsScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = {}
-            ),
+            .pointerInput(Unit) {
+                detectTapGestures {}
+            },
         contentPadding = PaddingValues(
             start = 20.dp,
             end = 20.dp,

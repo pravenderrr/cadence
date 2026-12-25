@@ -155,10 +155,20 @@ class OkHttpDownloader private constructor(
                         merged[cookie.name] = cookie
                     }
 
-                    // 2. Stored non-expired host cookies (do not overwrite protected CONSENT/SOCS).
+                    // 2. Stored non-expired host cookies + parent YouTube domain fallback
+                    // (do not overwrite protected CONSENT/SOCS).
                     synchronized(cookieLock) {
-                        val list = memoryCookies[host]
-                        if (list != null) {
+                        val matchingEntries = buildList {
+                            memoryCookies[host]?.let { add(host to it) }
+                            val parts = host.split('.')
+                            for (i in 1 until parts.size - 1) {
+                                val parent = parts.subList(i, parts.size).joinToString(".")
+                                if (isYouTubeHost(parent)) {
+                                    memoryCookies[parent]?.let { add(parent to it) }
+                                }
+                            }
+                        }
+                        matchingEntries.asReversed().forEach { (domainKey, list) ->
                             list.removeAll { it.expiresAt < now && it.name !in PROTECTED_COOKIE_NAMES }
                             list.forEach { cookie ->
                                 if (cookie.name !in PROTECTED_COOKIE_NAMES) {
@@ -166,7 +176,7 @@ class OkHttpDownloader private constructor(
                                 }
                             }
                             if (list.isEmpty()) {
-                                memoryCookies.remove(host)
+                                memoryCookies.remove(domainKey)
                             }
                         }
                     }
@@ -240,6 +250,9 @@ class OkHttpDownloader private constructor(
                     }
                     if (original.header("Accept-Language") == null) {
                         reqBuilder.header("Accept-Language", AppConfig.ACCEPT_LANGUAGE)
+                    }
+                    if (original.header("Cookie") == null && isYouTubeHost(original.url.host)) {
+                        reqBuilder.header("Cookie", AppConfig.YOUTUBE_CONSENT_COOKIE)
                     }
                     chain.proceed(reqBuilder.build())
                 }
