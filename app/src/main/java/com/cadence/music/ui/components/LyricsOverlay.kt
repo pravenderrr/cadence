@@ -5,6 +5,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -249,17 +250,18 @@ private fun SyncedLyricsList(
         }
     }
 
-    // Pause auto-scroll while user scrolls and for 4s after releasing; tap on a line resumes immediately.
+    // Pause auto-scroll only during real user drags and for 4s after releasing; tap on a line resumes immediately.
+    val isUserDragged by listState.interactionSource.collectIsDraggedAsState()
     var userScrolledRecently by remember(lyrics) { androidx.compose.runtime.mutableStateOf(false) }
     var lastManualScrollReleaseMs by remember(lyrics) { androidx.compose.runtime.mutableLongStateOf(0L) }
-    LaunchedEffect(listState.isScrollInProgress) {
-        if (listState.isScrollInProgress) {
+    LaunchedEffect(isUserDragged) {
+        if (isUserDragged) {
             userScrolledRecently = true
         } else if (userScrolledRecently) {
             val releaseStamp = android.os.SystemClock.elapsedRealtime()
             lastManualScrollReleaseMs = releaseStamp
             kotlinx.coroutines.delay(4_000L)
-            if (!listState.isScrollInProgress && lastManualScrollReleaseMs == releaseStamp) {
+            if (!isUserDragged && lastManualScrollReleaseMs == releaseStamp) {
                 userScrolledRecently = false
             }
         }
@@ -267,7 +269,7 @@ private fun SyncedLyricsList(
 
     // Smoothly center active lyric line inside the viewport
     LaunchedEffect(activeIndex, isReducedMotion, userScrolledRecently) {
-        if (userScrolledRecently || listState.isScrollInProgress) return@LaunchedEffect
+        if (userScrolledRecently || isUserDragged) return@LaunchedEffect
         if (activeIndex in lyrics.lines.indices) {
             val viewportHeight = listState.layoutInfo.viewportSize.height
             val offset = if (viewportHeight > 0) -(viewportHeight / 3) else 0

@@ -947,36 +947,38 @@ fun PlaylistDetailScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        onToggleSaveAlbum(
-                                            state.summary.copy(
-                                                artworkUrl = primaryArtUrl,
-                                                trackCount = state.tracks.size.takeIf { it > 0 } ?: state.summary.trackCount
+                                if (state.summary.isAlbum) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onToggleSaveAlbum(
+                                                state.summary.copy(
+                                                    artworkUrl = primaryArtUrl,
+                                                    trackCount = state.tracks.size.takeIf { it > 0 } ?: state.summary.trackCount
+                                                )
                                             )
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = if (isSavedAlbum) extras.accent else MaterialTheme.colorScheme.onBackground
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("album_save_full_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isSavedAlbum) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
                                         )
-                                    },
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = ButtonDefaults.outlinedButtonColors(
-                                        contentColor = if (isSavedAlbum) extras.accent else MaterialTheme.colorScheme.onBackground
-                                    ),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("album_save_full_button")
-                                ) {
-                                    Icon(
-                                        imageVector = if (isSavedAlbum) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = if (isSavedAlbum) "Saved" else "Save Album",
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (isSavedAlbum) "Saved" else "Save Album",
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                                 OutlinedButton(
                                     onClick = {
@@ -1001,7 +1003,7 @@ fun PlaylistDetailScreen(
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "Save Copy",
+                                        text = if (state.summary.isAlbum) "Save Copy" else "Save Copy to Library",
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -2225,7 +2227,7 @@ private fun <T> SegmentedChipRow(
                 else -> MaterialTheme.colorScheme.surfaceContainerHighest
             }
             val targetFg = when {
-                selected -> Color.White
+                selected -> MaterialTheme.colorScheme.onPrimary
                 !isEnabled -> extras.tertiaryText
                 else -> MaterialTheme.colorScheme.onSurface
             }

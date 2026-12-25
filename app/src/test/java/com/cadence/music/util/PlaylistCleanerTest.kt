@@ -39,4 +39,21 @@ class PlaylistCleanerTest {
         )
         assertTrue(PlaylistCleaner.findDuplicateTracks(tracks).isEmpty())
     }
+
+    @Test
+    fun computeSafeDuplicateIdsExcludesKeptFirstOccurrenceIds() {
+        val tracks = listOf(
+            track("exact_id", "Midnight City", "M83 - Topic"),
+            track("unique_id", "Blinding Lights", "The Weeknd"),
+            track("exact_id", "Midnight City", "M83 - Topic"),
+            track("reupload_id", "Midnight City (Official Audio)", "M83")
+        )
+
+        val duplicates = PlaylistCleaner.findDuplicateTracks(tracks)
+        val keptIds = PlaylistCleaner.computeKeptTrackIds(tracks)
+        val safeRemoveIds = PlaylistCleaner.computeSafeDuplicateIdsToRemove(duplicates, keptIds)
+
+        assertEquals(setOf("exact_id", "unique_id"), keptIds)
+        assertEquals(setOf("reupload_id"), safeRemoveIds)
+    }
 }

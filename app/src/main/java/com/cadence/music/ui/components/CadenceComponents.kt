@@ -1013,7 +1013,7 @@ fun AddToPlaylistDialog(
                                     },
                                     colors = CheckboxDefaults.colors(
                                         checkedColor = extras.accent,
-                                        checkmarkColor = Color.White,
+                                        checkmarkColor = MaterialTheme.colorScheme.onPrimary,
                                         uncheckedColor = extras.secondaryText
                                     ),
                                     modifier = Modifier.testTag("playlist_checkbox_${playlist.id}")

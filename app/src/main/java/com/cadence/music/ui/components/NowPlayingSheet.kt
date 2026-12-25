@@ -281,6 +281,19 @@ fun NowPlayingSheet(
     val rawDragOffsetY = remember { mutableFloatStateOf(0f) }
     val isDraggingDismiss = remember { mutableStateOf(false) }
     val snapJobHolder = remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    LaunchedEffect(Unit) {
+        snapJobHolder.value?.cancel()
+        snapJobHolder.value = null
+        dismissOffsetY.snapTo(0f)
+        rawDragOffsetY.floatValue = 0f
+        isDraggingDismiss.value = false
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            snapJobHolder.value?.cancel()
+            snapJobHolder.value = null
+        }
+    }
     val latestOnDismiss by rememberUpdatedState(onDismiss)
     val latestHaptic by rememberUpdatedState(haptic)
     val dismissDistanceThresholdPx = with(density) { 100.dp.toPx() }

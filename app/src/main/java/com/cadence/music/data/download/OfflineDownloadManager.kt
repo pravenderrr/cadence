@@ -345,7 +345,6 @@ class OfflineDownloadManager(
             downloadedAt = System.currentTimeMillis()
         )
 
-        val jobGen = notificationGeneration.incrementAndGet()
         lateinit var job: Job
         job = scope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -371,12 +370,10 @@ class OfflineDownloadManager(
                     activeJobs.remove(track.id, job)
                     _activeTelemetry.update { it - track.id }
                     val remaining = activeCount.decrementAndGet().coerceAtLeast(0)
-                    if (remaining == 0) {
-                        if (jobGen == notificationGeneration.get() && activeJobs.isEmpty()) {
-                            _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
-                            stopForegroundServiceSafe()
-                        }
-                    } else {
+                    if (remaining == 0 && activeJobs.isEmpty()) {
+                        _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
+                        stopForegroundServiceSafe()
+                    } else if (remaining > 0) {
                         publishNotificationState()
                     }
                 }
@@ -397,6 +394,7 @@ class OfflineDownloadManager(
             activeCount.incrementAndGet()
             countIncremented = true
             publishNotificationState(fallbackTitle = track.title)
+            notificationGeneration.incrementAndGet()
             startForegroundServiceSafe()
             job.start()
         } catch (t: Throwable) {
@@ -404,12 +402,10 @@ class OfflineDownloadManager(
             job.cancel()
             if (countIncremented) {
                 val remaining = activeCount.decrementAndGet().coerceAtLeast(0)
-                if (remaining == 0) {
-                    if (jobGen == notificationGeneration.get() && activeJobs.isEmpty()) {
-                        _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
-                        stopForegroundServiceSafe()
-                    }
-                } else {
+                if (remaining == 0 && activeJobs.isEmpty()) {
+                    _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
+                    stopForegroundServiceSafe()
+                } else if (remaining > 0) {
                     publishNotificationState()
                 }
             }

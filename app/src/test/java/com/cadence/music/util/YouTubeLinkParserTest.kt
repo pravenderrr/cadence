@@ -52,4 +52,43 @@ class YouTubeLinkParserTest {
         assertNull(YouTubeLinkParser.parseUrl(""))
         assertNull(YouTubeLinkParser.parseUrl(null))
     }
+
+    @Test
+    fun parsesTrailingSlashWatchLiveEmbedPunctuationAndEncodedParams() {
+        val watchSlash = YouTubeLinkParser.parseUrl("https://www.youtube.com/watch/?v=abcDEF12345")
+        assertTrue(watchSlash is ParsedYouTubeLink.TrackLink)
+        assertEquals("abcDEF12345", (watchSlash as ParsedYouTubeLink.TrackLink).videoId)
+
+        val live = YouTubeLinkParser.parseUrl("https://www.youtube.com/live/1234567890a?feature=share")
+        assertTrue(live is ParsedYouTubeLink.TrackLink)
+        assertEquals("1234567890a", (live as ParsedYouTubeLink.TrackLink).videoId)
+
+        val embed = YouTubeLinkParser.parseUrl("https://www.youtube.com/embed/dQw4w9WgXcQ")
+        assertTrue(embed is ParsedYouTubeLink.TrackLink)
+        assertEquals("dQw4w9WgXcQ", (embed as ParsedYouTubeLink.TrackLink).videoId)
+
+        val trailingColon = YouTubeLinkParser.parseFromSharedText("Listen here https://youtu.be/dQw4w9WgXcQ:")
+        assertTrue(trailingColon is ParsedYouTubeLink.TrackLink)
+        assertEquals("dQw4w9WgXcQ", (trailingColon as ParsedYouTubeLink.TrackLink).videoId)
+
+        val trailingSmartDouble = YouTubeLinkParser.parseUrl("https://youtu.be/dQw4w9WgXcQ\u201D")
+        assertTrue(trailingSmartDouble is ParsedYouTubeLink.TrackLink)
+        assertEquals("dQw4w9WgXcQ", (trailingSmartDouble as ParsedYouTubeLink.TrackLink).videoId)
+
+        val trailingSmartSingle = YouTubeLinkParser.parseUrl("https://youtu.be/dQw4w9WgXcQ\u2019")
+        assertTrue(trailingSmartSingle is ParsedYouTubeLink.TrackLink)
+        assertEquals("dQw4w9WgXcQ", (trailingSmartSingle as ParsedYouTubeLink.TrackLink).videoId)
+
+        val encodedPlaylist = YouTubeLinkParser.parseUrl(
+            "https://music.youtube.com/playlist?list=PL_1234%2D5678"
+        )
+        assertTrue(encodedPlaylist is ParsedYouTubeLink.PlaylistLink)
+        assertEquals("PL_1234-5678", (encodedPlaylist as ParsedYouTubeLink.PlaylistLink).playlistId)
+
+        val duplicateParam = YouTubeLinkParser.parseUrl(
+            "https://www.youtube.com/watch?v=&v=abcDEF12345&v=zzzzzzzzzzz"
+        )
+        assertTrue(duplicateParam is ParsedYouTubeLink.TrackLink)
+        assertEquals("abcDEF12345", (duplicateParam as ParsedYouTubeLink.TrackLink).videoId)
+    }
 }

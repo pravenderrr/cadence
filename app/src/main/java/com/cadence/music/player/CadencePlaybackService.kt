@@ -61,6 +61,7 @@ class CadencePlaybackService : MediaSessionService() {
     private var normalizationEnabled: Boolean = AppConfig.DEFAULT_VOLUME_NORMALIZATION
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val shutdownFlushScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val shutdownLock = Any()
     private val isReleased = AtomicBoolean(false)
     private val isFlushingOnTaskRemoved = AtomicBoolean(false)
     @Volatile
@@ -315,7 +316,9 @@ class CadencePlaybackService : MediaSessionService() {
         appContainer.playbackActionBridge.dispatchTaskRemoved(capturedPosMs, capturedDurMs, wasPlaying)
 
         // 3. Non-blocking bounded async flush on IO so main thread never blocks/ANRs during task removal.
-        isFlushingOnTaskRemoved.set(true)
+        synchronized(shutdownLock) {
+            isFlushingOnTaskRemoved.set(true)
+        }
         shutdownFlushScope.launch {
             try {
                 runCatching {
@@ -324,8 +327,11 @@ class CadencePlaybackService : MediaSessionService() {
                     }
                 }
             } finally {
-                isFlushingOnTaskRemoved.set(false)
-                if (isReleased.get()) {
+                val shouldCancel = synchronized(shutdownLock) {
+                    isFlushingOnTaskRemoved.set(false)
+                    isReleased.get()
+                }
+                if (shouldCancel) {
                     runCatching { shutdownFlushScope.cancel() }
                 }
             }
@@ -360,9 +366,12 @@ class CadencePlaybackService : MediaSessionService() {
     }
 
     private fun releaseResourcesOnce() {
-        if (!isReleased.compareAndSet(false, true)) return
+        val cancelFlushNow = synchronized(shutdownLock) {
+            if (!isReleased.compareAndSet(false, true)) return
+            !isFlushingOnTaskRemoved.get()
+        }
         runCatching { serviceScope.cancel() }
-        if (!isFlushingOnTaskRemoved.get()) {
+        if (cancelFlushNow) {
             runCatching { shutdownFlushScope.cancel() }
         }
         audioSessionListener?.let { listener ->

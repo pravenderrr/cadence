@@ -262,35 +262,14 @@ fun CadenceTheme(
         )
     }
 
-    val isReducedMotion = rememberIsReducedMotion()
-    val animSpec = if (isReducedMotion) {
-        androidx.compose.animation.core.snap()
-    } else {
-        androidx.compose.animation.core.tween<Color>(
-            durationMillis = MotionTokens.AmbientTintDurationMs,
-            easing = MotionTokens.StandardEaseOut
-        )
-    }
-
-    val animatedAccent = androidx.compose.animation.animateColorAsState(
-        targetValue = resolvedTargetAccent,
-        animationSpec = animSpec,
-        label = "cadence_accent"
-    ).value
-    val animatedAccentText = androidx.compose.animation.animateColorAsState(
-        targetValue = resolvedTargetAccentText,
-        animationSpec = animSpec,
-        label = "cadence_accent_text"
-    ).value
-
-    val onAccent = if (contrastRatio(Color.White, animatedAccent) >= 3.2) Color.White else Color(0xFF111113)
+    val onAccent = if (contrastRatio(Color.White, resolvedTargetAccent) >= 3.2) Color.White else Color(0xFF111113)
     val colorScheme = baseScheme.copy(
-        primary = animatedAccent,
+        primary = resolvedTargetAccent,
         onPrimary = onAccent
     )
     val extras = baseExtras.copy(
-        accent = animatedAccent,
-        accentText = animatedAccentText
+        accent = resolvedTargetAccent,
+        accentText = resolvedTargetAccentText
     )
 
     CompositionLocalProvider(LocalCadenceColors provides extras) {

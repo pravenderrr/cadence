@@ -221,7 +221,8 @@ class OkHttpDownloader private constructor(
         /**
          * Dedicated media-download client tuned for parallel byte-range transfers:
          * larger ConnectionPool and per-host concurrency (12 vs OkHttp default 5),
-         * generous read timeout, matching User-Agent/Accept-Language without cookies.
+         * generous read timeout, matching User-Agent/Accept-Language, and baseline
+         * YouTube consent cookies attached strictly for YouTube hosts.
          */
         fun createDownloadClient(): OkHttpClient {
             val dispatcher = Dispatcher().apply {

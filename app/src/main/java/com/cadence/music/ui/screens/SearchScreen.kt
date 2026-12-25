@@ -532,7 +532,7 @@ fun SearchScreen(
                             label = { Text(f.label, fontWeight = FontWeight.SemiBold) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = extras.accent,
-                                selectedLabelColor = Color.White,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
                                 containerColor = extras.elevatedSurface,
                                 labelColor = MaterialTheme.colorScheme.onSurface
                             ),

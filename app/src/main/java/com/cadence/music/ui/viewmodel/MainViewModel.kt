@@ -2025,11 +2025,15 @@ class MainViewModel(
 
     fun saveTrackPlaylists(track: Track, selectedIds: Set<Long>) {
         viewModelScope.launch {
-            val existingIds = dao.getPlaylistIdsContainingTrack(track.id).toSet()
-            val toAdd = selectedIds - existingIds
-            val toRemove = existingIds - selectedIds
-
+            var toAdd: Set<Long> = emptySet()
+            var toRemove: Set<Long> = emptySet()
+            var affectedIds: Set<Long> = emptySet()
             database.withTransaction {
+                val existingIds = dao.getPlaylistIdsContainingTrack(track.id).toSet()
+                toAdd = selectedIds - existingIds
+                toRemove = existingIds - selectedIds
+                affectedIds = toAdd + toRemove
+
                 toAdd.forEach { playlistId ->
                     val count = dao.countPlaylistTracks(playlistId)
                     dao.addTrackToPlaylist(
@@ -2060,7 +2064,7 @@ class MainViewModel(
 
             // Refresh open playlist detail if affected
             val currentDetail = _playlistDetail.value
-            if (currentDetail != null && currentDetail.summary.localPlaylistId in (toAdd + toRemove)) {
+            if (currentDetail != null && currentDetail.summary.localPlaylistId in affectedIds) {
                 openPlaylist(currentDetail.summary)
             }
 
@@ -2257,10 +2261,11 @@ class MainViewModel(
     fun dismissSharedLinkSheet() {
         sharedLinkJob?.cancel()
         sharedLinkJob = null
+        lastHandledIntentSignature = null
         _sharedLinkState.value = SharedLinkSheetState.Hidden
     }
 
-    fun handleIncomingIntent(intent: Intent?) {
+    fun handleIncomingIntent(intent: Intent?, allowDuplicate: Boolean = false) {
         if (intent == null) return
         val action = intent.action ?: return
         val rawPayload = when (action) {
@@ -2270,7 +2275,7 @@ class MainViewModel(
         }
         if (rawPayload.isNullOrBlank()) return
         val signature = "$action|$rawPayload"
-        if (signature == lastHandledIntentSignature) return
+        if (!allowDuplicate && signature == lastHandledIntentSignature) return
         lastHandledIntentSignature = signature
 
         when (val parsed = YouTubeLinkParser.parseFromSharedText(rawPayload)) {
@@ -2293,7 +2298,7 @@ class MainViewModel(
             }
             is ParsedYouTubeLink.PlaylistLink -> {
                 val placeholder = PlaylistSummary(
-                    id = "shared_${parsed.url.hashCode()}",
+                    id = "shared_${parsed.playlistId}",
                     title = "Loading Playlist…",
                     subtitle = "Shared from YouTube",
                     artworkUrl = "",
@@ -2348,9 +2353,13 @@ class MainViewModel(
 
     fun removeDuplicatesFromLocalPlaylist(playlistId: Long, duplicateTracks: List<Track>) {
         if (playlistId <= 0L || duplicateTracks.isEmpty()) return
-        val dupIds = duplicateTracks.map { it.id }.toSet()
         viewModelScope.launch {
             val existingRefs = dao.observePlaylistTracks(playlistId).first()
+            val keptIds = com.cadence.music.util.PlaylistCleaner.computeKeptTrackIds(existingRefs.map { it.toTrack() })
+            val dupIds = com.cadence.music.util.PlaylistCleaner.computeSafeDuplicateIdsToRemove(
+                duplicateTracks = duplicateTracks,
+                keptIds = keptIds
+            )
             val removedRefs = existingRefs.filter { it.trackId in dupIds }
             if (removedRefs.isEmpty()) return@launch
 
@@ -2373,14 +2382,23 @@ class MainViewModel(
                 actionLabel = "Undo",
                 onAction = {
                     viewModelScope.launch {
-                        database.withTransaction {
-                            removedRefs.forEach { ref ->
-                                dao.addTrackToPlaylist(ref)
+                        val restored = runCatching {
+                            var didRestore = false
+                            database.withTransaction {
+                                if (dao.getPlaylistById(playlistId) != null) {
+                                    removedRefs.forEach { ref ->
+                                        dao.addTrackToPlaylist(ref)
+                                    }
+                                    dao.touchPlaylistUpdatedAt(playlistId)
+                                    didRestore = true
+                                }
                             }
-                            dao.touchPlaylistUpdatedAt(playlistId)
+                            didRestore
+                        }.getOrDefault(false)
+                        if (restored) {
+                            val restoredRefs = dao.observePlaylistTracks(playlistId).first()
+                            updateOpenPlaylistFromRefs(playlistId, restoredRefs)
                         }
-                        val restoredRefs = dao.observePlaylistTracks(playlistId).first()
-                        updateOpenPlaylistFromRefs(playlistId, restoredRefs)
                     }
                 }
             )
@@ -2423,7 +2441,13 @@ class MainViewModel(
                 homeMoodChipJob = viewModelScope.launch {
                     val bucket = recommender.currentBucket()
                     val history = dao.getRecentHistory(200)
-                    val ranked = rankTimeOfDayMix(history, bucket, limit = 20)
+                    val dislikedIds = dao.getDislikedTracks().map { it.trackId }.toSet()
+                    val ranked = rankTimeOfDayMix(
+                        history = history,
+                        bucket = bucket,
+                        limit = 20,
+                        excludedIds = dislikedIds
+                    )
                     if (ranked.size >= 3) {
                         playerController.playTracks(ranked, 0, "home_tod_${bucket.name.lowercase()}")
                     } else {
@@ -2434,7 +2458,7 @@ class MainViewModel(
                             TimeOfDayBucket.LATE_NIGHT -> "late night lo-fi ambient chill"
                         }
                         musicRepo.searchSongs(fallbackQuery).onSuccess { tracks ->
-                            val picked = tracks.take(20)
+                            val picked = tracks.filterNot { it.id in dislikedIds }.take(20)
                             if (picked.isNotEmpty()) {
                                 playerController.playTracks(picked, 0, "home_tod_${bucket.name.lowercase()}")
                             } else {

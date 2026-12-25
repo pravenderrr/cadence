@@ -49,7 +49,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,6 +77,7 @@ import com.cadence.music.ui.theme.CollapsingStickyHeader
 import com.cadence.music.ui.theme.LocalCadenceColors
 import com.cadence.music.ui.theme.MotionTokens
 import com.cadence.music.ui.theme.pressScale
+import com.cadence.music.ui.theme.rememberIsAppResumed
 import com.cadence.music.ui.theme.rememberIsReducedMotion
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -142,9 +145,20 @@ fun HomeScreen(
     val listenAgain = remember(feed.listenAgain) { feed.listenAgain.distinctBy { it.id } }
     val forgottenFavorites = remember(feed.forgottenFavorites) { feed.forgottenFavorites.distinctBy { it.id } }
     val stationsPreview = remember(feed.stations) { feed.stations.take(6) }
-    val currentBucket = remember {
-        val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
-        com.cadence.music.data.model.TimeOfDayBucket.fromHour(hour)
+    val isAppResumed = rememberIsAppResumed()
+    var currentBucket by remember {
+        mutableStateOf(
+            com.cadence.music.data.model.TimeOfDayBucket.fromHour(
+                java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+            )
+        )
+    }
+    LaunchedEffect(isAppResumed) {
+        if (isAppResumed) {
+            currentBucket = com.cadence.music.data.model.TimeOfDayBucket.fromHour(
+                java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+            )
+        }
     }
     val quickChips = remember(currentTrackId, currentBucket) {
         buildList {

@@ -118,13 +118,13 @@ import com.cadence.music.ui.viewmodel.MainViewModelFactory
 import com.cadence.music.util.LocalAudioStorage
 
 class MainActivity : ComponentActivity() {
-    private val incomingIntentState = androidx.compose.runtime.mutableStateOf<Intent?>(null)
+    private val incomingIntentState = androidx.compose.runtime.mutableStateOf<Pair<Intent, Boolean>?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (savedInstanceState == null) {
-            incomingIntentState.value = intent
+        if (savedInstanceState == null && intent != null) {
+            incomingIntentState.value = intent to false
         }
 
         val appContainer = (application as CadenceApp).container
@@ -134,10 +134,11 @@ class MainActivity : ComponentActivity() {
             val playbackForTheme by viewModel.playback.collectAsStateWithLifecycle()
             val context = LocalContext.current
 
-            val pendingIntent = incomingIntentState.value
-            LaunchedEffect(pendingIntent) {
-                if (pendingIntent != null) {
-                    viewModel.handleIncomingIntent(pendingIntent)
+            val pendingIntentPair = incomingIntentState.value
+            LaunchedEffect(pendingIntentPair) {
+                if (pendingIntentPair != null) {
+                    val (incoming, fromNewIntent) = pendingIntentPair
+                    viewModel.handleIncomingIntent(incoming, allowDuplicate = fromNewIntent)
                     incomingIntentState.value = null
                 }
             }
@@ -185,7 +186,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        incomingIntentState.value = intent
+        incomingIntentState.value = intent to true
     }
 
     override fun onResume() {
@@ -775,33 +776,6 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
         ) {
-            SnackbarHost(
-                hostState = snackbarHostState,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-            ) { data ->
-                Snackbar(
-                    containerColor = extras.elevatedSurface,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                    shape = RoundedCornerShape(12.dp),
-                    action = data.visuals.actionLabel?.let { label ->
-                        {
-                            androidx.compose.material3.TextButton(
-                                onClick = { data.performAction() },
-                                modifier = Modifier.testTag("snackbar_action_button")
-                            ) {
-                                Text(
-                                    text = label,
-                                    color = extras.accentText,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-                ) {
-                    Text(data.visuals.message, style = MaterialTheme.typography.bodyMedium)
-                }
-            }
-
             AnimatedVisibility(
                 visible = playback.currentTrack != null && !showNowPlaying && !showSettings,
                 enter = slideInVertically(
@@ -891,6 +865,42 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     onVisibilityChange = viewModel.playerController::setNowPlayingVisible
                 )
                 this@AnimatedVisibility.ExitInputBlocker()
+            }
+        }
+
+        // Top-level SnackbarHost rendered above NowPlayingSheet and all other overlays.
+        val snackbarBottomPadding = when {
+            showNowPlaying && playback.currentTrack != null -> navBarBottomPadding + 20.dp
+            playback.currentTrack != null && !showSettings -> chromeBottomPadding + 8.dp
+            else -> navBarBottomPadding + 70.dp
+        }
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, bottom = snackbarBottomPadding)
+        ) { data ->
+            Snackbar(
+                containerColor = extras.elevatedSurface,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                shape = RoundedCornerShape(12.dp),
+                action = data.visuals.actionLabel?.let { label ->
+                    {
+                        androidx.compose.material3.TextButton(
+                            onClick = { data.performAction() },
+                            modifier = Modifier.testTag("snackbar_action_button")
+                        ) {
+                            Text(
+                                text = label,
+                                color = extras.accentText,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            ) {
+                Text(data.visuals.message, style = MaterialTheme.typography.bodyMedium)
             }
         }
 

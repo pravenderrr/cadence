@@ -58,4 +58,28 @@ class TimeOfDayMixTest {
         val morningMix = rankTimeOfDayMix(history, TimeOfDayBucket.MORNING, timeZone = utc)
         assertEquals(listOf("morning_full", "morning_partial", "morning_skip"), morningMix.map { it.id })
     }
+
+    @Test
+    fun excludesDislikedTrackIdsAndHandlesEmptyHistory() {
+        val history = listOf(
+            entry("morning_keep", hourUtc = 8, completion = 0.9f),
+            entry("morning_disliked", hourUtc = 9, completion = 1.0f)
+        )
+
+        val filtered = rankTimeOfDayMix(
+            history = history,
+            bucket = TimeOfDayBucket.MORNING,
+            timeZone = utc,
+            excludedIds = setOf("morning_disliked")
+        )
+        assertEquals(listOf("morning_keep"), filtered.map { it.id })
+
+        val empty = rankTimeOfDayMix(
+            history = emptyList(),
+            bucket = TimeOfDayBucket.EVENING,
+            timeZone = utc,
+            excludedIds = setOf("any")
+        )
+        assertEquals(emptyList<String>(), empty.map { it.id })
+    }
 }

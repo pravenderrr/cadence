@@ -645,12 +645,13 @@ internal fun rankTimeOfDayMix(
     history: List<PlayHistoryEntity>,
     bucket: TimeOfDayBucket,
     limit: Int = 20,
-    timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    timeZone: java.util.TimeZone = java.util.TimeZone.getDefault(),
+    excludedIds: Set<String> = emptySet()
 ): List<Track> {
     val inBucket = groupHistoryByLocalHourBucket(history, timeZone)[bucket].orEmpty()
     if (inBucket.isEmpty()) return emptyList()
     return inBucket
-        .filter { it.trackId.isNotBlank() }
+        .filter { it.trackId.isNotBlank() && it.trackId !in excludedIds }
         .sortedWith(
             compareByDescending<PlayHistoryEntity> { if (it.wasSkippedEarly) 0 else 1 }
                 .thenByDescending { it.completionRatio }

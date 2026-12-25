@@ -1,6 +1,7 @@
 package com.cadence.music.util
 
 import java.net.URI
+import java.net.URLDecoder
 
 sealed interface ParsedYouTubeLink {
     data class TrackLink(val videoId: String, val url: String) : ParsedYouTubeLink
@@ -34,7 +35,7 @@ object YouTubeLinkParser {
 
     fun parseUrl(rawUrl: String?): ParsedYouTubeLink? {
         if (rawUrl.isNullOrBlank()) return null
-        val cleaned = rawUrl.trim().trimEnd('.', ',', ';', '!', '?', ')', ']')
+        val cleaned = rawUrl.trim().trimEnd('.', ',', ';', '!', '?', ')', ']', ':', '”', '’', '>')
         val uri = runCatching { URI(cleaned) }.getOrNull() ?: return null
         val scheme = uri.scheme?.lowercase() ?: return null
         if (scheme != "http" && scheme != "https") return null
@@ -58,7 +59,7 @@ object YouTubeLinkParser {
 
         // Video watch / shorts / live / embed links
         val watchVideoId = queryParams["v"]
-        if (path == "/watch" && watchVideoId != null && videoIdRegex.matches(watchVideoId)) {
+        if (path.trimEnd('/') == "/watch" && watchVideoId != null && videoIdRegex.matches(watchVideoId)) {
             return ParsedYouTubeLink.TrackLink(
                 videoId = watchVideoId,
                 url = "https://www.youtube.com/watch?v=$watchVideoId"
@@ -138,8 +139,9 @@ object YouTubeLinkParser {
             val idx = pair.indexOf('=')
             if (idx > 0) {
                 val k = pair.substring(0, idx).lowercase()
-                val v = pair.substring(idx + 1)
-                if (v.isNotBlank()) map[k] = v
+                val rawVal = pair.substring(idx + 1)
+                val decoded = runCatching { URLDecoder.decode(rawVal, "UTF-8") }.getOrDefault(rawVal)
+                if (decoded.isNotBlank() && !map.containsKey(k)) map[k] = decoded
             }
         }
         return map

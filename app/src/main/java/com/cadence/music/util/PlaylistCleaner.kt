@@ -53,4 +53,29 @@ object PlaylistCleaner {
         }
         return duplicates
     }
+
+    /**
+     * Returns the track IDs of the first occurrence kept for each unique normalized signature.
+     */
+    fun computeKeptTrackIds(tracks: List<Track>): Set<String> {
+        val seenIds = HashSet<String>(tracks.size)
+        val seenSignatures = HashSet<String>(tracks.size)
+        val keptIds = HashSet<String>(tracks.size)
+
+        for (track in tracks) {
+            if (track.id.isNotBlank() && !seenIds.add(track.id)) continue
+            val sig = normalizeTrackSignature(track.title, track.artist)
+            if (sig.isNotEmpty() && !seenSignatures.add(sig)) continue
+            if (track.id.isNotBlank()) keptIds.add(track.id)
+        }
+        return keptIds
+    }
+
+    /**
+     * Excludes any kept first-occurrence IDs so exact-ID duplicates can never delete the kept track.
+     */
+    fun computeSafeDuplicateIdsToRemove(
+        duplicateTracks: List<Track>,
+        keptIds: Set<String>
+    ): Set<String> = duplicateTracks.mapNotNull { it.id.takeIf { id -> id.isNotBlank() && id !in keptIds } }.toSet()
 }

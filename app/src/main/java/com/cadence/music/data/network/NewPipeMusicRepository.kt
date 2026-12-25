@@ -960,8 +960,10 @@ class NewPipeMusicRepository(
                         append(if (tracks.size == 1) "1 song" else "${tracks.size} songs")
                     }
                 }.ifBlank { "Shared playlist" }
+                val parsedPlaylistId = (com.cadence.music.util.YouTubeLinkParser.parseUrl(url)
+                    as? com.cadence.music.util.ParsedYouTubeLink.PlaylistLink)?.playlistId
                 val summary = PlaylistSummary(
-                    id = "shared_${url.hashCode()}",
+                    id = if (!parsedPlaylistId.isNullOrBlank()) "shared_$parsedPlaylistId" else "shared_${url.hashCode()}",
                     title = info.name.orEmpty().ifBlank { "Shared Playlist" },
                     subtitle = subtitle,
                     artworkUrl = art,
