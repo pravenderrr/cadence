@@ -219,20 +219,6 @@ enum class AccentThemeMode(val label: String, val description: String) {
     }
 }
 
-enum class HomeQuickChipKind {
-    CONTINUE_LISTENING,
-    TIME_OF_DAY_MIX,
-    MOOD
-}
-
-@Immutable
-data class HomeQuickChip(
-    val id: String,
-    val label: String,
-    val query: String = "",
-    val kind: HomeQuickChipKind
-)
-
 enum class SearchFilter(val label: String) {
     ALL("Top Results"),
     SONGS("Songs"),

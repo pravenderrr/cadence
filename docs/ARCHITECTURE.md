@@ -68,6 +68,7 @@ Existing migrations `MIGRATION_1_2` → `MIGRATION_4_5` are retained inside `Cad
 **Key Persistence Invariants:**
 - `saveTrackPlaylists` reads `getPlaylistIdsContainingTrack`, computes `toAdd`/`toRemove`, writes additions/removals, and touches `updatedAt` strictly inside a single `database.withTransaction`.
 - `removeDuplicatesFromLocalPlaylist` computes `keptIds` via `PlaylistCleaner.computeKeptTrackIds` and excludes them via `computeSafeDuplicateIdsToRemove` so first occurrences are never deleted. Undo runs inside `runCatching { database.withTransaction { ... } }` and verifies `dao.getPlaylistById(playlistId) != null` before re-inserting.
+- **Bulk Playlist Organize (`CadenceDao` + `MainViewModel`):** `addTracksToPlaylists`, `createPlaylistAndAddTracks`, and `removeTracksFromLocalPlaylist` execute on `Dispatchers.IO` inside `database.withTransaction`, using `getPlaylistTrackRefs`, `addTracksToPlaylist` (`OnConflictStrategy.IGNORE`), and `removeTracksFromPlaylist` batched in `500`-ID chunks (`PlaylistBulkOrganize.chunkTrackIds`) to stay under SQLite's bind-parameter limit. Move and Remove snapshot removed `PlaylistTrackCrossRef` rows for safe existence-checked Undo restore.
 
 ### DataStore (`PreferencesManager`, file: `cadence_preferences`)
 
@@ -176,8 +177,7 @@ Mp4MetadataWriter (ISO meta FullBox: hdlr + ilst ©nam/©ART/©alb/covr JPEG typ
 
 - **Behavioral Ranking (`RecommendationEngine`):**
   - Signal deltas: Full listen (`>= 80%`) `+3.0` track / `+2.0` artist; repeat boost (gated on prior non-skip plays) `+4.0`; favorite `+8.0`; early skip (`< 30s`) `-3.5` track / `-1.0` artist.
-  - Weighted score coefficients (sum `1.0`): artist affinity `0.35`, completion rate `0.25`, time-of-day `0.15`, recency decay (`14-day` half-life) `0.15`, novelty `0.10`.
-  - `rankTimeOfDayMix(history, bucket, limit, timeZone, excludedIds)` groups plays by local hour (`TimeOfDayBucket`), filters out `excludedIds` (disliked tracks), ranks non-skipped completions first, and handles empty history safely.
+  - Weighted score coefficients (sum `1.0`): artist affinity `0.35`, completion rate `0.25`, time-of-day (`currentBucket()` / `TimeOfDayContextBoost`) `0.15`, recency decay (`14-day` half-life) `0.15`, novelty `0.10`.
 - **Video Filtering (`TrackContentFilter` & `MusicContentFilter`):** Single centralized classifier checking optional InnerTube `musicVideoType`, `MUSIC_SONGS` search enforcement, word-safe lookaround regex (`(?<!\w)` / `(?!\w)`) against `MUSIC_VIDEO_BLOCKED_KEYWORDS` / `NON_MUSIC_BLOCKED_KEYWORDS`, thumbnail aspect ratios (`>= 1.4f`), and a `10 min` duration cap in Official Music Only Autoplay/Radio.
 - **Tab Freshness (`DiscoveryRefreshHelper`):** Uses generation counters and `BoundedIdRingBuffer` persisted in DataStore to rotate discovery results across refreshes.
 
@@ -197,6 +197,7 @@ Mp4MetadataWriter (ISO meta FullBox: hdlr + ilst ©nam/©ART/©alb/covr JPEG typ
 - **Utility Contracts:**
   - `YouTubeLinkParser` — Validates `youtu.be` and YouTube/YouTube Music hosts, strips trailing punctuation and smart quotes (`:`, `”`, `’`, `>`), handles `/watch/`, `/live/`, `/embed/`, `/shorts/`, playlists, and channels, and URL-decodes query params keeping the first non-blank value per key.
   - `PlaylistCleaner` — Normalizes title/artist signatures (` - Topic`, parenthetical noise), finds exact-ID + normalized duplicates, and exposes `computeKeptTrackIds` / `computeSafeDuplicateIdsToRemove`.
+  - `PlaylistBulkOrganize` — Pure multi-select helpers for individual toggle, filter-aware `toggleSelectAll` / `areAllSelected`, `pruneSelection`, deduplicated sequential `buildNewTrackRefs`, and `500`-ID `chunkTrackIds`.
 
 ---
 

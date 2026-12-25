@@ -168,8 +168,17 @@ interface CadenceDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun addTrackToPlaylist(ref: PlaylistTrackCrossRef)
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun addTracksToPlaylist(refs: List<PlaylistTrackCrossRef>)
+
+    @Query("SELECT * FROM playlist_tracks WHERE playlistId = :playlistId ORDER BY position ASC, addedAt DESC")
+    suspend fun getPlaylistTrackRefs(playlistId: Long): List<PlaylistTrackCrossRef>
+
     @Query("DELETE FROM playlist_tracks WHERE playlistId = :playlistId AND trackId = :trackId")
     suspend fun removeTrackFromPlaylist(playlistId: Long, trackId: String)
+
+    @Query("DELETE FROM playlist_tracks WHERE playlistId = :playlistId AND trackId IN (:trackIds)")
+    suspend fun removeTracksFromPlaylist(playlistId: Long, trackIds: List<String>)
 
     @Query("UPDATE playlist_tracks SET position = :position WHERE playlistId = :playlistId AND trackId = :trackId")
     suspend fun updatePlaylistTrackPosition(playlistId: Long, trackId: String, position: Int)

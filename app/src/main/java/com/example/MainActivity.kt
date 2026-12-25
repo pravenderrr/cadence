@@ -359,7 +359,6 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     val isRefreshingHome by viewModel.isRefreshingHome.collectAsStateWithLifecycle()
                     val homeReselectTick by viewModel.homeReselectTick.collectAsStateWithLifecycle()
                     val homeDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
-                    val activeHomeMoodChipId by viewModel.activeHomeMoodChipId.collectAsStateWithLifecycle()
                     HomeScreen(
                         feed = homeFeed,
                         isLoading = isLoadingHome,
@@ -395,9 +394,7 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                         },
                         listState = homeListState,
                         reselectTick = homeReselectTick,
-                        onConsumeReselectTick = viewModel::shouldConsumeHomeReselect,
-                        activeMoodChipId = activeHomeMoodChipId,
-                        onQuickChipClick = viewModel::onHomeQuickChipClick
+                        onConsumeReselectTick = viewModel::shouldConsumeHomeReselect
                     )
                 }
 
@@ -635,6 +632,14 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                     val pinnedAlbumUrls by viewModel.pinnedAlbumUrls.collectAsStateWithLifecycle()
                     val isRefreshingPlaylist by viewModel.isRefreshingPlaylist.collectAsStateWithLifecycle()
                     val playlistDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
+                    val localPlaylists by viewModel.localPlaylists.collectAsStateWithLifecycle()
+                    val playlistTrackCounts by viewModel.playlistTrackCounts.collectAsStateWithLifecycle()
+                    val playlistPreviews by viewModel.playlistPreviews.collectAsStateWithLifecycle()
+                    val organizeBarBottomPadding = if (playback.currentTrack != null) {
+                        chromeBottomPadding + 8.dp
+                    } else {
+                        navBarBottomPadding + 70.dp
+                    }
                     PlaylistDetailScreen(
                         state = detail,
                         currentTrackId = playback.currentTrack?.id,
@@ -680,7 +685,14 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                         onRetryDownload = viewModel::retryDownload,
                         onDeleteDownload = viewModel::deleteDownload,
                         onRemoveDuplicates = viewModel::removeDuplicatesFromLocalPlaylist,
-                        onSaveCopyToLibrary = viewModel::saveRemotePlaylistCopy
+                        onSaveCopyToLibrary = viewModel::saveRemotePlaylistCopy,
+                        localPlaylists = localPlaylists,
+                        playlistTrackCounts = playlistTrackCounts,
+                        playlistPreviews = playlistPreviews,
+                        bottomOverlayPadding = organizeBarBottomPadding,
+                        onBulkAddOrMoveTracks = viewModel::addTracksToPlaylists,
+                        onBulkCreatePlaylistAndAddOrMove = viewModel::createPlaylistAndAddTracks,
+                        onBulkRemoveTracks = viewModel::removeTracksFromLocalPlaylist
                     )
                 }
                 this@AnimatedVisibility.ExitInputBlocker()

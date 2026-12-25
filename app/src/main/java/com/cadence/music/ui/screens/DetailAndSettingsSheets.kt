@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -104,9 +105,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.cadence.music.config.AppConfig
 import com.cadence.music.data.local.DownloadEntity
+import com.cadence.music.data.local.PlaylistEntity
 import com.cadence.music.data.local.UserPreferences
 import com.cadence.music.data.model.ArtistDetailState
 import com.cadence.music.data.model.AudioQualityPreset
@@ -117,6 +120,8 @@ import com.cadence.music.data.model.PlaylistTrackSort
 import com.cadence.music.data.model.PlaylistWallTheme
 import com.cadence.music.data.model.Track
 import com.cadence.music.ui.components.ArtworkImage
+import com.cadence.music.ui.components.BulkAddToPlaylistSheet
+import com.cadence.music.ui.components.BulkOrganizeActionBar
 import com.cadence.music.ui.components.CadenceArtworkImage
 import com.cadence.music.ui.components.ClearHistoryConfirmDialog
 import com.cadence.music.ui.components.ListShimmerSkeleton
@@ -132,6 +137,7 @@ import com.cadence.music.ui.theme.rememberIsReducedMotion
 import com.cadence.music.util.ArtworkKind
 import com.cadence.music.util.AudioFormatHelper
 import com.cadence.music.util.PaletteCache
+import com.cadence.music.util.PlaylistBulkOrganize
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -433,7 +439,14 @@ fun PlaylistDetailScreen(
     onRetryDownload: (String) -> Unit = {},
     onDeleteDownload: (String) -> Unit = {},
     onRemoveDuplicates: (Long, List<Track>) -> Unit = { _, _ -> },
-    onSaveCopyToLibrary: (PlaylistSummary, List<Track>) -> Unit = { _, _ -> }
+    onSaveCopyToLibrary: (PlaylistSummary, List<Track>) -> Unit = { _, _ -> },
+    localPlaylists: List<PlaylistEntity> = emptyList(),
+    playlistTrackCounts: Map<Long, Int> = emptyMap(),
+    playlistPreviews: Map<Long, List<String>> = emptyMap(),
+    bottomOverlayPadding: Dp = 16.dp,
+    onBulkAddOrMoveTracks: (List<Track>, Set<Long>, Long?) -> Unit = { _, _, _ -> },
+    onBulkCreatePlaylistAndAddOrMove: (String, String, List<Track>, Long?) -> Unit = { _, _, _, _ -> },
+    onBulkRemoveTracks: (Long, Set<String>) -> Unit = { _, _ -> }
 ) {
     val extras = LocalCadenceColors.current
     val context = LocalContext.current
@@ -454,6 +467,9 @@ fun PlaylistDetailScreen(
     var showAddMusicSheet by rememberSaveable { mutableStateOf(false) }
     var showFilterBar by rememberSaveable(state.summary.id) { mutableStateOf(false) }
     var filterQuery by rememberSaveable(state.summary.id) { mutableStateOf("") }
+    var isSelectionMode by rememberSaveable(state.summary.id) { mutableStateOf(false) }
+    var selectedTrackIds by remember(state.summary.id) { mutableStateOf(emptySet<String>()) }
+    var showBulkAddSheet by rememberSaveable(state.summary.id) { mutableStateOf(false) }
 
     val activeSort = remember(state.summary.sortOrder) {
         runCatching { PlaylistTrackSort.valueOf(state.summary.sortOrder) }.getOrDefault(PlaylistTrackSort.CUSTOM)
@@ -553,7 +569,66 @@ fun PlaylistDetailScreen(
         }
     }
 
+    val selectableTracks = if (isFiltering) filteredTracks else displayTracks
+    val selectableIds = remember(selectableTracks) { selectableTracks.map { it.id }.toSet() }
+    val allSelectableSelected = remember(selectedTrackIds, selectableIds) {
+        PlaylistBulkOrganize.areAllSelected(selectedTrackIds, selectableIds)
+    }
+    val orderedSelectedTracks = remember(displayTracks, selectedTrackIds) {
+        displayTracks.filter { it.id in selectedTrackIds }
+    }
+
+    LaunchedEffect(existingIds) {
+        val pruned = PlaylistBulkOrganize.pruneSelection(selectedTrackIds, existingIds)
+        if (pruned.size != selectedTrackIds.size) {
+            selectedTrackIds = pruned
+        }
+        if (existingIds.isEmpty() && isSelectionMode) {
+            isSelectionMode = false
+            showBulkAddSheet = false
+        }
+    }
+
     BackHandler(onBack = onBack)
+    BackHandler(enabled = isSelectionMode) {
+        isSelectionMode = false
+        selectedTrackIds = emptySet()
+        showBulkAddSheet = false
+    }
+
+    if (showBulkAddSheet && isSelectionMode && orderedSelectedTracks.isNotEmpty()) {
+        val sourceLocalId = if (isLocal) state.summary.localPlaylistId else null
+        BulkAddToPlaylistSheet(
+            selectedCount = orderedSelectedTracks.size,
+            playlists = localPlaylists,
+            playlistTrackCounts = playlistTrackCounts,
+            playlistPreviews = playlistPreviews,
+            currentLocalPlaylistId = sourceLocalId,
+            isSourceLocal = isLocal,
+            onDismiss = { showBulkAddSheet = false },
+            onConfirmAddOrMove = { targetIds, moveFromCurrent ->
+                showBulkAddSheet = false
+                isSelectionMode = false
+                selectedTrackIds = emptySet()
+                onBulkAddOrMoveTracks(
+                    orderedSelectedTracks,
+                    targetIds,
+                    if (moveFromCurrent) sourceLocalId else null
+                )
+            },
+            onCreateAndAddOrMove = { name, moveFromCurrent ->
+                showBulkAddSheet = false
+                isSelectionMode = false
+                selectedTrackIds = emptySet()
+                onBulkCreatePlaylistAndAddOrMove(
+                    name,
+                    "",
+                    orderedSelectedTracks,
+                    if (moveFromCurrent) sourceLocalId else null
+                )
+            }
+        )
+    }
 
     if (showRenameDialog && isLocal) {
         RenamePlaylistDialog(
@@ -761,6 +836,7 @@ fun PlaylistDetailScreen(
         }
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     PullToRefreshBox(
         isRefreshing = isRefreshing,
         onRefresh = onRefresh,
@@ -788,7 +864,7 @@ fun PlaylistDetailScreen(
             .pointerInput(Unit) {
                 detectTapGestures {}
             },
-        contentPadding = PaddingValues(bottom = 140.dp + navBarBottom)
+        contentPadding = PaddingValues(bottom = (if (isSelectionMode) 180.dp else 140.dp) + navBarBottom)
     ) {
         // Apple Music-style Transition Wall Art Header
         item(contentType = "playlist_header") {
@@ -1201,7 +1277,33 @@ fun PlaylistDetailScreen(
                                 modifier = Modifier.testTag("playlist_filter_toggle_chip")
                             )
                         }
-                        if (isLocal && duplicateTracks.isNotEmpty()) {
+                        if (displayTracks.isNotEmpty() && !isSelectionMode) {
+                            item(key = "organize_toggle") {
+                                FilterChip(
+                                    selected = false,
+                                    onClick = {
+                                        isSelectionMode = true
+                                        selectedTrackIds = emptySet()
+                                    },
+                                    label = { Text("Organize", fontWeight = FontWeight.Medium) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Checklist,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        containerColor = extras.elevatedSurface,
+                                        labelColor = MaterialTheme.colorScheme.onSurface,
+                                        iconColor = extras.secondaryText
+                                    ),
+                                    border = null,
+                                    modifier = Modifier.testTag("playlist_organize_chip")
+                                )
+                            }
+                        }
+                        if (isLocal && duplicateTracks.isNotEmpty() && !isSelectionMode) {
                             item(key = "remove_duplicates") {
                                 FilterChip(
                                     selected = true,
@@ -1311,24 +1413,41 @@ fun PlaylistDetailScreen(
                     }
                 } else ""
                 Column {
+                    val isTrackSelected = track.id in selectedTrackIds
                     TrackRowItem(
                         track = track,
                         isCurrent = track.id == currentTrackId,
                         isFavorite = track.id in favoriteIds,
-                        onClick = { onPlayTracks(filteredTracks, idx, "$scopePrefix:${state.summary.id}") },
+                        onClick = {
+                            if (isSelectionMode) {
+                                selectedTrackIds = PlaylistBulkOrganize.toggleSelection(selectedTrackIds, track.id)
+                            } else {
+                                onPlayTracks(filteredTracks, idx, "$scopePrefix:${state.summary.id}")
+                            }
+                        },
+                        onLongClick = {
+                            if (!isSelectionMode) {
+                                isSelectionMode = true
+                                selectedTrackIds = setOf(track.id)
+                            } else {
+                                selectedTrackIds = PlaylistBulkOrganize.toggleSelection(selectedTrackIds, track.id)
+                            }
+                        },
+                        isSelectionMode = isSelectionMode,
+                        isSelected = isTrackSelected,
                         onPlayNext = { onPlayNext(track) },
                         onAddToQueue = { onAddToQueue(track) },
                         onToggleFavorite = { onToggleFavorite(track) },
                         onAddToPlaylist = { onAddToPlaylist(track) },
                         onDislike = { onDislike(track) },
                         onOpenArtist = { onOpenArtist(track) },
-                        onMoveUp = if (isLocal && !isFiltering && idx > 0) {
+                        onMoveUp = if (!isSelectionMode && isLocal && !isFiltering && idx > 0) {
                             { onMoveTrack(state.summary.localPlaylistId, idx, idx - 1) }
                         } else null,
-                        onMoveDown = if (isLocal && !isFiltering && idx < filteredTracks.lastIndex) {
+                        onMoveDown = if (!isSelectionMode && isLocal && !isFiltering && idx < filteredTracks.lastIndex) {
                             { onMoveTrack(state.summary.localPlaylistId, idx, idx + 1) }
                         } else null,
-                        onRemoveFromPlaylist = if (isLocal) {
+                        onRemoveFromPlaylist = if (!isSelectionMode && isLocal) {
                             { onRemoveTrack(state.summary.localPlaylistId, track.id) }
                         } else null,
                         downloadState = dlEntity,
@@ -1447,6 +1566,105 @@ fun PlaylistDetailScreen(
                 }
             }
         }
+    }
+    }
+
+    // Sticky Selection Top Bar
+    androidx.compose.animation.AnimatedVisibility(
+        visible = isSelectionMode,
+        modifier = Modifier.align(Alignment.TopCenter),
+        enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.slideInVertically { -it },
+        exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.slideOutVertically { -it }
+    ) {
+        Surface(
+            color = extras.elevatedSurface.copy(alpha = 0.98f),
+            tonalElevation = 6.dp,
+            shadowElevation = 6.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .pointerInput(Unit) {
+                    detectTapGestures {}
+                }
+                .testTag("playlist_selection_top_bar")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    IconButton(
+                        onClick = {
+                            isSelectionMode = false
+                            selectedTrackIds = emptySet()
+                            showBulkAddSheet = false
+                        },
+                        modifier = Modifier.testTag("playlist_selection_close_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Exit organize mode",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    Text(
+                        text = if (selectedTrackIds.isEmpty()) "Select songs" else "${selectedTrackIds.size} selected",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                TextButton(
+                    onClick = {
+                        selectedTrackIds = PlaylistBulkOrganize.toggleSelectAll(selectedTrackIds, selectableIds)
+                    },
+                    enabled = selectableIds.isNotEmpty(),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("playlist_selection_select_all_button")
+                ) {
+                    Text(
+                        text = if (allSelectableSelected) "Deselect All" else "Select All",
+                        color = if (selectableIds.isNotEmpty()) extras.accentText else extras.secondaryText,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+    }
+
+    // Floating Bulk Action Bar
+    androidx.compose.animation.AnimatedVisibility(
+        visible = isSelectionMode,
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .padding(horizontal = 16.dp)
+            .padding(bottom = bottomOverlayPadding),
+        enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.slideInVertically { it },
+        exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.slideOutVertically { it }
+    ) {
+        BulkOrganizeActionBar(
+            selectedCount = selectedTrackIds.size,
+            showRemoveAction = isLocal,
+            onAddToPlaylistClick = {
+                if (selectedTrackIds.isNotEmpty()) showBulkAddSheet = true
+            },
+            onRemoveClick = {
+                if (isLocal && selectedTrackIds.isNotEmpty()) {
+                    val toRemove = selectedTrackIds
+                    isSelectionMode = false
+                    selectedTrackIds = emptySet()
+                    showBulkAddSheet = false
+                    onBulkRemoveTracks(state.summary.localPlaylistId, toRemove)
+                }
+            }
+        )
     }
     }
 }

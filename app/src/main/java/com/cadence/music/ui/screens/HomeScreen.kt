@@ -49,9 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -77,7 +75,6 @@ import com.cadence.music.ui.theme.CollapsingStickyHeader
 import com.cadence.music.ui.theme.LocalCadenceColors
 import com.cadence.music.ui.theme.MotionTokens
 import com.cadence.music.ui.theme.pressScale
-import com.cadence.music.ui.theme.rememberIsAppResumed
 import com.cadence.music.ui.theme.rememberIsReducedMotion
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -114,9 +111,7 @@ fun HomeScreen(
     onPlaySingleTrack: (Track, String) -> Unit = { t, src -> onPlayTracks(listOf(t), 0, src) },
     listState: LazyListState = rememberLazyListState(),
     reselectTick: Int = 0,
-    onConsumeReselectTick: (Int) -> Boolean = { true },
-    activeMoodChipId: String? = null,
-    onQuickChipClick: (com.cadence.music.data.model.HomeQuickChip) -> Unit = {}
+    onConsumeReselectTick: (Int) -> Boolean = { true }
 ) {
     val extras = LocalCadenceColors.current
     val isReducedMotion = rememberIsReducedMotion()
@@ -145,71 +140,6 @@ fun HomeScreen(
     val listenAgain = remember(feed.listenAgain) { feed.listenAgain.distinctBy { it.id } }
     val forgottenFavorites = remember(feed.forgottenFavorites) { feed.forgottenFavorites.distinctBy { it.id } }
     val stationsPreview = remember(feed.stations) { feed.stations.take(6) }
-    val isAppResumed = rememberIsAppResumed()
-    var currentBucket by remember {
-        mutableStateOf(
-            com.cadence.music.data.model.TimeOfDayBucket.fromHour(
-                java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
-            )
-        )
-    }
-    LaunchedEffect(isAppResumed) {
-        if (isAppResumed) {
-            currentBucket = com.cadence.music.data.model.TimeOfDayBucket.fromHour(
-                java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
-            )
-        }
-    }
-    val quickChips = remember(currentTrackId, currentBucket) {
-        buildList {
-            if (!currentTrackId.isNullOrBlank()) {
-                add(
-                    com.cadence.music.data.model.HomeQuickChip(
-                        id = "continue",
-                        label = "Continue Listening",
-                        kind = com.cadence.music.data.model.HomeQuickChipKind.CONTINUE_LISTENING
-                    )
-                )
-            }
-            val todLabel = when (currentBucket) {
-                com.cadence.music.data.model.TimeOfDayBucket.MORNING -> "Morning Mix"
-                com.cadence.music.data.model.TimeOfDayBucket.AFTERNOON -> "Afternoon Mix"
-                com.cadence.music.data.model.TimeOfDayBucket.EVENING -> "Evening Mix"
-                com.cadence.music.data.model.TimeOfDayBucket.LATE_NIGHT -> "Late Night Mix"
-            }
-            add(
-                com.cadence.music.data.model.HomeQuickChip(
-                    id = "tod_${currentBucket.name.lowercase()}",
-                    label = todLabel,
-                    kind = com.cadence.music.data.model.HomeQuickChipKind.TIME_OF_DAY_MIX
-                )
-            )
-            add(
-                com.cadence.music.data.model.HomeQuickChip(
-                    id = "focus",
-                    label = "Focus",
-                    query = "deep focus instrumental study music",
-                    kind = com.cadence.music.data.model.HomeQuickChipKind.MOOD
-                )
-            )
-            add(
-                com.cadence.music.data.model.HomeQuickChip(
-                    id = "workout",
-                    label = "Workout",
-                    query = "high energy workout pump music",
-                    kind = com.cadence.music.data.model.HomeQuickChipKind.MOOD
-                )
-            )
-            add(
-                com.cadence.music.data.model.HomeQuickChip(
-                    id = "chill",
-                    label = "Chill",
-                    query = "chill acoustic indie vibes",
-                    kind = com.cadence.music.data.model.HomeQuickChipKind.MOOD
-                )
-            )
-        }
-    }
 
     PullToRefreshBox(
         isRefreshing = isRefreshing,
@@ -306,57 +236,6 @@ fun HomeScreen(
                                 contentDescription = "Open settings",
                                 tint = extras.accent,
                                 modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        item(contentType = "home_quick_chips") {
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 20.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                items(quickChips, key = { it.id }) { chip ->
-                    val isSelected = chip.id == activeMoodChipId
-                    val isContinue = chip.kind == com.cadence.music.data.model.HomeQuickChipKind.CONTINUE_LISTENING
-                    val bgColor = when {
-                        isSelected || isContinue -> extras.accent.copy(alpha = 0.16f)
-                        else -> extras.elevatedSurface
-                    }
-                    val contentColor = when {
-                        isSelected || isContinue -> extras.accentText
-                        else -> MaterialTheme.colorScheme.onSurface
-                    }
-                    Surface(
-                        onClick = { onQuickChipClick(chip) },
-                        shape = RoundedCornerShape(999.dp),
-                        color = bgColor,
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("home_chip_${chip.id}")
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.padding(horizontal = 16.dp)
-                        ) {
-                            if (isContinue) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PlayArrow,
-                                    contentDescription = null,
-                                    tint = contentColor,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                            Text(
-                                text = chip.label,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = if (isSelected || isContinue) FontWeight.SemiBold else FontWeight.Medium,
-                                color = contentColor,
-                                maxLines = 1
                             )
                         }
                     }

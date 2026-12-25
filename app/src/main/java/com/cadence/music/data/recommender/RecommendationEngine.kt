@@ -630,45 +630,4 @@ internal fun shouldAwardRepeatBoost(
     wasCurrentEarlySkip: Boolean
 ): Boolean = priorNonSkipPlays >= 1 && !wasCurrentEarlySkip
 
-internal fun groupHistoryByLocalHourBucket(
-    history: List<PlayHistoryEntity>,
-    timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
-): Map<TimeOfDayBucket, List<PlayHistoryEntity>> {
-    val cal = Calendar.getInstance(timeZone)
-    return history.groupBy { entry ->
-        cal.timeInMillis = entry.timestamp
-        TimeOfDayBucket.fromHour(cal.get(Calendar.HOUR_OF_DAY))
-    }
-}
-
-internal fun rankTimeOfDayMix(
-    history: List<PlayHistoryEntity>,
-    bucket: TimeOfDayBucket,
-    limit: Int = 20,
-    timeZone: java.util.TimeZone = java.util.TimeZone.getDefault(),
-    excludedIds: Set<String> = emptySet()
-): List<Track> {
-    val inBucket = groupHistoryByLocalHourBucket(history, timeZone)[bucket].orEmpty()
-    if (inBucket.isEmpty()) return emptyList()
-    return inBucket
-        .filter { it.trackId.isNotBlank() && it.trackId !in excludedIds }
-        .sortedWith(
-            compareByDescending<PlayHistoryEntity> { if (it.wasSkippedEarly) 0 else 1 }
-                .thenByDescending { it.completionRatio }
-                .thenByDescending { it.timestamp }
-        )
-        .distinctBy { it.trackId }
-        .take(limit)
-        .map { entry ->
-            Track(
-                id = entry.trackId,
-                title = entry.title,
-                artist = entry.artist,
-                artworkUrl = entry.artworkUrl,
-                durationMs = entry.durationMs,
-                streamPageUrl = entry.streamPageUrl
-            )
-        }
-}
-
 

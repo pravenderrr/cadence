@@ -33,7 +33,10 @@ For deep subsystem internals, entity schemas, DataStore keys, ASCII data-flow di
 - **Duplicate-Intent Handling** — `onNewIntent` passes `allowDuplicate = true` (vs `false` on `onCreate`), and `dismissSharedLinkSheet()` resets `lastHandledIntentSignature` so re-opening the same link after dismissing works reliably.
 
 ### Discovery, Search, Library & Playlist Tools
-- **Time-of-Day "Continue & Mood" Chips on Home** — Contextual chips (`Continue Listening` when a current track exists, plus `Morning Mix`, `Afternoon Mix`, `Evening Mix`, or `Late Night Mix` driven by `TimeOfDayBucket`). Ranks local listening history while excluding disliked tracks (`excludedIds`), and refreshes the active bucket automatically when the app resumes via `rememberIsAppResumed()`.
+- **Playlist Organize Mode (Multi-Select)** — Enter via the **Organize** chip or by long-pressing any track row (with haptic feedback) inside any playlist, album, or offline collection. Includes a dedicated top **Selection Bar** with Close, live count, and filter-aware **Select All / Deselect All** (keeping the inline search filter usable), circular accent checkmark indicators with `onPrimary` contrast and `10%` row tint, `BackHandler` exit priority, and a floating bottom **Bulk Action Bar** above MiniPlayer/nav insets with non-semantic tap blocking:
+  - **Add / Move to Playlist (`BulkAddToPlaylistSheet`)** — Multi-select picker with single first-song covers, track counts, inline **+ New Playlist** creation, disabled `"Current"` badge on the source local playlist, and a **"Move (remove from current playlist)"** toggle (local playlists only).
+  - **Bulk Remove + Undo** — Local playlists support immediate bulk removal (including all songs) with root `SnackbarHost` **Undo**; remote playlists, albums, and offline collections hide **Remove** and allow cherry-picking into local playlists.
+  - **Atomic Chunked Transactions (`PlaylistBulkOrganize`)** — Runs on `Dispatchers.IO` inside `database.withTransaction`, deduplicates against existing tracks with sequential `position` values, chunks deletes in batches of `500` IDs to stay under SQLite's bind-parameter limit, and restores snapshotted rows safely on Undo.
 - **In-Playlist Search Filter & One-Tap Remove Duplicates (`PlaylistCleaner`)** — Local playlists include an inline search filter and a one-tap duplicate cleaner that detects both exact track-ID duplicates and normalized title/artist re-uploads (stripping ` - Topic` and noisy tags like `(Official Audio)` or `(Remastered 2021)`). `computeKeptTrackIds` + `computeSafeDuplicateIdsToRemove` ensure the first occurrence is never deleted even on exact-ID matches, and deletions show a root `SnackbarHost` Undo action backed by a safe existence-checked `withTransaction` restore.
 - **Home, New, Radio & Search** — Single-line headers with strict Home video filtering (`TrackContentFilter`), root-hoisted `LazyListState` tabs for preserved scroll, root-only tab reselect scroll-to-top, Search continuation pagination, conditional **Videos** chip in Music & Videos mode, and a floating frosted-glass **Scroll to Top (↑)** button.
 - **Library & Grid ↔ List Toggle** — Liked Songs, atomic deduplicated History (`upsertLatestHistory`), Saved Artists & Albums, Custom Local Playlists (pin, rename, wall theme, sort & reorder), **Downloads** (with live speed, MB progress, and ETA), and **Settings**. Remote non-album playlists show a clear full-width **Save Copy to Library** action instead of **Save Album**.
@@ -113,7 +116,7 @@ keytool -genkeypair -keystore debug.keystore -storepass android -alias androidde
 
 **macOS / Linux (Bash):**
 ```bash
-# Run all JVM & Robolectric unit tests (55 tests across 16 suites)
+# Run all JVM & Robolectric unit tests (56 tests across 16 suites)
 ./gradlew :app:testDebugUnitTest
 
 # Build debug APK -> app/build/outputs/apk/debug/app-debug.apk
@@ -128,7 +131,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 **Windows (PowerShell):**
 ```powershell
-# Run all JVM & Robolectric unit tests (55 tests across 16 suites)
+# Run all JVM & Robolectric unit tests (56 tests across 16 suites)
 .\gradlew.bat :app:testDebugUnitTest
 
 # Build debug APK -> app\build\outputs\apk\debug\app-debug.apk
@@ -184,10 +187,10 @@ app/src/main/java/
     │   ├── theme/                           # CadenceTheme (WCAG AA contrast clamping), MotionTokens
     │   ├── viewmodel/MainViewModel.kt       # App-wide UI state, Room transactions, deep-link & playlist handlers
     │   ├── components/                      # NowPlayingSheet, LyricsOverlay, QueueOverlay, PlaybackScrubber,
-    │   │                                    #   MiniPlayer, QueueDragReorderState, CadenceComponents
+    │   │                                    #   MiniPlayer, QueueDragReorderState, BulkPlaylistSheet, CadenceComponents
     │   └── screens/                         # HomeScreen, NewScreen, RadioScreen, LibraryScreen, SearchScreen,
     │                                        #   DetailAndSettingsSheets
-    └── util/                                # YouTubeLinkParser, PlaylistCleaner, Mp4MetadataWriter, LocalAudioStorage,
-                                             #   ArtworkUrlResolver, ArtworkUrlHelper, AudioFormatHelper,
+    └── util/                                # YouTubeLinkParser, PlaylistCleaner, PlaylistBulkOrganize, Mp4MetadataWriter,
+                                             #   LocalAudioStorage, ArtworkUrlResolver, ArtworkUrlHelper, AudioFormatHelper,
                                              #   MusicContentFilter, TrackContentFilter, PaletteCache, NetworkMonitor
 ```

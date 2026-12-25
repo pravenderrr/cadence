@@ -15,8 +15,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,6 +41,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -557,6 +561,7 @@ fun SectionHeader(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TrackRowItem(
     track: Track,
@@ -580,7 +585,10 @@ fun TrackRowItem(
     onCancelDownload: (() -> Unit)? = null,
     onRetryDownload: (() -> Unit)? = null,
     onDeleteDownload: (() -> Unit)? = null,
-    isPlaying: Boolean = true
+    isPlaying: Boolean = true,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onLongClick: (() -> Unit)? = null
 ) {
     val extras = LocalCadenceColors.current
     val haptics = LocalHapticFeedback.current
@@ -604,22 +612,66 @@ fun TrackRowItem(
         label = "track_fav_tint"
     )
 
+    val rowBgColor = if (isSelectionMode && isSelected) extras.accent.copy(alpha = 0.10f) else Color.Transparent
+
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(rowBgColor)
                 .pressScale(rowInteraction, pressedScale = 0.985f)
-                .clickable(
-                    interactionSource = rowInteraction,
-                    indication = androidx.compose.material3.ripple()
-                ) {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onClick()
-                }
-                .padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                .then(
+                    if (onLongClick != null) {
+                        Modifier.combinedClickable(
+                            interactionSource = rowInteraction,
+                            indication = androidx.compose.material3.ripple(),
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onClick()
+                            },
+                            onLongClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onLongClick()
+                            }
+                        )
+                    } else {
+                        Modifier.clickable(
+                            interactionSource = rowInteraction,
+                            indication = androidx.compose.material3.ripple()
+                        ) {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onClick()
+                        }
+                    }
+                )
+                .padding(start = 16.dp, end = if (isSelectionMode) 16.dp else 4.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (leadingIndex != null) {
+            if (isSelectionMode) {
+                Box(
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .then(
+                            if (isSelected) {
+                                Modifier.background(extras.accent)
+                            } else {
+                                Modifier.border(1.5.dp, extras.secondaryText.copy(alpha = 0.7f), CircleShape)
+                            }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isSelected) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = "Selected",
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+            } else if (leadingIndex != null) {
                 Text(
                     text = leadingIndex.toString(),
                     style = MaterialTheme.typography.titleMedium,
@@ -720,6 +772,7 @@ fun TrackRowItem(
                     )
                 }
             }
+            if (!isSelectionMode) {
             IconButton(
                 onClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -925,10 +978,11 @@ fun TrackRowItem(
                     }
                 }
             }
+            }
         }
         if (showDivider) {
             HorizontalDivider(
-                modifier = Modifier.padding(start = if (leadingIndex != null) 102.dp else 74.dp, end = 16.dp),
+                modifier = Modifier.padding(start = if (isSelectionMode) 110.dp else if (leadingIndex != null) 102.dp else 74.dp, end = 16.dp),
                 thickness = 0.5.dp,
                 color = extras.hairline
             )
