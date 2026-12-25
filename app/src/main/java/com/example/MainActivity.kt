@@ -729,40 +729,43 @@ private fun CadenceRoot(viewModel: MainViewModel) {
                 animationSpec = if (isReducedMotion) androidx.compose.animation.core.snap() else MotionTokens.SettleSpringIntOffset
             ) + fadeOut(MotionTokens.exitTweenFloat(isReducedMotion, MotionTokens.ContentExitDurationMs))
         ) {
-            val nowPlayingDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
-            NowPlayingSheet(
-                playback = playback,
-                isFavorite = playback.currentTrack?.id in favoriteIds,
-                recentHistory = recentHistory,
-                onDismiss = viewModel::closeNowPlaying,
-                onPlayPause = viewModel.playerController::togglePlayPause,
-                onNext = viewModel.playerController::skipToNext,
-                onPrevious = viewModel.playerController::skipToPrevious,
-                onSeek = viewModel.playerController::seekTo,
-                onToggleFavorite = viewModel::toggleFavorite,
-                onDislike = viewModel::dislikeTrack,
-                onAddToPlaylist = viewModel::requestAddToPlaylist,
-                onOpenArtist = { t -> viewModel.openArtist(t.artist, t.uploaderUrl) },
-                onRetryStream = viewModel.playerController::retryCurrentTrack,
-                onVolumeChange = viewModel.playerController::setVolumeFraction,
-                onOpenOutputPicker = { viewModel.openAudioOutputPicker(context) },
-                onToggleShuffle = viewModel.playerController::toggleShuffle,
-                onCycleRepeat = viewModel.playerController::cycleRepeatMode,
-                onToggleAutoplay = viewModel.playerController::toggleAutoplay,
-                onJumpToQueueIndex = viewModel.playerController::jumpToQueueIndex,
-                onMoveQueueItem = viewModel.playerController::moveQueueItem,
-                onRemoveQueueItem = viewModel.playerController::removeFromQueue,
-                onPlayHistoryTrack = { t -> viewModel.playerController.playSingleTrack(t, "history") },
-                showQualityBadge = prefs.showQualityBadge,
-                downloadState = playback.currentTrack?.id?.let { nowPlayingDownloadMap[it] },
-                onDownloadTrack = { t -> viewModel.downloadTrack(t) },
-                onDeleteDownload = viewModel::deleteDownload,
-                onSetSleepTimerMinutes = viewModel::setSleepTimerMinutes,
-                onSetSleepTimerEndOfTrack = viewModel::setSleepTimerEndOfTrack,
-                onCancelSleepTimer = viewModel::cancelSleepTimer,
-                progressFlow = viewModel.playbackProgress,
-                onVisibilityChange = viewModel.playerController::setNowPlayingVisible
-            )
+            Box(modifier = Modifier.fillMaxSize()) {
+                val nowPlayingDownloadMap by viewModel.downloadMap.collectAsStateWithLifecycle()
+                NowPlayingSheet(
+                    playback = playback,
+                    isFavorite = playback.currentTrack?.id in favoriteIds,
+                    recentHistory = recentHistory,
+                    onDismiss = viewModel::closeNowPlaying,
+                    onPlayPause = viewModel.playerController::togglePlayPause,
+                    onNext = viewModel.playerController::skipToNext,
+                    onPrevious = viewModel.playerController::skipToPrevious,
+                    onSeek = viewModel.playerController::seekTo,
+                    onToggleFavorite = viewModel::toggleFavorite,
+                    onDislike = viewModel::dislikeTrack,
+                    onAddToPlaylist = viewModel::requestAddToPlaylist,
+                    onOpenArtist = { t -> viewModel.openArtist(t.artist, t.uploaderUrl) },
+                    onRetryStream = viewModel.playerController::retryCurrentTrack,
+                    onVolumeChange = viewModel.playerController::setVolumeFraction,
+                    onOpenOutputPicker = { viewModel.openAudioOutputPicker(context) },
+                    onToggleShuffle = viewModel.playerController::toggleShuffle,
+                    onCycleRepeat = viewModel.playerController::cycleRepeatMode,
+                    onToggleAutoplay = viewModel.playerController::toggleAutoplay,
+                    onJumpToQueueIndex = viewModel.playerController::jumpToQueueIndex,
+                    onMoveQueueItem = viewModel.playerController::moveQueueItem,
+                    onRemoveQueueItem = viewModel.playerController::removeFromQueue,
+                    onPlayHistoryTrack = { t -> viewModel.playerController.playSingleTrack(t, "history") },
+                    showQualityBadge = prefs.showQualityBadge,
+                    downloadState = playback.currentTrack?.id?.let { nowPlayingDownloadMap[it] },
+                    onDownloadTrack = { t -> viewModel.downloadTrack(t) },
+                    onDeleteDownload = viewModel::deleteDownload,
+                    onSetSleepTimerMinutes = viewModel::setSleepTimerMinutes,
+                    onSetSleepTimerEndOfTrack = viewModel::setSleepTimerEndOfTrack,
+                    onCancelSleepTimer = viewModel::cancelSleepTimer,
+                    progressFlow = viewModel.playbackProgress,
+                    onVisibilityChange = viewModel.playerController::setNowPlayingVisible
+                )
+                this@AnimatedVisibility.ExitInputBlocker()
+            }
         }
 
         // Add to Playlist modal dialog with pre-checked checkboxes

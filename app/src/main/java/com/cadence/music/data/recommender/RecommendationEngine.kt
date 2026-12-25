@@ -1,8 +1,10 @@
 package com.cadence.music.data.recommender
 
+import androidx.room.withTransaction
 import com.cadence.music.config.AppConfig
 import com.cadence.music.data.local.ArtistAffinityEntity
 import com.cadence.music.data.local.CadenceDao
+import com.cadence.music.data.local.CadenceDatabase
 import com.cadence.music.data.local.CandidatePoolEntity
 import com.cadence.music.data.local.PlayHistoryEntity
 import com.cadence.music.data.local.TrackStatsEntity
@@ -31,7 +33,8 @@ import kotlin.math.max
  *       + (NoveltyDiscoveryBoost * 0.10)
  */
 class RecommendationEngine(
-    private val dao: CadenceDao
+    private val database: CadenceDatabase,
+    private val dao: CadenceDao = database.cadenceDao()
 ) {
     private val decayLambda: Double = ln(2.0) / AppConfig.HALF_LIFE_DAYS
 
@@ -55,131 +58,139 @@ class RecommendationEngine(
             completionRatio < AppConfig.FULL_LISTEN_RATIO
         val wasFullListen = completionRatio >= AppConfig.FULL_LISTEN_RATIO
 
-        val recentNonSkipPlays = dao.countCompletedPlaysSince(track.id, now - AppConfig.REPEAT_WINDOW_MS)
-        val isRepeat = shouldAwardRepeatBoost(recentNonSkipPlays, wasEarlySkip)
+        // TODO(Room v6): Track lastCompletedPlayAt column directly on track_stats to avoid scanning play_history.
+        database.withTransaction {
+            val recentNonSkipPlays = dao.countCompletedPlaysSince(track.id, now - AppConfig.REPEAT_WINDOW_MS)
+            val isRepeat = shouldAwardRepeatBoost(recentNonSkipPlays, wasEarlySkip)
 
-        dao.upsertLatestHistory(
-            PlayHistoryEntity(
+            dao.upsertLatestHistory(
+                PlayHistoryEntity(
+                    trackId = track.id,
+                    title = track.title,
+                    artist = track.artist,
+                    artworkUrl = track.artworkUrl,
+                    streamPageUrl = track.streamPageUrl,
+                    durationMs = track.durationMs,
+                    listenedMs = listenedMs,
+                    completionRatio = completionRatio,
+                    wasSkippedEarly = wasEarlySkip,
+                    timestamp = now,
+                    timeOfDayBucket = bucket,
+                    source = source
+                )
+            )
+
+            // Update TrackStats
+            val existingTrack = dao.getTrackStats(track.id)
+            val trackDelta = when {
+                wasEarlySkip -> AppConfig.SCORE_EARLY_SKIP_TRACK
+                isRepeat -> AppConfig.SCORE_REPEAT_BOOST + if (wasFullListen) AppConfig.SCORE_FULL_LISTEN_TRACK else 0.0
+                wasFullListen -> AppConfig.SCORE_FULL_LISTEN_TRACK
+                else -> completionRatio * 1.5
+            }
+            val updatedTrack = TrackStatsEntity(
                 trackId = track.id,
                 title = track.title,
                 artist = track.artist,
-                artworkUrl = track.artworkUrl,
-                streamPageUrl = track.streamPageUrl,
-                durationMs = track.durationMs,
-                listenedMs = listenedMs,
-                completionRatio = completionRatio,
-                wasSkippedEarly = wasEarlySkip,
-                timestamp = now,
-                timeOfDayBucket = bucket,
-                source = source
-            )
-        )
-
-        // Update TrackStats
-        val existingTrack = dao.getTrackStats(track.id)
-        val trackDelta = when {
-            wasEarlySkip -> AppConfig.SCORE_EARLY_SKIP_TRACK
-            isRepeat -> AppConfig.SCORE_REPEAT_BOOST + if (wasFullListen) AppConfig.SCORE_FULL_LISTEN_TRACK else 0.0
-            wasFullListen -> AppConfig.SCORE_FULL_LISTEN_TRACK
-            else -> completionRatio * 1.5
-        }
-        val updatedTrack = TrackStatsEntity(
-            trackId = track.id,
-            title = track.title,
-            artist = track.artist,
-            artworkUrl = track.artworkUrl.ifBlank { existingTrack?.artworkUrl.orEmpty() },
-            streamPageUrl = track.streamPageUrl.ifBlank { existingTrack?.streamPageUrl.orEmpty() },
-            durationMs = if (track.durationMs > 0) track.durationMs else (existingTrack?.durationMs ?: 0L),
-            playCount = (existingTrack?.playCount ?: 0) + 1,
-            fullPlayCount = (existingTrack?.fullPlayCount ?: 0) + if (wasFullListen) 1 else 0,
-            earlySkipCount = (existingTrack?.earlySkipCount ?: 0) + if (wasEarlySkip) 1 else 0,
-            repeatCount = (existingTrack?.repeatCount ?: 0) + if (isRepeat) 1 else 0,
-            baseScore = (existingTrack?.baseScore ?: 0.0) + trackDelta,
-            isFavorite = existingTrack?.isFavorite ?: track.isFavorite,
-            isDisliked = existingTrack?.isDisliked ?: false,
-            preferredBucket = if (wasFullListen) bucket else (existingTrack?.preferredBucket ?: bucket),
-            lastPlayedAt = now
-        )
-        dao.upsertTrackStats(updatedTrack)
-
-        // Update ArtistAffinity
-        val existingArtist = dao.getArtistAffinity(track.artist)
-        val artistDelta = when {
-            wasEarlySkip -> AppConfig.SCORE_EARLY_SKIP_ARTIST
-            wasFullListen -> AppConfig.SCORE_FULL_LISTEN_ARTIST
-            else -> 0.5 * completionRatio
-        }
-        dao.upsertArtistAffinity(
-            ArtistAffinityEntity(
-                artistName = track.artist,
-                affinityScore = (existingArtist?.affinityScore ?: 0.0) + artistDelta,
-                playCount = (existingArtist?.playCount ?: 0) + 1,
-                skipCount = (existingArtist?.skipCount ?: 0) + if (wasEarlySkip) 1 else 0,
-                likeCount = existingArtist?.likeCount ?: 0,
+                artworkUrl = track.artworkUrl.ifBlank { existingTrack?.artworkUrl.orEmpty() },
+                streamPageUrl = track.streamPageUrl.ifBlank { existingTrack?.streamPageUrl.orEmpty() },
+                durationMs = if (track.durationMs > 0) track.durationMs else (existingTrack?.durationMs ?: 0L),
+                playCount = (existingTrack?.playCount ?: 0) + 1,
+                fullPlayCount = (existingTrack?.fullPlayCount ?: 0) + if (wasFullListen) 1 else 0,
+                earlySkipCount = (existingTrack?.earlySkipCount ?: 0) + if (wasEarlySkip) 1 else 0,
+                repeatCount = (existingTrack?.repeatCount ?: 0) + if (isRepeat) 1 else 0,
+                baseScore = (existingTrack?.baseScore ?: 0.0) + trackDelta,
+                isFavorite = existingTrack?.isFavorite ?: track.isFavorite,
+                isDisliked = existingTrack?.isDisliked ?: false,
+                preferredBucket = if (wasFullListen) bucket else (existingTrack?.preferredBucket ?: bucket),
                 lastPlayedAt = now
             )
-        )
+            dao.upsertTrackStats(updatedTrack)
+
+            // Update ArtistAffinity
+            val existingArtist = dao.getArtistAffinity(track.artist)
+            val artistDelta = when {
+                wasEarlySkip -> AppConfig.SCORE_EARLY_SKIP_ARTIST
+                wasFullListen -> AppConfig.SCORE_FULL_LISTEN_ARTIST
+                else -> 0.5 * completionRatio
+            }
+            dao.upsertArtistAffinity(
+                ArtistAffinityEntity(
+                    artistName = track.artist,
+                    affinityScore = (existingArtist?.affinityScore ?: 0.0) + artistDelta,
+                    playCount = (existingArtist?.playCount ?: 0) + 1,
+                    skipCount = (existingArtist?.skipCount ?: 0) + if (wasEarlySkip) 1 else 0,
+                    likeCount = existingArtist?.likeCount ?: 0,
+                    lastPlayedAt = now
+                )
+            )
+        }
     }
 
     suspend fun toggleFavorite(track: Track): Boolean = withContext(Dispatchers.IO) {
-        val existing = dao.getTrackStats(track.id)
-        val newFav = !(existing?.isFavorite ?: track.isFavorite)
-        val boost = if (newFav) AppConfig.SCORE_FAVORITE_BOOST else -AppConfig.SCORE_FAVORITE_BOOST
-        dao.upsertTrackStats(
-            TrackStatsEntity(
-                trackId = track.id,
-                title = track.title,
-                artist = track.artist,
-                artworkUrl = track.artworkUrl.ifBlank { existing?.artworkUrl.orEmpty() },
-                streamPageUrl = track.streamPageUrl.ifBlank { existing?.streamPageUrl.orEmpty() },
-                durationMs = if (track.durationMs > 0) track.durationMs else (existing?.durationMs ?: 0L),
-                playCount = existing?.playCount ?: 0,
-                fullPlayCount = existing?.fullPlayCount ?: 0,
-                earlySkipCount = existing?.earlySkipCount ?: 0,
-                repeatCount = existing?.repeatCount ?: 0,
-                baseScore = (existing?.baseScore ?: 0.0) + boost,
-                isFavorite = newFav,
-                isDisliked = if (newFav) false else (existing?.isDisliked ?: false),
-                preferredBucket = existing?.preferredBucket ?: currentBucket().name,
-                lastPlayedAt = existing?.lastPlayedAt ?: System.currentTimeMillis()
+        database.withTransaction {
+            val existing = dao.getTrackStats(track.id)
+            val newFav = !(existing?.isFavorite ?: track.isFavorite)
+            val boost = if (newFav) AppConfig.SCORE_FAVORITE_BOOST else -AppConfig.SCORE_FAVORITE_BOOST
+            val now = System.currentTimeMillis()
+            dao.upsertTrackStats(
+                TrackStatsEntity(
+                    trackId = track.id,
+                    title = track.title,
+                    artist = track.artist,
+                    artworkUrl = track.artworkUrl.ifBlank { existing?.artworkUrl.orEmpty() },
+                    streamPageUrl = track.streamPageUrl.ifBlank { existing?.streamPageUrl.orEmpty() },
+                    durationMs = if (track.durationMs > 0) track.durationMs else (existing?.durationMs ?: 0L),
+                    playCount = existing?.playCount ?: 0,
+                    fullPlayCount = existing?.fullPlayCount ?: 0,
+                    earlySkipCount = existing?.earlySkipCount ?: 0,
+                    repeatCount = existing?.repeatCount ?: 0,
+                    baseScore = (existing?.baseScore ?: 0.0) + boost,
+                    isFavorite = newFav,
+                    isDisliked = if (newFav) false else (existing?.isDisliked ?: false),
+                    preferredBucket = existing?.preferredBucket ?: currentBucket().name,
+                    lastPlayedAt = existing?.lastPlayedAt ?: now
+                )
             )
-        )
 
-        val artist = dao.getArtistAffinity(track.artist)
-        dao.upsertArtistAffinity(
-            ArtistAffinityEntity(
-                artistName = track.artist,
-                affinityScore = (artist?.affinityScore ?: 0.0) + if (newFav) 3.0 else -3.0,
-                playCount = artist?.playCount ?: 0,
-                skipCount = artist?.skipCount ?: 0,
-                likeCount = ((artist?.likeCount ?: 0) + if (newFav) 1 else -1).coerceAtLeast(0),
-                lastPlayedAt = System.currentTimeMillis()
+            val artist = dao.getArtistAffinity(track.artist)
+            dao.upsertArtistAffinity(
+                ArtistAffinityEntity(
+                    artistName = track.artist,
+                    affinityScore = (artist?.affinityScore ?: 0.0) + if (newFav) 3.0 else -3.0,
+                    playCount = artist?.playCount ?: 0,
+                    skipCount = artist?.skipCount ?: 0,
+                    likeCount = ((artist?.likeCount ?: 0) + if (newFav) 1 else -1).coerceAtLeast(0),
+                    lastPlayedAt = now
+                )
             )
-        )
-        newFav
+            newFav
+        }
     }
 
     suspend fun dislikeTrack(track: Track) = withContext(Dispatchers.IO) {
-        val existing = dao.getTrackStats(track.id)
-        dao.upsertTrackStats(
-            TrackStatsEntity(
-                trackId = track.id,
-                title = track.title,
-                artist = track.artist,
-                artworkUrl = track.artworkUrl.ifBlank { existing?.artworkUrl.orEmpty() },
-                streamPageUrl = track.streamPageUrl.ifBlank { existing?.streamPageUrl.orEmpty() },
-                durationMs = if (track.durationMs > 0) track.durationMs else (existing?.durationMs ?: 0L),
-                playCount = existing?.playCount ?: 0,
-                fullPlayCount = existing?.fullPlayCount ?: 0,
-                earlySkipCount = (existing?.earlySkipCount ?: 0) + 1,
-                repeatCount = existing?.repeatCount ?: 0,
-                baseScore = (existing?.baseScore ?: 0.0) - 10.0,
-                isFavorite = false,
-                isDisliked = true,
-                preferredBucket = existing?.preferredBucket.orEmpty(),
-                lastPlayedAt = System.currentTimeMillis()
+        database.withTransaction {
+            val existing = dao.getTrackStats(track.id)
+            dao.upsertTrackStats(
+                TrackStatsEntity(
+                    trackId = track.id,
+                    title = track.title,
+                    artist = track.artist,
+                    artworkUrl = track.artworkUrl.ifBlank { existing?.artworkUrl.orEmpty() },
+                    streamPageUrl = track.streamPageUrl.ifBlank { existing?.streamPageUrl.orEmpty() },
+                    durationMs = if (track.durationMs > 0) track.durationMs else (existing?.durationMs ?: 0L),
+                    playCount = existing?.playCount ?: 0,
+                    fullPlayCount = existing?.fullPlayCount ?: 0,
+                    earlySkipCount = (existing?.earlySkipCount ?: 0) + 1,
+                    repeatCount = existing?.repeatCount ?: 0,
+                    baseScore = (existing?.baseScore ?: 0.0) - 10.0,
+                    isFavorite = false,
+                    isDisliked = true,
+                    preferredBucket = existing?.preferredBucket.orEmpty(),
+                    lastPlayedAt = System.currentTimeMillis()
+                )
             )
-        )
+        }
     }
 
     suspend fun ingestCandidates(seedTrack: Track, related: List<Track>) = withContext(Dispatchers.IO) {

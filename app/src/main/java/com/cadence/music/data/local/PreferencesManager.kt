@@ -2,9 +2,11 @@ package com.cadence.music.data.local
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -14,13 +16,15 @@ import com.cadence.music.data.model.CollectionViewMode
 import com.cadence.music.data.model.ContentSourceMode
 import com.cadence.music.data.model.Track
 import com.cadence.music.util.LocalAudioStorage
+import com.cadence.music.util.suspendRunCatching
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONObject
 
 private val Context.cadenceDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = AppConfig.PREFERENCES_NAME
+    name = AppConfig.PREFERENCES_NAME,
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
 )
 
 data class UserPreferences(
@@ -231,7 +235,7 @@ class PreferencesManager(private val context: Context) {
     }
 
     suspend fun setCooldownHours(hours: Int) {
-        context.cadenceDataStore.edit { it[Keys.COOLDOWN_HOURS] = hours }
+        context.cadenceDataStore.edit { it[Keys.COOLDOWN_HOURS] = hours.coerceIn(0, 24) }
     }
 
     suspend fun setDownloadLocation(treeUri: String, label: String) {
@@ -276,7 +280,7 @@ class PreferencesManager(private val context: Context) {
         generation: Int,
         serializedIds: String
     ) {
-        runCatching {
+        suspendRunCatching {
             context.cadenceDataStore.edit { prefs ->
                 if (tabKey == "home") {
                     prefs[Keys.HOME_REFRESH_GEN] = generation
@@ -289,7 +293,7 @@ class PreferencesManager(private val context: Context) {
         }
     }
 
-    suspend fun readTabRefreshState(tabKey: String): Pair<Int, List<String>> = runCatching {
+    suspend fun readTabRefreshState(tabKey: String): Pair<Int, List<String>> = suspendRunCatching {
         val prefs = context.cadenceDataStore.data.first()
         val gen = if (tabKey == "home") prefs[Keys.HOME_REFRESH_GEN] ?: 0 else prefs[Keys.NEW_REFRESH_GEN] ?: 0
         val raw = if (tabKey == "home") prefs[Keys.HOME_RECENT_SHOWN_IDS] else prefs[Keys.NEW_RECENT_SHOWN_IDS]
@@ -297,7 +301,7 @@ class PreferencesManager(private val context: Context) {
     }.getOrDefault(0 to emptyList())
 
     suspend fun clearTabRefreshStates() {
-        runCatching {
+        suspendRunCatching {
             context.cadenceDataStore.edit { prefs ->
                 prefs.remove(Keys.HOME_REFRESH_GEN)
                 prefs.remove(Keys.HOME_RECENT_SHOWN_IDS)

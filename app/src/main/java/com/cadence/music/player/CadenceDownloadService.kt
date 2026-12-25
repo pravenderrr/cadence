@@ -1,5 +1,6 @@
 package com.cadence.music.player
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -26,8 +27,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Android 14/15+ compliant `dataSync` foreground service displaying live aggregate
@@ -56,17 +55,31 @@ class CadenceDownloadService : Service() {
                 isIndeterminate = true
             )
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                AppConfig.DOWNLOAD_NOTIFICATION_ID,
-                initial,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(AppConfig.DOWNLOAD_NOTIFICATION_ID, initial)
-        }
-
         val downloadManager = (application as CadenceApp).container.downloadManager
+        val started = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    AppConfig.DOWNLOAD_NOTIFICATION_ID,
+                    initial,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(AppConfig.DOWNLOAD_NOTIFICATION_ID, initial)
+            }
+            true
+        } catch (e: Exception) {
+            val isFgsStartBlocked = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                e is ForegroundServiceStartNotAllowedException
+            if (isFgsStartBlocked || e is SecurityException || e is IllegalStateException) {
+                downloadManager.pauseAllActiveDownloadsAsync()
+                releaseLocksIfHeld()
+                stopSelf()
+                false
+            } else {
+                throw e
+            }
+        }
+        if (!started) return
         serviceScope.launch {
             downloadManager.notificationState.collectLatest { snapshot ->
                 if (snapshot.activeCount <= 0) {
@@ -105,14 +118,7 @@ class CadenceDownloadService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val downloadManager = (application as CadenceApp).container.downloadManager
-        runCatching {
-            runBlocking {
-                withTimeoutOrNull(400L) {
-                    downloadManager.pauseAllActiveDownloadsAndWait()
-                }
-            }
-        }
+        val downloadManager = (application as? CadenceApp)?.container?.downloadManager
         releaseLocksIfHeld()
         runCatching {
             notificationManager.cancel(AppConfig.DOWNLOAD_NOTIFICATION_ID)
@@ -122,6 +128,7 @@ class CadenceDownloadService : Service() {
         }
         serviceScope.cancel()
         stopSelf()
+        downloadManager?.pauseAllActiveDownloadsAsync()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

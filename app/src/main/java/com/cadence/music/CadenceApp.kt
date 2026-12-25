@@ -48,7 +48,7 @@ class AppContainer(context: Context) {
     }
 
     val recommendationEngine: RecommendationEngine by lazy {
-        RecommendationEngine(dao)
+        RecommendationEngine(database, dao)
     }
 
     val streamCacheProvider: StreamCacheProvider by lazy {

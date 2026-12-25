@@ -299,13 +299,23 @@ class MainViewModel(
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
     private var searchJob: Job? = null
+    private var searchRefreshJob: Job? = null
     private var loadMoreSearchJob: Job? = null
     private var addMusicSearchJob: Job? = null
     private var playlistSuggestionsJob: Job? = null
+    private var openPlaylistJob: Job? = null
+    private var refreshPlaylistJob: Job? = null
+    private var openArtistJob: Job? = null
+    private var refreshArtistJob: Job? = null
+    private var radioStationJob: Job? = null
     private var homeRefreshJob: Job? = null
     private var newRefreshJob: Job? = null
     private var activeHomeRefreshRequestId: Long = 0L
     private var activeNewRefreshRequestId: Long = 0L
+    private var activeSearchRefreshRequestId: Long = 0L
+    private var activePlaylistRequestId: Long = 0L
+    private var activeArtistRequestId: Long = 0L
+    private var activeRadioRequestId: Long = 0L
     private val homeRefreshState = TabRefreshState()
     private val newRefreshState = TabRefreshState()
     private var rawHomeDiscovery: List<Track> = emptyList()
@@ -340,8 +350,20 @@ class MainViewModel(
                 }
         }
         viewModelScope.launch {
-            dao.deduplicateHistory()
-            downloadManager.validateDownloadsOnDisk()
+            try {
+                dao.deduplicateHistory()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (BuildConfig.DEBUG) Log.w("MainViewModel", "History dedup failed on startup", t)
+            }
+            try {
+                downloadManager.validateDownloadsOnDisk()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (BuildConfig.DEBUG) Log.w("MainViewModel", "Download validation failed on startup", t)
+            }
         }
         viewModelScope.launch {
             restoreStartupStateBeforeInitialLoad(
@@ -467,6 +489,8 @@ class MainViewModel(
         viewModelScope.launch {
             prefsManager.setStreamingQuality(preset)
             musicRepo.clearStreamCache()
+            container.queuePreloader.cancelAll()
+            playerController.refreshQueuePreload()
             showToast("Streaming quality: ${preset.label}")
         }
     }
@@ -672,50 +696,79 @@ class MainViewModel(
     }
 
     fun refreshRadio() {
-        viewModelScope.launch {
-            _isRefreshingRadio.value = true
-            delay(350L)
-            _isRefreshingRadio.value = false
-        }
+        _isRefreshingRadio.value = false
     }
 
     fun refreshLibrary() {
         viewModelScope.launch {
             _isRefreshingLibrary.value = true
-            downloadManager.validateDownloadsOnDisk()
-            delay(250L)
-            _isRefreshingLibrary.value = false
+            try {
+                downloadManager.validateDownloadsOnDisk()
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                _isRefreshingLibrary.value = false
+            }
         }
     }
 
     fun refreshSearch() {
         val q = _searchQuery.value.trim()
         if (q.isEmpty()) return
-        viewModelScope.launch {
+        searchRefreshJob?.cancel()
+        val requestId = ++activeSearchRefreshRequestId
+        searchRefreshJob = viewModelScope.launch {
             _isRefreshingSearch.value = true
-            musicRepo.searchAll(q).onSuccess {
-                _searchResults.value = it
-                _hasMoreSearch.value = musicRepo.hasMoreSearch(q, _searchFilter.value)
+            try {
+                musicRepo.searchAll(q).onSuccess {
+                    if (requestId == activeSearchRefreshRequestId && _searchQuery.value.trim() == q) {
+                        _searchResults.value = it
+                        _hasMoreSearch.value = musicRepo.hasMoreSearch(q, _searchFilter.value)
+                    }
+                }
+            } finally {
+                if (requestId == activeSearchRefreshRequestId) {
+                    _isRefreshingSearch.value = false
+                }
             }
-            _isRefreshingSearch.value = false
         }
     }
 
     fun refreshPlaylist() {
         val current = _playlistDetail.value ?: return
-        viewModelScope.launch {
+        refreshPlaylistJob?.cancel()
+        openPlaylistJob?.cancel()
+        val requestId = ++activePlaylistRequestId
+        refreshPlaylistJob = viewModelScope.launch {
             _isRefreshingPlaylist.value = true
-            openPlaylistInternal(current.summary, forceRefresh = true)
-            _isRefreshingPlaylist.value = false
+            try {
+                openPlaylistInternal(current.summary, forceRefresh = true, requestId = requestId)
+            } finally {
+                if (requestId == activePlaylistRequestId) {
+                    _isRefreshingPlaylist.value = false
+                }
+            }
         }
     }
 
     fun refreshArtist() {
         val current = _artistDetail.value ?: return
-        viewModelScope.launch {
+        refreshArtistJob?.cancel()
+        openArtistJob?.cancel()
+        val requestId = ++activeArtistRequestId
+        refreshArtistJob = viewModelScope.launch {
             _isRefreshingArtist.value = true
-            musicRepo.fetchArtistDetail(current.artist).onSuccess { _artistDetail.value = it }
-            _isRefreshingArtist.value = false
+            try {
+                musicRepo.fetchArtistDetail(current.artist).onSuccess {
+                    if (requestId == activeArtistRequestId) {
+                        _artistDetail.value = it
+                    }
+                }
+            } finally {
+                if (requestId == activeArtistRequestId) {
+                    _isRefreshingArtist.value = false
+                }
+            }
         }
     }
 
@@ -1260,12 +1313,16 @@ class MainViewModel(
     }
 
     fun playRadioStation(station: RadioStation) {
-        viewModelScope.launch {
+        radioStationJob?.cancel()
+        val requestId = ++activeRadioRequestId
+        radioStationJob = viewModelScope.launch {
             showToast("Tuning into ${station.title}...")
             musicRepo.searchSongs(station.seedQuery).onSuccess { tracks ->
+                if (requestId != activeRadioRequestId) return@onSuccess
                 val seed = tracks.firstOrNull()
                 if (seed != null) {
                     val liveMix = musicRepo.fetchRadioMix(seed).getOrNull()?.tracks.orEmpty()
+                    if (requestId != activeRadioRequestId) return@onSuccess
                     val queue = (listOf(seed) + liveMix.ifEmpty { tracks.drop(1) }).distinctBy { it.id }
                     playerController.playTracks(queue, 0, source = "radio:${station.id}")
                     openNowPlaying()
@@ -1273,7 +1330,9 @@ class MainViewModel(
                     showToast("No songs found for ${station.title}")
                 }
             }.onFailure {
-                showToast("Unable to start radio offline.")
+                if (requestId == activeRadioRequestId) {
+                    showToast("Unable to start radio offline.")
+                }
             }
         }
     }
@@ -1378,27 +1437,39 @@ class MainViewModel(
     }
 
     fun openArtist(artistName: String, channelUrl: String = "", avatarUrl: String = "") {
+        openArtistJob?.cancel()
+        refreshArtistJob?.cancel()
+        val requestId = ++activeArtistRequestId
         val seed = ArtistSummary(
             id = artistName.hashCode().toString(),
             name = artistName,
             avatarUrl = avatarUrl,
             channelUrl = channelUrl
         )
+        _isRefreshingArtist.value = false
         _artistDetail.value = ArtistDetailState(artist = seed, isLoading = true)
-        viewModelScope.launch {
+        openArtistJob = viewModelScope.launch {
             musicRepo.fetchArtistDetail(seed).onSuccess { detail ->
-                _artistDetail.value = detail
+                if (requestId == activeArtistRequestId) {
+                    _artistDetail.value = detail
+                }
             }.onFailure { err ->
-                _artistDetail.value = ArtistDetailState(
-                    artist = seed,
-                    isLoading = false,
-                    error = err.localizedMessage ?: "Couldn't load artist page."
-                )
+                if (requestId == activeArtistRequestId) {
+                    _artistDetail.value = ArtistDetailState(
+                        artist = seed,
+                        isLoading = false,
+                        error = err.localizedMessage ?: "Couldn't load artist page."
+                    )
+                }
             }
         }
     }
 
     fun closeArtist() {
+        openArtistJob?.cancel()
+        refreshArtistJob?.cancel()
+        activeArtistRequestId += 1L
+        _isRefreshingArtist.value = false
         _artistDetail.value = null
     }
 
@@ -1417,14 +1488,22 @@ class MainViewModel(
     }
 
     fun openPlaylist(summary: PlaylistSummary) {
+        openPlaylistJob?.cancel()
+        refreshPlaylistJob?.cancel()
+        val requestId = ++activePlaylistRequestId
+        _isRefreshingPlaylist.value = false
         _playlistDetail.value = PlaylistDetailState(summary = summary, isLoading = true)
         _playlistSuggestions.value = emptyList()
-        viewModelScope.launch {
-            openPlaylistInternal(summary, forceRefresh = false)
+        openPlaylistJob = viewModelScope.launch {
+            openPlaylistInternal(summary, forceRefresh = false, requestId = requestId)
         }
     }
 
-    private suspend fun openPlaylistInternal(summary: PlaylistSummary, forceRefresh: Boolean) {
+    private suspend fun openPlaylistInternal(
+        summary: PlaylistSummary,
+        forceRefresh: Boolean,
+        requestId: Long = activePlaylistRequestId
+    ) {
         when {
             summary.url.startsWith("local://offline_collection/") -> {
                 val colId = summary.url.removePrefix("local://offline_collection/")
@@ -1434,6 +1513,7 @@ class MainViewModel(
                             LocalAudioStorage.exists(container.appContext, it.localAudioPath)
                     }
                     .sortedBy { it.downloadedAt }
+                if (requestId != activePlaylistRequestId) return
                 val tracks = entries.map { e ->
                     Track(
                         id = e.trackId,
@@ -1479,6 +1559,7 @@ class MainViewModel(
                 val sortKey = entity?.sortOrder ?: summary.sortOrder
                 val sort = runCatching { PlaylistTrackSort.valueOf(sortKey) }.getOrDefault(PlaylistTrackSort.CUSTOM)
                 val rawRefs = dao.observePlaylistTracks(summary.localPlaylistId).first()
+                if (requestId != activePlaylistRequestId) return
                 val sortedTracks = sortPlaylistRefs(rawRefs, sort)
                 val previewUrls = sortedTracks.map { it.artworkUrl }.filter { it.isNotBlank() }.distinct().take(4)
                 val detail = PlaylistDetailState(
@@ -1502,6 +1583,7 @@ class MainViewModel(
                 }
             }
             summary.url == "local://heavy_rotation" -> {
+                if (requestId != activePlaylistRequestId) return
                 val tracks = _homeFeed.value.quickPicks
                 _playlistDetail.value = PlaylistDetailState(
                     summary.copy(previewArtworkUrls = tracks.map { it.artworkUrl }.filter { it.isNotBlank() }.distinct().take(4)),
@@ -1510,6 +1592,7 @@ class MainViewModel(
                 )
             }
             summary.url == "local://new_mix" -> {
+                if (requestId != activePlaylistRequestId) return
                 val tracks = rawHomeDiscovery.ifEmpty { _homeFeed.value.topPicks }
                 _playlistDetail.value = PlaylistDetailState(
                     summary.copy(previewArtworkUrls = tracks.map { it.artworkUrl }.filter { it.isNotBlank() }.distinct().take(4)),
@@ -1518,6 +1601,7 @@ class MainViewModel(
                 )
             }
             summary.url == "local://on_repeat" -> {
+                if (requestId != activePlaylistRequestId) return
                 val tracks = _homeFeed.value.listenAgain
                 _playlistDetail.value = PlaylistDetailState(
                     summary.copy(previewArtworkUrls = tracks.map { it.artworkUrl }.filter { it.isNotBlank() }.distinct().take(4)),
@@ -1527,26 +1611,34 @@ class MainViewModel(
             }
             else -> {
                 musicRepo.fetchPlaylistTracks(summary).onSuccess { tracks ->
-                    _playlistDetail.value = PlaylistDetailState(
-                        summary = summary.copy(
-                            trackCount = tracks.size,
-                            previewArtworkUrls = tracks.map { it.artworkUrl }.filter { it.isNotBlank() }.distinct().take(4)
-                        ),
-                        tracks = tracks,
-                        isLoading = false
-                    )
+                    if (requestId == activePlaylistRequestId) {
+                        _playlistDetail.value = PlaylistDetailState(
+                            summary = summary.copy(
+                                trackCount = tracks.size,
+                                previewArtworkUrls = tracks.map { it.artworkUrl }.filter { it.isNotBlank() }.distinct().take(4)
+                            ),
+                            tracks = tracks,
+                            isLoading = false
+                        )
+                    }
                 }.onFailure { err ->
-                    _playlistDetail.value = PlaylistDetailState(
-                        summary = summary,
-                        isLoading = false,
-                        error = err.localizedMessage ?: "Couldn't load playlist."
-                    )
+                    if (requestId == activePlaylistRequestId) {
+                        _playlistDetail.value = PlaylistDetailState(
+                            summary = summary,
+                            isLoading = false,
+                            error = err.localizedMessage ?: "Couldn't load playlist."
+                        )
+                    }
                 }
             }
         }
     }
 
     fun closePlaylist() {
+        openPlaylistJob?.cancel()
+        refreshPlaylistJob?.cancel()
+        activePlaylistRequestId += 1L
+        _isRefreshingPlaylist.value = false
         playlistSuggestionsJob?.cancel()
         addMusicSearchJob?.cancel()
         _playlistSuggestions.value = emptyList()
@@ -1558,11 +1650,12 @@ class MainViewModel(
     fun setPlaylistCoverTheme(playlistId: Long, theme: PlaylistWallTheme) {
         viewModelScope.launch {
             dao.setPlaylistCoverTheme(playlistId, theme.name)
-            val current = _playlistDetail.value
-            if (current != null && current.summary.localPlaylistId == playlistId) {
-                _playlistDetail.value = current.copy(
-                    summary = current.summary.copy(coverTheme = theme.name)
-                )
+            _playlistDetail.update { latest ->
+                if (latest != null && latest.summary.localPlaylistId == playlistId) {
+                    latest.copy(summary = latest.summary.copy(coverTheme = theme.name))
+                } else {
+                    latest
+                }
             }
             showToast("Wall art theme set to ${theme.label}")
         }
@@ -1669,17 +1762,29 @@ class MainViewModel(
             } else {
                 dao.touchPlaylistUpdatedAt(playlistId)
             }
-            val updatedTracks = current.tracks + track
-            val previewUrls = updatedTracks.map { it.artworkUrl }.filter { it.isNotBlank() }.distinct().take(4)
-            _playlistDetail.value = current.copy(
-                summary = current.summary.copy(
-                    artworkUrl = current.summary.artworkUrl.ifBlank { track.artworkUrl },
-                    trackCount = updatedTracks.size,
-                    previewArtworkUrls = previewUrls
-                ),
-                tracks = updatedTracks
-            )
-            if (updatedTracks.size >= 10) {
+            var updatedSize = 0
+            _playlistDetail.update { latest ->
+                if (latest != null && latest.summary.localPlaylistId == playlistId) {
+                    val updatedTracks = if (latest.tracks.any { it.id == track.id }) {
+                        latest.tracks
+                    } else {
+                        latest.tracks + track
+                    }
+                    updatedSize = updatedTracks.size
+                    val previewUrls = updatedTracks.map { it.artworkUrl }.filter { it.isNotBlank() }.distinct().take(4)
+                    latest.copy(
+                        summary = latest.summary.copy(
+                            artworkUrl = latest.summary.artworkUrl.ifBlank { track.artworkUrl },
+                            trackCount = updatedTracks.size,
+                            previewArtworkUrls = previewUrls
+                        ),
+                        tracks = updatedTracks
+                    )
+                } else {
+                    latest
+                }
+            }
+            if (updatedSize >= 10) {
                 _playlistSuggestions.value = emptyList()
             } else {
                 _playlistSuggestions.update { list -> list.filter { it.id != track.id } }
@@ -1696,11 +1801,12 @@ class MainViewModel(
         viewModelScope.launch {
             val nextPinned = !currentlyPinned
             dao.setPlaylistPinned(playlistId, nextPinned)
-            val current = _playlistDetail.value
-            if (current != null && current.summary.localPlaylistId == playlistId) {
-                _playlistDetail.value = current.copy(
-                    summary = current.summary.copy(isPinned = nextPinned)
-                )
+            _playlistDetail.update { latest ->
+                if (latest != null && latest.summary.localPlaylistId == playlistId) {
+                    latest.copy(summary = latest.summary.copy(isPinned = nextPinned))
+                } else {
+                    latest
+                }
             }
             showToast(if (nextPinned) "Playlist pinned to top" else "Playlist unpinned")
         }
@@ -1712,14 +1818,17 @@ class MainViewModel(
         val cleanDesc = newDescription.trim()
         viewModelScope.launch {
             dao.renamePlaylist(playlistId, clean, cleanDesc)
-            val current = _playlistDetail.value
-            if (current != null && current.summary.localPlaylistId == playlistId) {
-                _playlistDetail.value = current.copy(
-                    summary = current.summary.copy(
-                        title = clean,
-                        subtitle = cleanDesc.ifBlank { "Personal playlist" }
+            _playlistDetail.update { latest ->
+                if (latest != null && latest.summary.localPlaylistId == playlistId) {
+                    latest.copy(
+                        summary = latest.summary.copy(
+                            title = clean,
+                            subtitle = cleanDesc.ifBlank { "Personal playlist" }
+                        )
                     )
-                )
+                } else {
+                    latest
+                }
             }
             showToast("Playlist updated")
         }
@@ -1727,37 +1836,59 @@ class MainViewModel(
 
     fun setPlaylistTrackSort(sort: PlaylistTrackSort) {
         val current = _playlistDetail.value ?: return
+        val targetPlaylistId = current.summary.localPlaylistId
+        val targetUrl = current.summary.url
+        val isLocal = current.summary.isLocal && targetPlaylistId > 0L
         viewModelScope.launch {
-            if (current.summary.isLocal && current.summary.localPlaylistId > 0L) {
-                dao.setPlaylistSortOrder(current.summary.localPlaylistId, sort.name)
-                val rawRefs = dao.observePlaylistTracks(current.summary.localPlaylistId).first()
-                _playlistDetail.value = current.copy(
-                    summary = current.summary.copy(sortOrder = sort.name),
-                    tracks = sortPlaylistRefs(rawRefs, sort)
-                )
+            if (isLocal) {
+                dao.setPlaylistSortOrder(targetPlaylistId, sort.name)
+                val rawRefs = dao.observePlaylistTracks(targetPlaylistId).first()
+                val sorted = sortPlaylistRefs(rawRefs, sort)
+                _playlistDetail.update { latest ->
+                    if (latest != null && latest.summary.localPlaylistId == targetPlaylistId) {
+                        latest.copy(
+                            summary = latest.summary.copy(sortOrder = sort.name),
+                            tracks = sorted
+                        )
+                    } else {
+                        latest
+                    }
+                }
             } else {
-                _playlistDetail.value = current.copy(
-                    summary = current.summary.copy(sortOrder = sort.name),
-                    tracks = sortTracks(current.tracks, sort)
-                )
+                _playlistDetail.update { latest ->
+                    if (latest != null && latest.summary.url == targetUrl) {
+                        latest.copy(
+                            summary = latest.summary.copy(sortOrder = sort.name),
+                            tracks = sortTracks(latest.tracks, sort)
+                        )
+                    } else {
+                        latest
+                    }
+                }
             }
         }
     }
 
     fun moveTrackInPlaylist(playlistId: Long, fromIndex: Int, toIndex: Int) {
-        val current = _playlistDetail.value ?: return
-        if (current.summary.localPlaylistId != playlistId) return
-        if (fromIndex !in current.tracks.indices || toIndex !in current.tracks.indices || fromIndex == toIndex) return
-        val mutable = current.tracks.toMutableList()
-        val moved = mutable.removeAt(fromIndex)
-        mutable.add(toIndex, moved)
-        _playlistDetail.value = current.copy(
-            summary = current.summary.copy(sortOrder = PlaylistTrackSort.CUSTOM.name),
-            tracks = mutable
-        )
+        var reordered: List<Track>? = null
+        _playlistDetail.update { latest ->
+            if (latest == null || latest.summary.localPlaylistId != playlistId) return@update latest
+            if (fromIndex !in latest.tracks.indices || toIndex !in latest.tracks.indices || fromIndex == toIndex) {
+                return@update latest
+            }
+            val mutable = latest.tracks.toMutableList()
+            val moved = mutable.removeAt(fromIndex)
+            mutable.add(toIndex, moved)
+            reordered = mutable
+            latest.copy(
+                summary = latest.summary.copy(sortOrder = PlaylistTrackSort.CUSTOM.name),
+                tracks = mutable
+            )
+        }
+        val toPersist = reordered ?: return
         viewModelScope.launch {
             dao.setPlaylistSortOrder(playlistId, PlaylistTrackSort.CUSTOM.name)
-            mutable.forEachIndexed { idx, track ->
+            toPersist.forEachIndexed { idx, track ->
                 dao.updatePlaylistTrackPosition(playlistId, track.id, idx)
             }
         }
@@ -1786,18 +1917,32 @@ class MainViewModel(
     }
 
     fun toggleFavorite(track: Track) {
-        val nextFav = track.id !in favoriteIds.value
+        val previousFav = track.id in favoriteIds.value
+        val nextFav = !previousFav
         _optimisticFavorites.update { it + (track.id to nextFav) }
         if (playback.value.currentTrack?.id == track.id) {
             playerController.updateCurrentFavoriteState(nextFav)
         }
         viewModelScope.launch {
-            val isNowFav = recommender.toggleFavorite(track)
-            _optimisticFavorites.update { it - track.id }
-            if (playback.value.currentTrack?.id == track.id) {
-                playerController.updateCurrentFavoriteState(isNowFav)
+            try {
+                val isNowFav = recommender.toggleFavorite(track)
+                if (playback.value.currentTrack?.id == track.id) {
+                    playerController.updateCurrentFavoriteState(isNowFav)
+                }
+                showToast(if (isNowFav) "Added to Favorites" else "Removed from Favorites")
+            } catch (e: CancellationException) {
+                if (playback.value.currentTrack?.id == track.id) {
+                    playerController.updateCurrentFavoriteState(previousFav)
+                }
+                throw e
+            } catch (_: Throwable) {
+                if (playback.value.currentTrack?.id == track.id) {
+                    playerController.updateCurrentFavoriteState(previousFav)
+                }
+                showToast("Couldn't update favorite")
+            } finally {
+                _optimisticFavorites.update { it - track.id }
             }
-            showToast(if (isNowFav) "Added to Favorites" else "Removed from Favorites")
         }
     }
 
@@ -1948,11 +2093,19 @@ class MainViewModel(
     fun removeTrackFromLocalPlaylist(playlistId: Long, trackId: String) {
         viewModelScope.launch {
             dao.removeTrackFromPlaylist(playlistId, trackId)
-            val current = _playlistDetail.value
-            if (current != null && current.summary.localPlaylistId == playlistId) {
-                _playlistDetail.value = current.copy(
-                    tracks = current.tracks.filterNot { it.id == trackId }
-                )
+            _playlistDetail.update { latest ->
+                if (latest != null && latest.summary.localPlaylistId == playlistId) {
+                    val remaining = latest.tracks.filterNot { it.id == trackId }
+                    latest.copy(
+                        summary = latest.summary.copy(
+                            trackCount = remaining.size,
+                            previewArtworkUrls = remaining.map { it.artworkUrl }.filter { it.isNotBlank() }.distinct().take(4)
+                        ),
+                        tracks = remaining
+                    )
+                } else {
+                    latest
+                }
             }
         }
     }
@@ -1965,7 +2118,8 @@ class MainViewModel(
         val key = artist.name.trim().lowercase()
         if (key.isEmpty()) return
         viewModelScope.launch {
-            if (key in savedArtistKeys.value) {
+            val existing = dao.getSavedArtist(key)
+            if (existing != null) {
                 dao.deleteSavedArtist(key)
                 showToast("Removed from Artists")
             } else {

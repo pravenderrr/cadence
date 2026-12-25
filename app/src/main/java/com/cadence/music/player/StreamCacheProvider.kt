@@ -16,6 +16,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import com.cadence.music.config.AppConfig
 import com.cadence.music.data.network.OkHttpDownloader
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Process-wide singleton owner of Cadence's 300 MB streaming LRU [SimpleCache].
@@ -59,8 +60,7 @@ class StreamCacheProvider(
             .setUserAgent(AppConfig.USER_AGENT)
             .setDefaultRequestProperties(
                 mapOf(
-                    "Accept-Language" to AppConfig.ACCEPT_LANGUAGE,
-                    "Cookie" to AppConfig.YOUTUBE_CONSENT_COOKIE
+                    "Accept-Language" to AppConfig.ACCEPT_LANGUAGE
                 )
             )
 
@@ -85,16 +85,15 @@ class StreamCacheProvider(
     fun createPlaybackDataSourceFactory(): DataSource.Factory {
         val okHttpFactory = buildOkHttpUpstreamFactory()
         val localDefaultFactory = DefaultDataSource.Factory(appContext, okHttpFactory)
-        val cacheFactoryProvider = {
-            CacheDataSource.Factory()
-                .setCache(getCache())
-                .setUpstreamDataSourceFactory(okHttpFactory)
-                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        }
+        val cacheFactory = CacheDataSource.Factory()
+            .setCache(getCache())
+            .setUpstreamDataSourceFactory(okHttpFactory)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
         return DataSource.Factory {
             object : DataSource {
-                private val transferListeners = mutableListOf<TransferListener>()
+                private val transferListeners = CopyOnWriteArrayList<TransferListener>()
+                @Volatile
                 private var active: DataSource? = null
 
                 override fun addTransferListener(transferListener: TransferListener) {
@@ -111,7 +110,7 @@ class StreamCacheProvider(
                     val created = if (scheme == "content" || scheme == "file") {
                         localDefaultFactory.createDataSource()
                     } else {
-                        cacheFactoryProvider().createDataSource()
+                        cacheFactory.createDataSource()
                     }
                     transferListeners.forEach { created.addTransferListener(it) }
                     active = created
@@ -135,10 +134,10 @@ class StreamCacheProvider(
         }
     }
 
-    fun isPrefixCached(trackId: String, minBytes: Long = AppConfig.PRELOAD_SEGMENT_BYTES / 2): Boolean =
+    fun isPrefixCached(cacheKey: String, minBytes: Long = AppConfig.PRELOAD_SEGMENT_BYTES / 2): Boolean =
         runCatching {
             val cache = getCache()
-            cache.getCachedBytes(trackId, 0L, AppConfig.PRELOAD_SEGMENT_BYTES) >= minBytes
+            cache.getCachedBytes(cacheKey, 0L, AppConfig.PRELOAD_SEGMENT_BYTES) >= minBytes
         }.getOrDefault(false)
 
     fun release() {

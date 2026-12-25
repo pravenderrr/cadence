@@ -113,7 +113,7 @@ object Mp4MetadataWriter {
                 }
             }
 
-            if (tempOut.length() < sourceFile.length()) {
+            if (tempOut.length() != sourceFile.length() + sizeDelta) {
                 tempOut.delete()
                 return@runCatching false
             }

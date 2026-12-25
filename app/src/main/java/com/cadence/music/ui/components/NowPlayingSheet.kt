@@ -299,6 +299,11 @@ fun NowPlayingSheet(
                 alpha = (1f - (dismissOffsetY.value / 1400f)).coerceIn(0.65f, 1f)
             }
             .background(Color(0xFF09090B))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
     ) {
         // Dedicated low-res (128x128) blurred album artwork backdrop layer (NEVER blurs foreground text/icons!)
         ArtworkImage(

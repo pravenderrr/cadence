@@ -252,9 +252,8 @@ object LocalAudioStorage {
             } else {
                 singleUriString
             }
-            singleUriString.contains(Uri.encode(treeDocId)) ||
-                docId.startsWith(treeDocId, ignoreCase = false)
-        }.getOrDefault(singleUriString.startsWith(treeUriString.substringBeforeLast('/')))
+            docId == treeDocId || docId.startsWith("$treeDocId/")
+        }.getOrDefault(false)
     }
 
     /**

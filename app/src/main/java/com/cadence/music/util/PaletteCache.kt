@@ -14,7 +14,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.util.concurrent.ConcurrentHashMap
 
 data class PaletteColors(
     val vibrant: Int,
@@ -27,8 +26,14 @@ data class PaletteColors(
  * from downsampled bitmaps to preserve 120Hz UI smoothness.
  */
 object PaletteCache {
+    private class RefCountedMutex {
+        val mutex = Mutex()
+        var waiters = 0
+    }
+
     private val cache = LruCache<String, PaletteColors>(AppConfig.PALETTE_LRU_CACHE_SIZE)
-    private val inFlightLocks = ConcurrentHashMap<String, Mutex>()
+    private val lockTableGuard = Any()
+    private val inFlightLocks = HashMap<String, RefCountedMutex>()
 
     suspend fun extractFor(
         context: Context,
@@ -40,9 +45,13 @@ object PaletteCache {
         if (artworkUrl.isBlank()) return null
         cache.get(artworkUrl)?.let { return it }
 
-        val mutex = inFlightLocks.computeIfAbsent(artworkUrl) { Mutex() }
-        return mutex.withLock {
-            try {
+        val entry = synchronized(lockTableGuard) {
+            val existing = inFlightLocks.getOrPut(artworkUrl) { RefCountedMutex() }
+            existing.waiters += 1
+            existing
+        }
+        return try {
+            entry.mutex.withLock {
                 cache.get(artworkUrl)?.let { return@withLock it }
 
                 val candidates = ArtworkUrlHelper.candidates(artworkUrl)
@@ -96,8 +105,13 @@ object PaletteCache {
                         }
                     }
                 }
-            } finally {
-                inFlightLocks.remove(artworkUrl, mutex)
+            }
+        } finally {
+            synchronized(lockTableGuard) {
+                entry.waiters -= 1
+                if (entry.waiters <= 0) {
+                    inFlightLocks.remove(artworkUrl, entry)
+                }
             }
         }
     }

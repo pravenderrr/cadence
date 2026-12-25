@@ -8,6 +8,12 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.cadence.music.config.AppConfig
 
+// TODO(Room v6):
+// - Enable exportSchema = true with committed schema JSONs and migration test suite.
+// - Remove duplicate PK indexes on artist_affinity(artistName) and track_stats(trackId).
+// - Add composite index on play_history(trackId, timestamp).
+// - Consider lastCompletedPlayAt column on track_stats and scheduled cached_lyrics TTL pruning.
+// - Revisit fallbackToDestructiveMigration(dropAllTables = true) once schema export is in place.
 @Database(
     entities = [
         PlayHistoryEntity::class,

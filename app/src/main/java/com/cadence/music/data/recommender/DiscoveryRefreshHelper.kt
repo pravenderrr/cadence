@@ -2,7 +2,6 @@ package com.cadence.music.data.recommender
 
 import com.cadence.music.data.model.Track
 import org.json.JSONArray
-import kotlin.math.abs
 
 /**
  * Thread-safe bounded LRU/ring buffer of track IDs used to avoid repeating
@@ -303,6 +302,6 @@ object FreshnessRanker {
             h = 31 * h + ch.code
         }
         h = 31 * h + (generation * 2654435761L).toInt()
-        return abs(h)
+        return h and 0x7FFFFFFF
     }
 }

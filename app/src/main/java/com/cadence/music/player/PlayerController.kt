@@ -37,9 +37,11 @@ import com.cadence.music.util.LocalAudioStorage
 import com.cadence.music.util.MusicContentFilter
 import com.cadence.music.util.NetworkMonitor
 import com.cadence.music.util.TrackContentFilter
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -50,8 +52,15 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import kotlin.math.abs
+
+internal fun isExpiredStreamHttpCode(httpCode: Int?): Boolean =
+    httpCode == 403 || httpCode == 410
 
 data class PlaybackProgress(
     val trackId: String? = null,
@@ -125,13 +134,25 @@ class PlayerController(
     private var extractJob: Job? = null
     private var lyricsJob: Job? = null
     private var autoplayJob: Job? = null
+    private var autoplayAdvanceJob: Job? = null
     private var mixSeedJob: Job? = null
     private var radioFetchJob: Job? = null
     private var fadeJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var forcedSnapshotJob: Job? = null
+
+    private val controllerLock = Any()
+    private var controllerDeferred: CompletableDeferred<MediaController> = CompletableDeferred()
+    private val autoplayMutex = Mutex()
+    private val snapshotMutex = Mutex()
+
+    @Volatile
+    private var pendingFadeInToken: Long = 0L
+    private var pendingFadeInDeferred: CompletableDeferred<Unit>? = null
 
     private var reExtractAttempts = 0
     private var radioSessionToken = 0L
+    private var autoplayAdvanceToken = 0L
     private var accumulatedListenMs = 0L
     private var lastTickTimeMs = 0L
     private var lastKnownPositionMs = 0L
@@ -170,6 +191,7 @@ class PlayerController(
     private var endOfTrackSleepArmed: Boolean = false
     private val activeMixTracks = mutableListOf<Track>()
     private val activeMixFallbackRelated = mutableListOf<Track>()
+    private var shuffledOrder: List<Int> = emptyList()
 
     private var favoriteToggleCallback: ((Track) -> Unit)? = null
 
@@ -312,16 +334,19 @@ class PlayerController(
                 reExtractAttempts = 0
                 val controller = mediaController
                 val activeTrack = _state.value.currentTrack
-                val tokenReady = controller != null &&
+                val matchesTransition = controller != null &&
                     activeTrack != null &&
                     controller.currentMediaItem?.mediaId == activeTrack.id &&
                     appliedTransitionToken == transitionToken &&
-                    !isCrossfading &&
                     !_state.value.isExtracting
+                if (matchesTransition && pendingFadeInToken == transitionToken) {
+                    pendingFadeInDeferred?.complete(Unit)
+                }
+                val tokenReady = matchesTransition && !isCrossfading
                 if (tokenReady) {
                     readyTransitionToken = transitionToken
                     isInternalTransition = false
-                    val dur = controller.duration.takeIf { it > 0 } ?: _state.value.durationMs
+                    val dur = controller!!.duration.takeIf { it > 0 } ?: _state.value.durationMs
                     val pos = controller.currentPosition.coerceAtLeast(0L)
                     val buffered = controller.bufferedPosition.coerceAtLeast(pos)
                     val pending = pendingSeekTargetMs
@@ -389,8 +414,7 @@ class PlayerController(
             if (isShuttingDownForTaskRemoval) return
             val cause = error.cause
             val httpCode = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
-            val isExpiredUrl = httpCode == 403 || httpCode == 410 ||
-                error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+            val isExpiredUrl = isExpiredStreamHttpCode(httpCode)
 
             val track = _state.value.currentTrack
             // Prefer pendingSeekTargetMs on seek-triggered errors so recovery resumes the SAME track at the requested position.
@@ -412,7 +436,6 @@ class PlayerController(
                 reExtractAttempts < AppConfig.MAX_RETRY_REEXTRACTIONS
             ) {
                 reExtractAttempts += 1
-                isInternalTransition = true
                 pendingStartPositionMs = resumePos
                 lastKnownPositionMs = resumePos
                 _playbackProgress.update { cur ->
@@ -469,6 +492,10 @@ class PlayerController(
             if (mediaController === controller) {
                 runCatching { controller.removeListener(playerListener) }
                 mediaController = null
+            }
+            synchronized(controllerLock) {
+                controllerDeferred = CompletableDeferred()
+                isConnectingController = false
             }
             progressJob?.cancel()
             progressJob = null
@@ -583,15 +610,24 @@ class PlayerController(
         extractJob?.cancel()
         extractJob = null
         autoplayJob?.cancel()
+        autoplayAdvanceJob?.cancel()
+        forcedSnapshotJob?.cancel()
         radioFetchJob?.cancel()
         mixSeedJob?.cancel()
         sleepTimerJob?.cancel()
         queuePreloader.cancelAll()
+        pendingFadeInDeferred?.cancel()
+        pendingFadeInDeferred = null
+        pendingFadeInToken = 0L
 
         // Detach listener BEFORE service calls pause/stop/clearMediaItems so null/0L cannot overwrite state.
         mediaController?.removeListener(playerListener)
         mediaController?.release()
         mediaController = null
+        synchronized(controllerLock) {
+            controllerDeferred = CompletableDeferred()
+            isConnectingController = false
+        }
 
         val activeTrack = _state.value.currentTrack
         val effectiveDur = capturedDurMs
@@ -680,19 +716,27 @@ class PlayerController(
         }
         lastSnapshotSavedAtMs = now
         lastSnapshotSavedPosMs = clampedPos
-        scope.launch {
-            runCatching {
-                preferencesManager.saveResumePlaybackSnapshot(
-                    ResumePlaybackSnapshot(
-                        track = track,
-                        positionMs = clampedPos,
-                        durationMs = effectiveDur,
-                        isPlayingOffline = s.isPlayingOffline,
-                        qualityBadge = s.qualityBadge,
-                        sourceTag = currentSourceTag,
-                        savedAtMs = System.currentTimeMillis()
-                    )
-                )
+        val snapshot = ResumePlaybackSnapshot(
+            track = track,
+            positionMs = clampedPos,
+            durationMs = effectiveDur,
+            isPlayingOffline = s.isPlayingOffline,
+            qualityBadge = s.qualityBadge,
+            sourceTag = currentSourceTag,
+            savedAtMs = System.currentTimeMillis()
+        )
+        if (force) {
+            forcedSnapshotJob?.cancel()
+            forcedSnapshotJob = scope.launch {
+                snapshotMutex.withLock {
+                    runCatching { preferencesManager.saveResumePlaybackSnapshot(snapshot) }
+                }
+            }
+        } else {
+            scope.launch {
+                snapshotMutex.withLock {
+                    runCatching { preferencesManager.saveResumePlaybackSnapshot(snapshot) }
+                }
             }
         }
     }
@@ -734,9 +778,17 @@ class PlayerController(
         }
     }
 
-    private fun connectToService() {
-        if (isConnectingController) return
-        isConnectingController = true
+    private fun connectToService(attempt: Int = 0) {
+        if (isShuttingDownForTaskRemoval) return
+        if (mediaController != null) return
+        val deferredToComplete = synchronized(controllerLock) {
+            if (isConnectingController) return
+            isConnectingController = true
+            if (controllerDeferred.isCompleted) {
+                controllerDeferred = CompletableDeferred()
+            }
+            controllerDeferred
+        }
         val sessionToken = SessionToken(
             context,
             ComponentName(context, CadencePlaybackService::class.java)
@@ -746,21 +798,66 @@ class PlayerController(
             .buildAsync()
         future.addListener(
             {
-                isConnectingController = false
-                runCatching { future.get() }.onSuccess { controller ->
+                val result = runCatching { future.get() }
+                result.onSuccess { controller ->
                     if (isShuttingDownForTaskRemoval) {
                         runCatching { controller.release() }
+                        synchronized(controllerLock) {
+                            isConnectingController = false
+                            controllerDeferred = CompletableDeferred()
+                        }
                         return@onSuccess
                     }
                     mediaController?.removeListener(playerListener)
                     mediaController?.release()
                     mediaController = controller
                     controller.addListener(playerListener)
+                    synchronized(controllerLock) {
+                        isConnectingController = false
+                        deferredToComplete.complete(controller)
+                    }
                     syncFromPlayer(controller)
+                }.onFailure { err ->
+                    if (BuildConfig.DEBUG) {
+                        Log.w("PlayerController", "MediaController connection failed (attempt=$attempt)", err)
+                    }
+                    synchronized(controllerLock) {
+                        isConnectingController = false
+                        // Guardrail #3: replace failed deferred so future retries actually re-bind.
+                        controllerDeferred = CompletableDeferred()
+                    }
+                    deferredToComplete.cancel()
+                    if (!isShuttingDownForTaskRemoval && attempt < 2) {
+                        scope.launch {
+                            delay(400L * (attempt + 1))
+                            if (!isShuttingDownForTaskRemoval && mediaController == null) {
+                                connectToService(attempt + 1)
+                            }
+                        }
+                    }
                 }
             },
             ContextCompat.getMainExecutor(context)
         )
+    }
+
+    private suspend fun awaitMediaController(timeoutMs: Long = 5_000L): MediaController? {
+        mediaController?.let { return it }
+        if (isShuttingDownForTaskRemoval) return null
+        connectToService()
+        val pending = synchronized(controllerLock) { controllerDeferred }
+        val connected = withTimeoutOrNull(timeoutMs) {
+            runCatching { pending.await() }.getOrNull()
+        }
+        if (connected != null) return connected
+        synchronized(controllerLock) {
+            if (controllerDeferred === pending || controllerDeferred.isCompleted) {
+                // Guardrail #3: reset timed-out deferred so next retry initiates a fresh bind.
+                controllerDeferred = CompletableDeferred()
+                isConnectingController = false
+            }
+        }
+        return mediaController
     }
 
 
@@ -935,7 +1032,12 @@ class PlayerController(
         scope: PlaybackScope = inferScopeFromSource(source)
     ) {
         if (tracks.isEmpty()) return
+        isShuttingDownForTaskRemoval = false
+        if (mediaController == null) connectToService()
         radioSessionToken += 1L
+        autoplayAdvanceToken += 1L
+        autoplayAdvanceJob?.cancel()
+        autoplayAdvanceJob = null
         radioFetchJob?.cancel()
         radioFetchJob = null
         val safeIndex = startIndex.coerceIn(tracks.indices)
@@ -944,9 +1046,13 @@ class PlayerController(
         val selected = tracks[safeIndex]
         targetPlayWhenReady = true
         isUserPaused = false
-        isInternalTransition = true
         isCrossfading = false
         resetProgressForTrack(selected, startPositionMs = 0L)
+        if (_state.value.shuffleEnabled) {
+            rebuildShuffledOrder(tracks.size, safeIndex)
+        } else {
+            shuffledOrder = emptyList()
+        }
         _state.update {
             it.copy(
                 queue = tracks,
@@ -985,7 +1091,7 @@ class PlayerController(
         }
         playTrackInternal(selected, forceRefresh = false, startPositionMs = 0L, withCrossfade = crossfadeSeconds > 0)
         fetchLyricsFor(selected)
-        queuePreloader.preloadNext(tracks, safeIndex)
+        triggerPreloadForCurrentQueue()
     }
 
     /**
@@ -995,7 +1101,12 @@ class PlayerController(
      * guarded by a monotonic [radioSessionToken].
      */
     fun playSingleTrack(track: Track, source: String = "search") {
+        isShuttingDownForTaskRemoval = false
+        if (mediaController == null) connectToService()
         val token = ++radioSessionToken
+        autoplayAdvanceToken += 1L
+        autoplayAdvanceJob?.cancel()
+        autoplayAdvanceJob = null
         radioFetchJob?.cancel()
         mixSeedJob?.cancel()
         autoplayJob?.cancel()
@@ -1009,8 +1120,8 @@ class PlayerController(
         val online = networkMonitor.isOnline.value
         targetPlayWhenReady = true
         isUserPaused = false
-        isInternalTransition = true
         isCrossfading = false
+        shuffledOrder = if (_state.value.shuffleEnabled) listOf(0) else emptyList()
         resetProgressForTrack(track, startPositionMs = 0L)
         _state.update {
             it.copy(
@@ -1074,9 +1185,12 @@ class PlayerController(
                         val uniqueToAdd = ranked.filter { it.id !in existingIds }
                         updatedQueue = s.queue + uniqueToAdd
                         updatedIndex = s.currentIndex
+                        if (s.shuffleEnabled && uniqueToAdd.isNotEmpty()) {
+                            appendIndicesToShuffledOrder(s.queue.size, uniqueToAdd.size, updatedQueue.size, updatedIndex)
+                        }
                         s.copy(queue = updatedQueue, isLoadingUpNext = false)
                     }
-                    queuePreloader.preloadNext(updatedQueue, updatedIndex)
+                    triggerPreloadForCurrentQueue()
                 } else {
                     _state.update { it.copy(isLoadingUpNext = false) }
                     resetLiveMixSeed(track)
@@ -1105,6 +1219,9 @@ class PlayerController(
             val mutable = s.queue.toMutableList()
             val insertAt = (s.currentIndex + 1).coerceIn(0, mutable.size)
             mutable.add(insertAt, track)
+            if (s.shuffleEnabled) {
+                insertIndexIntoShuffledOrder(insertAt, mutable.size, s.currentIndex)
+            }
             s.copy(queue = mutable)
         }
         triggerPreloadForCurrentQueue()
@@ -1115,7 +1232,13 @@ class PlayerController(
             playSingleTrack(track, source = "queue")
             return
         }
-        _state.update { it.copy(queue = it.queue + track) }
+        _state.update { s ->
+            val newQueue = s.queue + track
+            if (s.shuffleEnabled) {
+                appendIndicesToShuffledOrder(s.queue.size, 1, newQueue.size, s.currentIndex)
+            }
+            s.copy(queue = newQueue)
+        }
         triggerPreloadForCurrentQueue()
     }
 
@@ -1124,6 +1247,14 @@ class PlayerController(
             if (index !in current.queue.indices || index == current.currentIndex) return@update current
             val updated = current.queue.toMutableList().apply { removeAt(index) }
             val newIndex = if (index < current.currentIndex) current.currentIndex - 1 else current.currentIndex
+            if (current.shuffleEnabled) {
+                shuffledOrder = shuffledOrder
+                    .filter { it != index }
+                    .map { if (it > index) it - 1 else it }
+                if (shuffledOrder.size != updated.size) {
+                    rebuildShuffledOrder(updated.size, newIndex)
+                }
+            }
             current.copy(queue = updated, currentIndex = newIndex)
         }
         triggerPreloadForCurrentQueue()
@@ -1143,6 +1274,20 @@ class PlayerController(
                 }
                 else -> current.currentIndex
             }
+            if (current.shuffleEnabled) {
+                shuffledOrder = shuffledOrder.map { idx ->
+                    when (idx) {
+                        fromIndex -> toIndex
+                        in (minOf(fromIndex, toIndex)..maxOf(fromIndex, toIndex)) -> {
+                            if (fromIndex < toIndex) idx - 1 else idx + 1
+                        }
+                        else -> idx
+                    }
+                }
+                if (shuffledOrder.size != mutable.size) {
+                    rebuildShuffledOrder(mutable.size, newCurrentIndex)
+                }
+            }
             current.copy(queue = mutable, currentIndex = newCurrentIndex)
         }
         triggerPreloadForCurrentQueue()
@@ -1151,13 +1296,20 @@ class PlayerController(
     fun jumpToQueueIndex(index: Int) {
         val q = _state.value.queue
         if (index !in q.indices) return
+        isShuttingDownForTaskRemoval = false
+        if (mediaController == null) connectToService()
+        autoplayAdvanceToken += 1L
+        autoplayAdvanceJob?.cancel()
+        autoplayAdvanceJob = null
         commitCurrentSession()
         val track = q[index]
         targetPlayWhenReady = true
         isUserPaused = false
-        isInternalTransition = true
         isCrossfading = false
         resetProgressForTrack(track, startPositionMs = 0L)
+        if (_state.value.shuffleEnabled && shuffledOrder.size != q.size) {
+            rebuildShuffledOrder(q.size, index)
+        }
         _state.update {
             it.copy(
                 currentIndex = index,
@@ -1176,12 +1328,80 @@ class PlayerController(
         syncFavoriteStatusFor(track)
         playTrackInternal(track, forceRefresh = false, startPositionMs = 0L, withCrossfade = crossfadeSeconds > 0)
         fetchLyricsFor(track)
-        queuePreloader.preloadNext(q, index)
+        triggerPreloadForCurrentQueue()
+    }
+
+    private fun rebuildShuffledOrder(queueSize: Int, currentIndex: Int) {
+        if (queueSize <= 0) {
+            shuffledOrder = emptyList()
+            return
+        }
+        val safeCurrent = currentIndex.coerceIn(0, queueSize - 1)
+        val others = (0 until queueSize).filter { it != safeCurrent }.shuffled()
+        shuffledOrder = listOf(safeCurrent) + others
+    }
+
+    private fun appendIndicesToShuffledOrder(oldSize: Int, addedCount: Int, newSize: Int, currentIndex: Int) {
+        if (shuffledOrder.size != oldSize) {
+            rebuildShuffledOrder(newSize, currentIndex)
+            return
+        }
+        val newIndices = (oldSize until newSize).shuffled()
+        shuffledOrder = shuffledOrder + newIndices
+    }
+
+    private fun insertIndexIntoShuffledOrder(insertAt: Int, newSize: Int, currentIndex: Int) {
+        val shifted = shuffledOrder.map { if (it >= insertAt) it + 1 else it }
+        val curPos = shifted.indexOf(currentIndex)
+        shuffledOrder = if (shifted.size == newSize - 1 && curPos >= 0) {
+            shifted.toMutableList().apply { add((curPos + 1).coerceAtMost(size), insertAt) }
+        } else {
+            val safeCurrent = currentIndex.coerceIn(0, (newSize - 1).coerceAtLeast(0))
+            val others = (0 until newSize).filter { it != safeCurrent }.shuffled()
+            listOf(safeCurrent) + others
+        }
+    }
+
+    private fun nextShuffledQueueIndex(currentIndex: Int, queueSize: Int): Int? {
+        if (queueSize <= 1) return null
+        if (shuffledOrder.size != queueSize) {
+            rebuildShuffledOrder(queueSize, currentIndex)
+        }
+        val pos = shuffledOrder.indexOf(currentIndex)
+        if (pos in 0 until shuffledOrder.lastIndex) {
+            return shuffledOrder[pos + 1]
+        }
+        return null
+    }
+
+    private fun previousShuffledQueueIndex(currentIndex: Int, queueSize: Int): Int? {
+        if (queueSize <= 1) return null
+        if (shuffledOrder.size != queueSize) {
+            rebuildShuffledOrder(queueSize, currentIndex)
+        }
+        val pos = shuffledOrder.indexOf(currentIndex)
+        if (pos > 0) {
+            return shuffledOrder[pos - 1]
+        }
+        return null
+    }
+
+    fun refreshQueuePreload() {
+        triggerPreloadForCurrentQueue()
     }
 
     private fun triggerPreloadForCurrentQueue() {
         val s = _state.value
-        queuePreloader.preloadNext(s.queue, s.currentIndex)
+        if (s.shuffleEnabled && s.queue.size > 1) {
+            if (shuffledOrder.size != s.queue.size) {
+                rebuildShuffledOrder(s.queue.size, s.currentIndex)
+            }
+            val ordered = shuffledOrder.mapNotNull { s.queue.getOrNull(it) }
+            val mappedIdx = shuffledOrder.indexOf(s.currentIndex).coerceAtLeast(0)
+            queuePreloader.preloadNext(ordered, mappedIdx)
+        } else {
+            queuePreloader.preloadNext(s.queue, s.currentIndex)
+        }
     }
 
     private fun syncFavoriteStatusFor(track: Track) {
@@ -1223,7 +1443,8 @@ class PlayerController(
         readyTransitionToken = 0L
         val safeStartPos = startPositionMs.coerceAtLeast(0L)
         pendingStartPositionMs = safeStartPos
-        isInternalTransition = true
+        // Keep isInternalTransition scoped strictly around synchronous setMediaItem/prepare calls
+        // so notification/headset/focus pauses during async extraction still pause playback intent.
         isCrossfading = false
         _playbackProgress.update {
             PlaybackProgress(
@@ -1352,9 +1573,14 @@ class PlayerController(
                     else cur
                 }
 
+                val cacheKey = StreamCacheKey.byteCacheKey(
+                    trackId = updatedTrack.id,
+                    preferOpus = quality.preferOpus,
+                    maxBitrateKbps = quality.maxBitrateKbps
+                )
                 val mediaItem = MediaItem.Builder()
                     .setMediaId(updatedTrack.id)
-                    .setCustomCacheKey(updatedTrack.id)
+                    .setCustomCacheKey(cacheKey)
                     .setUri(extracted.audioUrl)
                     .setMimeType(extracted.mimeType)
                     .setMediaMetadata(
@@ -1405,12 +1631,24 @@ class PlayerController(
         withCrossfade: Boolean
     ) {
         if (token != transitionToken || isShuttingDownForTaskRemoval) return
-        val controller = mediaController ?: run {
-            delay(350L)
-            mediaController
-        } ?: run {
-            _state.update { it.copy(isExtracting = false, isCrossfading = false, isTrackReadyForProgress = false) }
-            isInternalTransition = false
+        val controller = awaitMediaController(timeoutMs = 5_000L) ?: run {
+            if (token == transitionToken) {
+                isInternalTransition = false
+                isCrossfading = false
+                targetPlayWhenReady = false
+                isUserPaused = true
+                _state.update {
+                    it.copy(
+                        isExtracting = false,
+                        isCrossfading = false,
+                        isPlaying = false,
+                        playWhenReady = false,
+                        isUserPaused = true,
+                        isTrackReadyForProgress = false,
+                        errorMessage = "Playback service unavailable. Tap play to retry."
+                    )
+                }
+            }
             return
         }
         if (token != transitionToken || isShuttingDownForTaskRemoval) return
@@ -1424,6 +1662,10 @@ class PlayerController(
         } else 0L
 
         fadeJob?.cancel()
+        pendingFadeInDeferred?.cancel()
+        pendingFadeInDeferred = null
+        pendingFadeInToken = 0L
+
         if (fadeMs > 0L) {
             isCrossfading = true
             _state.update {
@@ -1435,63 +1677,95 @@ class PlayerController(
             }
             logSkipDebug("crossfade_start", mediaItem.mediaId, startPositionMs)
             fadeJob = scope.launch {
-                val steps = 8
-                for (i in steps downTo 1) {
-                    if (token != transitionToken || isShuttingDownForTaskRemoval) {
-                        isCrossfading = false
-                        return@launch
+                val readySignal = CompletableDeferred<Unit>()
+                try {
+                    val steps = 8
+                    for (i in steps downTo 1) {
+                        if (token != transitionToken || isShuttingDownForTaskRemoval) return@launch
+                        controller.volume = i.toFloat() / steps.toFloat()
+                        delay(fadeMs / steps)
                     }
-                    controller.volume = i.toFloat() / steps.toFloat()
-                    delay(fadeMs / steps)
-                }
-                if (token != transitionToken || isShuttingDownForTaskRemoval) {
-                    isCrossfading = false
-                    return@launch
-                }
-                // Check latest pause intent so a pause tapped during extraction/crossfade prepares paused.
-                val playIntent = targetPlayWhenReady && !isUserPaused
-                appliedTransitionToken = token
-                isCrossfading = false
-                controller.setMediaItem(mediaItem, startPositionMs)
-                controller.prepare()
-                controller.playWhenReady = playIntent
-                if (playIntent) {
-                    lastTickTimeMs = System.currentTimeMillis()
-                } else {
-                    lastTickTimeMs = 0L
-                    isInternalTransition = false
-                }
-                _state.update {
-                    it.copy(
-                        isCrossfading = false,
-                        isExtracting = false,
-                        playWhenReady = playIntent,
-                        isUserPaused = !playIntent,
-                        isTrackReadyForProgress = false
-                    )
-                }
-                logSkipDebug("media_item_applied_crossfade", mediaItem.mediaId, startPositionMs)
-                for (i in 1..steps) {
                     if (token != transitionToken || isShuttingDownForTaskRemoval) return@launch
-                    controller.volume = i.toFloat() / steps.toFloat()
-                    delay(fadeMs / steps)
+
+                    // Check latest pause intent so a pause tapped during extraction/crossfade prepares paused.
+                    val playIntent = targetPlayWhenReady && !isUserPaused
+                    controller.volume = if (playIntent) 0f else 1f
+                    pendingFadeInToken = if (playIntent) token else 0L
+                    pendingFadeInDeferred = if (playIntent) readySignal else null
+                    appliedTransitionToken = token
+                    isInternalTransition = true
+                    try {
+                        controller.setMediaItem(mediaItem, startPositionMs)
+                        controller.prepare()
+                        controller.playWhenReady = playIntent
+                    } finally {
+                        isInternalTransition = false
+                    }
+                    if (playIntent) {
+                        lastTickTimeMs = System.currentTimeMillis()
+                    } else {
+                        lastTickTimeMs = 0L
+                    }
+                    _state.update {
+                        it.copy(
+                            isCrossfading = playIntent,
+                            isExtracting = false,
+                            playWhenReady = playIntent,
+                            isUserPaused = !playIntent,
+                            isTrackReadyForProgress = false
+                        )
+                    }
+                    logSkipDebug("media_item_applied_crossfade", mediaItem.mediaId, startPositionMs)
+
+                    if (playIntent) {
+                        // Begin fade-in only once STATE_READY arrives for the active transitionToken.
+                        withTimeoutOrNull(4_000L) { readySignal.await() }
+                        if (token != transitionToken || isShuttingDownForTaskRemoval || !(targetPlayWhenReady && !isUserPaused)) {
+                            return@launch
+                        }
+                        isCrossfading = false
+                        _state.update { it.copy(isCrossfading = false) }
+                        for (i in 1..steps) {
+                            if (token != transitionToken || isShuttingDownForTaskRemoval || !(targetPlayWhenReady && !isUserPaused)) {
+                                return@launch
+                            }
+                            controller.volume = i.toFloat() / steps.toFloat()
+                            delay(fadeMs / steps)
+                        }
+                    }
+                } finally {
+                    withContext(NonCancellable) {
+                        runCatching { controller.volume = 1f }
+                        if (pendingFadeInToken == token) {
+                            pendingFadeInToken = 0L
+                            pendingFadeInDeferred = null
+                        }
+                        if (token == transitionToken) {
+                            isCrossfading = false
+                            isInternalTransition = false
+                            _state.update { if (it.isCrossfading) it.copy(isCrossfading = false) else it }
+                        }
+                    }
                 }
-                controller.volume = 1f
             }
         } else {
             // Check latest pause intent so a pause tapped during extraction prepares paused instead of auto-playing.
             val playIntent = targetPlayWhenReady && !isUserPaused
-            controller.volume = 1f
+            runCatching { controller.volume = 1f }
             appliedTransitionToken = token
             isCrossfading = false
-            controller.setMediaItem(mediaItem, startPositionMs)
-            controller.prepare()
-            controller.playWhenReady = playIntent
+            isInternalTransition = true
+            try {
+                controller.setMediaItem(mediaItem, startPositionMs)
+                controller.prepare()
+                controller.playWhenReady = playIntent
+            } finally {
+                isInternalTransition = false
+            }
             if (playIntent) {
                 lastTickTimeMs = System.currentTimeMillis()
             } else {
                 lastTickTimeMs = 0L
-                isInternalTransition = false
             }
             _state.update {
                 it.copy(
@@ -1562,26 +1836,51 @@ class PlayerController(
         val s = _state.value
         when {
             s.repeatMode == RepeatMode.ONE && s.currentTrack != null -> {
+                autoplayAdvanceToken += 1L
+                autoplayAdvanceJob?.cancel()
+                autoplayAdvanceJob = null
                 commitCurrentSession()
-                isInternalTransition = true
                 targetPlayWhenReady = true
                 isUserPaused = false
+                pendingSeekTargetMs = null
+                pendingSeekSetAtMs = 0L
+                lastKnownPositionMs = 0L
                 pendingStartPositionMs = 0L
-                mediaController?.seekTo(0L)
-                mediaController?.play()
+                _playbackProgress.update {
+                    it.copy(
+                        trackId = s.currentTrack.id,
+                        positionMs = 0L,
+                        positionTimestampMs = SystemClock.elapsedRealtime()
+                    )
+                }
+                isInternalTransition = true
+                try {
+                    mediaController?.seekTo(0L)
+                    mediaController?.play()
+                } finally {
+                    isInternalTransition = false
+                }
             }
-            s.currentIndex + 1 < s.queue.size -> {
+            s.currentIndex + 1 < s.queue.size || (s.shuffleEnabled && nextShuffledQueueIndex(s.currentIndex, s.queue.size) != null) -> {
                 skipToNext()
             }
             s.repeatMode == RepeatMode.ALL && s.queue.isNotEmpty() -> {
-                jumpToQueueIndex(0)
+                val target = if (s.shuffleEnabled) {
+                    rebuildShuffledOrder(s.queue.size, s.currentIndex)
+                    shuffledOrder.getOrNull(1) ?: 0
+                } else 0
+                jumpToQueueIndex(target)
             }
             s.autoplayEnabled && !s.playbackScope.isCollectionScoped && networkMonitor.isOnline.value -> {
-                isInternalTransition = true
-                scope.launch {
+                autoplayAdvanceJob?.cancel()
+                val advanceToken = ++autoplayAdvanceToken
+                autoplayAdvanceJob = scope.launch {
                     val appended = appendAutoplayBatch()
-                    if (appended) skipToNext()
-                    else {
+                    if (advanceToken != autoplayAdvanceToken) return@launch
+                    val fresh = _state.value
+                    if (appended && fresh.currentIndex + 1 < fresh.queue.size) {
+                        jumpToQueueIndex(fresh.currentIndex + 1)
+                    } else if (!appended) {
                         isInternalTransition = false
                         targetPlayWhenReady = false
                         isUserPaused = true
@@ -1624,14 +1923,14 @@ class PlayerController(
         }
     }
 
-    private suspend fun appendAutoplayBatch(): Boolean {
+    private suspend fun appendAutoplayBatch(): Boolean = autoplayMutex.withLock {
         val snapshot = _state.value
-        if (snapshot.playbackScope.isCollectionScoped) return false
+        if (snapshot.playbackScope.isCollectionScoped) return@withLock false
         val currentQueue = snapshot.queue
         val excludeIds = currentQueue.map { it.id }.toSet()
         val prefs = preferencesManager.preferences.first()
 
-        val seedTrack = snapshot.currentTrack ?: currentQueue.lastOrNull() ?: return false
+        val seedTrack = snapshot.currentTrack ?: currentQueue.lastOrNull() ?: return@withLock false
         val seedId = activeMixSeedId ?: seedTrack.id
         val mode = prefs.contentSourceMode
         musicRepository.contentSourceMode = mode
@@ -1734,10 +2033,16 @@ class PlayerController(
             }
         }
 
-        if (picked.isEmpty()) return false
-        _state.update { it.copy(queue = it.queue + picked) }
+        if (picked.isEmpty()) return@withLock false
+        _state.update { cur ->
+            val merged = cur.queue + picked
+            if (cur.shuffleEnabled) {
+                appendIndicesToShuffledOrder(cur.queue.size, picked.size, merged.size, cur.currentIndex)
+            }
+            cur.copy(queue = merged)
+        }
         triggerPreloadForCurrentQueue()
-        return true
+        return@withLock true
     }
 
     // ── Sleep Timer ──
@@ -1808,7 +2113,6 @@ class PlayerController(
             // Reconnect after Recents teardown and re-extract/resume at saved position.
             targetPlayWhenReady = true
             isUserPaused = false
-            isInternalTransition = true
             connectToService()
             if (progressJob?.isActive != true) startProgressTicker()
             playTrackInternal(
@@ -1822,7 +2126,6 @@ class PlayerController(
         if (_state.value.errorMessage != null) {
             targetPlayWhenReady = true
             isUserPaused = false
-            isInternalTransition = true
             playTrackInternal(track, forceRefresh = true, startPositionMs = lastKnownPositionMs.coerceAtLeast(0L))
             return
         }
@@ -1862,7 +2165,6 @@ class PlayerController(
                 appliedTransitionToken != transitionToken
             ) {
                 // Force refresh so any expired YouTube audio URL re-extracts cleanly and resumes at lastKnownPositionMs.
-                isInternalTransition = true
                 playTrackInternal(
                     track = track,
                     forceRefresh = true,
@@ -1919,11 +2221,13 @@ class PlayerController(
     }
 
     fun skipToNext() {
+        autoplayAdvanceToken += 1L
+        autoplayAdvanceJob?.cancel()
+        autoplayAdvanceJob = null
         val s = _state.value
         if (s.queue.isEmpty()) return
         val nextIndex = if (s.shuffleEnabled && s.queue.size > 1) {
-            val candidates = s.queue.indices.filter { it != s.currentIndex }
-            candidates.random()
+            nextShuffledQueueIndex(s.currentIndex, s.queue.size) ?: -1
         } else {
             s.currentIndex + 1
         }
@@ -1931,18 +2235,28 @@ class PlayerController(
         if (nextIndex in s.queue.indices) {
             jumpToQueueIndex(nextIndex)
         } else if (s.repeatMode == RepeatMode.ALL) {
-            jumpToQueueIndex(0)
+            val wrapIndex = if (s.shuffleEnabled && s.queue.size > 1) {
+                rebuildShuffledOrder(s.queue.size, s.currentIndex)
+                shuffledOrder.getOrNull(1) ?: 0
+            } else 0
+            jumpToQueueIndex(wrapIndex)
         } else if (s.autoplayEnabled && !s.playbackScope.isCollectionScoped && networkMonitor.isOnline.value) {
-            scope.launch {
+            val advanceToken = ++autoplayAdvanceToken
+            autoplayAdvanceJob = scope.launch {
                 val added = appendAutoplayBatch()
-                if (added && s.currentIndex + 1 < _state.value.queue.size) {
-                    jumpToQueueIndex(s.currentIndex + 1)
+                if (advanceToken != autoplayAdvanceToken) return@launch
+                val fresh = _state.value
+                if (added && fresh.currentIndex + 1 < fresh.queue.size) {
+                    jumpToQueueIndex(fresh.currentIndex + 1)
                 }
             }
         }
     }
 
     fun skipToPrevious() {
+        autoplayAdvanceToken += 1L
+        autoplayAdvanceJob?.cancel()
+        autoplayAdvanceJob = null
         val activeTrackId = _state.value.currentTrack?.id
         val pos = mediaController
             ?.takeIf { activeTrackId != null && it.currentMediaItem?.mediaId == activeTrackId }
@@ -1953,17 +2267,31 @@ class PlayerController(
             return
         }
         val s = _state.value
-        if (s.currentIndex > 0) {
-            jumpToQueueIndex(s.currentIndex - 1)
+        val prevIndex = if (s.shuffleEnabled && s.queue.size > 1) {
+            previousShuffledQueueIndex(s.currentIndex, s.queue.size) ?: -1
+        } else {
+            s.currentIndex - 1
+        }
+        if (prevIndex in s.queue.indices) {
+            jumpToQueueIndex(prevIndex)
         } else if (s.repeatMode == RepeatMode.ALL && s.queue.isNotEmpty()) {
-            jumpToQueueIndex(s.queue.lastIndex)
+            val wrapPrev = if (s.shuffleEnabled) shuffledOrder.lastOrNull() ?: s.queue.lastIndex else s.queue.lastIndex
+            jumpToQueueIndex(wrapPrev)
         } else {
             seekTo(0L)
         }
     }
 
     fun toggleShuffle() {
-        _state.update { it.copy(shuffleEnabled = !it.shuffleEnabled) }
+        _state.update { s ->
+            val next = !s.shuffleEnabled
+            if (next) {
+                rebuildShuffledOrder(s.queue.size, s.currentIndex)
+            } else {
+                shuffledOrder = emptyList()
+            }
+            s.copy(shuffleEnabled = next)
+        }
         triggerPreloadForCurrentQueue()
     }
 
@@ -1988,7 +2316,6 @@ class PlayerController(
         reExtractAttempts = 0
         targetPlayWhenReady = true
         isUserPaused = false
-        isInternalTransition = true
         playTrackInternal(track, forceRefresh = true, startPositionMs = lastKnownPositionMs)
     }
 
@@ -2072,9 +2399,12 @@ class PlayerController(
         extractJob?.cancel()
         lyricsJob?.cancel()
         autoplayJob?.cancel()
+        autoplayAdvanceJob?.cancel()
+        forcedSnapshotJob?.cancel()
         mixSeedJob?.cancel()
         radioFetchJob?.cancel()
         fadeJob?.cancel()
+        pendingFadeInDeferred?.cancel()
         sleepTimerJob?.cancel()
         queuePreloader.cancelAll()
         mediaController?.removeListener(playerListener)

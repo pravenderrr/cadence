@@ -6,13 +6,14 @@ import com.cadence.music.data.local.CadenceDao
 import com.cadence.music.data.model.LyricLine
 import com.cadence.music.data.model.LyricsResult
 import com.cadence.music.data.model.Track
+import com.cadence.music.util.TrackContentFilter
+import com.cadence.music.util.suspendRunCatching
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
-import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.regex.Pattern
 
@@ -28,15 +29,15 @@ class LyricsRepository(
 ) {
     private val cacheLock = Any()
     private val memoryCache: MutableMap<String, LyricsResult> =
-        Collections.synchronizedMap(object : LinkedHashMap<String, LyricsResult>(64, 0.75f, true) {
+        object : LinkedHashMap<String, LyricsResult>(64, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LyricsResult>?): Boolean =
                 size > MAX_MEMORY_CACHE_ENTRIES
-        })
+        }
     private val negativeCache: MutableMap<String, Long> =
-        Collections.synchronizedMap(object : LinkedHashMap<String, Long>(64, 0.75f, true) {
+        object : LinkedHashMap<String, Long>(64, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
                 size > MAX_NEGATIVE_CACHE_ENTRIES
-        })
+        }
 
     fun clearMemoryCache() {
         synchronized(cacheLock) {
@@ -46,8 +47,8 @@ class LyricsRepository(
     }
 
     suspend fun getLyrics(track: Track): LyricsResult = withContext(Dispatchers.IO) {
-        val cleanTitle = cleanTrackTitle(track.title)
         val cleanArtist = cleanArtistName(track.artist)
+        val cleanTitle = cleanTrackTitle(track.title, cleanArtist)
         val cacheKey = "${cleanArtist.lowercase()}::${cleanTitle.lowercase()}"
         val now = clockMs()
 
@@ -94,7 +95,7 @@ class LyricsRepository(
             .build()
 
         var shouldNegativeCache = false
-        val result = runCatching {
+        val result = suspendRunCatching {
             okHttpClient.newCall(request).execute().use { response ->
                 if (response.code == 404) {
                     shouldNegativeCache = true
@@ -167,8 +168,12 @@ class LyricsRepository(
     fun parseLrc(rawLrc: String): List<LyricLine> {
         val lines = mutableListOf<LyricLine>()
         rawLrc.lineSequence().forEach { rawLine ->
-            val matcher = lrcLinePattern.matcher(rawLine.trim())
-            if (matcher.matches()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty()) return@forEach
+            val timestamps = mutableListOf<Long>()
+            val matcher = lrcTimestampPattern.matcher(trimmed)
+            var lastEnd = 0
+            while (matcher.find() && matcher.start() == lastEnd) {
                 val min = matcher.group(1)?.toLongOrNull() ?: 0L
                 val sec = matcher.group(2)?.toLongOrNull() ?: 0L
                 val fracRaw = matcher.group(3).orEmpty()
@@ -178,25 +183,38 @@ class LyricsRepository(
                     3 -> fracRaw.toLongOrNull() ?: 0L
                     else -> 0L
                 }
-                val text = matcher.group(4).orEmpty().trim()
-                val timestampMs = (min * 60_000L) + (sec * 1_000L) + millis
+                timestamps.add((min * 60_000L) + (sec * 1_000L) + millis)
+                lastEnd = matcher.end()
+            }
+            if (timestamps.isNotEmpty()) {
+                val text = trimmed.substring(lastEnd).trim()
                 if (text.isNotEmpty()) {
-                    lines.add(LyricLine(timestampMs, text))
+                    for (ts in timestamps) {
+                        lines.add(LyricLine(ts, text))
+                    }
                 }
             }
         }
         return lines.sortedBy { it.timeMs }
     }
 
-    private fun cleanTrackTitle(raw: String): String {
+    internal fun cleanTrackTitle(raw: String, artist: String = ""): String {
         var cleaned = raw.trim()
-        if (cleaned.contains(" - ")) {
+        if (cleaned.contains(" - ") && artist.isNotBlank()) {
             val parts = cleaned.split(" - ", limit = 2)
-            if (parts.size == 2 && parts[1].length >= 2) {
-                cleaned = parts[1].trim()
+            val left = parts[0].trim()
+            val right = parts[1].trim()
+            val normLeft = left.lowercase()
+            val normArtist = artist.trim().lowercase()
+            if (right.length >= 2 && normLeft.isNotEmpty() &&
+                (normLeft == normArtist || normLeft.contains(normArtist) || normArtist.contains(normLeft))
+            ) {
+                cleaned = right
             }
         }
-        cleaned = titleCleanPattern.matcher(cleaned).replaceAll("").trim()
+        cleaned = cleaned.replace(TrackContentFilter.videoNoiseStripRegex, " ")
+        cleaned = featBracketPattern.matcher(cleaned).replaceAll(" ")
+        cleaned = whitespaceRegex.matcher(cleaned).replaceAll(" ").trim()
         return cleaned.ifBlank { raw.trim() }
     }
 
@@ -213,11 +231,12 @@ class LyricsRepository(
         const val MAX_NEGATIVE_CACHE_ENTRIES = 120
         const val NEGATIVE_CACHE_TTL_MS = 6L * 60 * 60 * 1000L
 
-        private val lrcLinePattern = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:[.:](\\d{1,3}))?](.*)")
-        private val titleCleanPattern = Pattern.compile(
-            "\\s*[(\\[](official|lyric|audio|video|hd|4k|hq|mv|visualizer|music video|feat\\.?[^)\\]]*)[)\\]]",
+        private val lrcTimestampPattern = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:[.:](\\d{1,3}))?]")
+        private val featBracketPattern = Pattern.compile(
+            "\\s*[(\\[](feat\\.?[^)\\]]*)[)\\]]",
             Pattern.CASE_INSENSITIVE
         )
+        private val whitespaceRegex = Pattern.compile("\\s+")
         private val topicSuffixRegex = Regex("\\s*-\\s*Topic$", RegexOption.IGNORE_CASE)
         private val vevoSuffixRegex = Regex("\\s*VEVO$", RegexOption.IGNORE_CASE)
     }

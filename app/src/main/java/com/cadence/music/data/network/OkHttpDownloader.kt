@@ -104,19 +104,30 @@ class OkHttpDownloader private constructor(
                 h == "youtu.be" || h.endsWith(".youtu.be")
         }
 
+        internal fun parseCookies(headerValue: String, url: HttpUrl): List<Cookie> {
+            if (headerValue.isBlank()) return emptyList()
+            return headerValue.split(';')
+                .mapNotNull { part ->
+                    val trimmed = part.trim()
+                    if (trimmed.isEmpty() || !trimmed.contains('=')) null
+                    else Cookie.parse(url, trimmed)
+                }
+        }
+
         fun createShared(): OkHttpDownloader {
-            val memoryCookies = ConcurrentHashMap<String, MutableList<Cookie>>()
+            val cookieLock = Any()
+            val memoryCookies = object : LinkedHashMap<String, MutableList<Cookie>>(MAX_COOKIE_HOSTS + 1, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MutableList<Cookie>>?): Boolean =
+                    size > MAX_COOKIE_HOSTS
+            }
             val dynamicCookiesRef = java.util.concurrent.atomic.AtomicReference<ConcurrentHashMap<String, String>?>(null)
 
             val cookieJar = object : CookieJar {
                 override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-                    val host = url.host
-                    if (memoryCookies.size >= MAX_COOKIE_HOSTS && !memoryCookies.containsKey(host)) {
-                        val evictKey = memoryCookies.keys.firstOrNull { !isYouTubeHost(it) }
-                        if (evictKey != null) memoryCookies.remove(evictKey)
-                    }
-                    val existing = memoryCookies.getOrPut(host) { mutableListOf() }
-                    synchronized(existing) {
+                    if (cookies.isEmpty()) return
+                    val host = url.host.lowercase()
+                    synchronized(cookieLock) {
+                        val existing = memoryCookies.computeIfAbsent(host) { mutableListOf() }
                         cookies.forEach { incoming ->
                             existing.removeAll { it.name == incoming.name }
                             existing.add(incoming)
@@ -136,12 +147,38 @@ class OkHttpDownloader private constructor(
                 override fun loadForRequest(url: HttpUrl): List<Cookie> {
                     if (!isYouTubeHost(url.host)) return emptyList()
                     val now = System.currentTimeMillis()
-                    return memoryCookies[url.host]?.let { list ->
-                        synchronized(list) {
+                    val host = url.host.lowercase()
+                    val merged = LinkedHashMap<String, Cookie>()
+
+                    // 1. Baseline YouTube consent cookies (CONSENT / SOCS) strictly for YouTube hosts.
+                    parseCookies(AppConfig.YOUTUBE_CONSENT_COOKIE, url).forEach { cookie ->
+                        merged[cookie.name] = cookie
+                    }
+
+                    // 2. Stored non-expired host cookies (do not overwrite protected CONSENT/SOCS).
+                    synchronized(cookieLock) {
+                        val list = memoryCookies[host]
+                        if (list != null) {
                             list.removeAll { it.expiresAt < now && it.name !in PROTECTED_COOKIE_NAMES }
-                            list.toList()
+                            list.forEach { cookie ->
+                                if (cookie.name !in PROTECTED_COOKIE_NAMES) {
+                                    merged[cookie.name] = cookie
+                                }
+                            }
+                            if (list.isEmpty()) {
+                                memoryCookies.remove(host)
+                            }
                         }
-                    } ?: emptyList()
+                    }
+
+                    // 3. Dynamic session cookies supplied explicitly by the downloader.
+                    dynamicCookiesRef.get()?.values?.forEach { raw ->
+                        parseCookies(raw, url).forEach { cookie ->
+                            merged[cookie.name] = cookie
+                        }
+                    }
+
+                    return merged.values.toList()
                 }
             }
 
@@ -162,13 +199,6 @@ class OkHttpDownloader private constructor(
                     if (original.header("Accept-Language") == null) {
                         reqBuilder.header("Accept-Language", AppConfig.ACCEPT_LANGUAGE)
                     }
-                    // Single source of truth: cookies are injected strictly for YouTube/GoogleVideo hosts.
-                    val host = original.url.host
-                    if (original.header("Cookie") == null && isYouTubeHost(host)) {
-                        val parts = mutableListOf(AppConfig.YOUTUBE_CONSENT_COOKIE)
-                        dynamicCookiesRef.get()?.values?.forEach { if (it.isNotBlank()) parts.add(it) }
-                        reqBuilder.header("Cookie", parts.joinToString("; "))
-                    }
                     chain.proceed(reqBuilder.build())
                 }
                 .build()
@@ -181,7 +211,7 @@ class OkHttpDownloader private constructor(
         /**
          * Dedicated media-download client tuned for parallel byte-range transfers:
          * larger ConnectionPool and per-host concurrency (12 vs OkHttp default 5),
-         * generous read timeout, no injected mismatched headers/cookies.
+         * generous read timeout, matching User-Agent/Accept-Language without cookies.
          */
         fun createDownloadClient(): OkHttpClient {
             val dispatcher = Dispatcher().apply {
@@ -202,6 +232,17 @@ class OkHttpDownloader private constructor(
                 .followRedirects(true)
                 .followSslRedirects(true)
                 .retryOnConnectionFailure(true)
+                .addInterceptor { chain ->
+                    val original = chain.request()
+                    val reqBuilder = original.newBuilder()
+                    if (original.header("User-Agent") == null) {
+                        reqBuilder.header("User-Agent", AppConfig.USER_AGENT)
+                    }
+                    if (original.header("Accept-Language") == null) {
+                        reqBuilder.header("Accept-Language", AppConfig.ACCEPT_LANGUAGE)
+                    }
+                    chain.proceed(reqBuilder.build())
+                }
                 .build()
         }
     }

@@ -59,8 +59,16 @@ object TrackContentFilter {
         option = RegexOption.IGNORE_CASE
     )
 
-    private val videoNoiseStripRegex = Regex(
+    internal val videoNoiseStripRegex = Regex(
         pattern = """\s*[\(\[\{](official\s*(music\s*)?video|full\s*video|music\s*video|m/?v|official\s*audio|lyric(al|s)?\s*video|official\s*visualizer|visualizer|performance\s*video|dance\s*practice|hd\s*video|4k\s*video|hd|4k|status\s*video|video\s*song)[\)\]\}]""",
+        option = RegexOption.IGNORE_CASE
+    )
+
+    private val nonMusicNoiseRegex = Regex(
+        pattern = AppConfig.NON_MUSIC_BLOCKED_KEYWORDS
+            .joinToString(separator = "|", prefix = """(?<!\w)(?:""", postfix = """)(?!\w)""") {
+                Regex.escape(it.trim())
+            },
         option = RegexOption.IGNORE_CASE
     )
 
@@ -72,8 +80,8 @@ object TrackContentFilter {
         artist.trim().endsWith(" - Topic", ignoreCase = true)
 
     fun isNonMusicNoise(title: String): Boolean {
-        val lower = title.lowercase()
-        return AppConfig.NON_MUSIC_BLOCKED_KEYWORDS.any { lower.contains(it) }
+        if (title.isBlank()) return false
+        return nonMusicNoiseRegex.containsMatchIn(title)
     }
 
     fun isMusicVideoTitle(title: String): Boolean {
@@ -113,7 +121,7 @@ object TrackContentFilter {
             return FilterDecision(false, ContentDropReason.DURATION)
         }
         val durationSec = item.duration
-        if (durationSec in 0L..24L) {
+        if (durationSec in 1L..24L) {
             return FilterDecision(false, ContentDropReason.DURATION)
         }
         if (durationSec > 1200L) {
@@ -179,10 +187,7 @@ object TrackContentFilter {
 
         // 3. Verified songs endpoint keeps legitimate label/VEVO tracks unless clearly a video title
         val topicSignal = isTopicUploader(artist)
-        if (!fromMusicSongsEndpoint && isMusicVideoTitle(title)) {
-            return FilterDecision(false, if (isCacheRead) ContentDropReason.CACHE_PRUNED else ContentDropReason.TITLE_PATTERN)
-        }
-        if (fromMusicSongsEndpoint && isMusicVideoTitle(title)) {
+        if (isMusicVideoTitle(title)) {
             return FilterDecision(false, if (isCacheRead) ContentDropReason.CACHE_PRUNED else ContentDropReason.TITLE_PATTERN)
         }
 

@@ -6,13 +6,19 @@ import com.cadence.music.config.AppConfig
 import com.cadence.music.data.model.ExtractedStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -20,7 +26,9 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicLongArray
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.ceil
@@ -205,12 +213,15 @@ class ParallelRangeDownloader(
         val chunkSize = AppConfig.DOWNLOAD_CHUNK_BYTES
         val chunkCount = ceil(originalTotalBytes.toDouble() / chunkSize.toDouble()).toInt().coerceAtLeast(1)
         val streamRef = AtomicReference(initialStream)
-        val refreshed403 = java.util.concurrent.atomic.AtomicBoolean(hasRefreshed403Init)
-        val restartFromZero = java.util.concurrent.atomic.AtomicBoolean(false)
+        val refreshMutex = Mutex()
+        val hasRefreshed403 = AtomicBoolean(hasRefreshed403Init)
+        val refreshFailed = AtomicBoolean(false)
+        val streamVersion = AtomicInteger(0)
+        val restartFromZero = AtomicBoolean(false)
         val lastStatus = AtomicInteger(206)
         val protocolRef = AtomicReference(initialProtocol)
         val chunkProgress = AtomicLongArray(chunkCount)
-        val fallbackNeeded = java.util.concurrent.atomic.AtomicBoolean(false)
+        val fallbackNeeded = AtomicBoolean(false)
 
         // Pre-allocate exact file size inside cacheDir staging file (after space check)
         ensureSufficientSpace(destFile.parentFile ?: destFile, originalTotalBytes * 2L)
@@ -263,6 +274,7 @@ class ParallelRangeDownloader(
                             while (attempt <= AppConfig.DOWNLOAD_MAX_RETRIES) {
                                 // Reset ONLY this chunk's counter on retry so progress never exceeds 100%
                                 chunkProgress.set(chunkIdx, 0L)
+                                val seenVersion = streamVersion.get()
                                 val url = streamRef.get().audioUrl
                                 val outcome = try {
                                     fetchChunk(
@@ -281,10 +293,15 @@ class ParallelRangeDownloader(
                                 } catch (ce: CancellationException) {
                                     throw ce
                                 } catch (_: Http403Exception) {
-                                    if (refreshed403.compareAndSet(false, true)) {
+                                    val canRetry = refreshMutex.withLock {
+                                        if (restartFromZero.get()) return@withLock false
+                                        if (streamVersion.get() > seenVersion) return@withLock true
+                                        if (refreshFailed.get() || hasRefreshed403.get()) return@withLock false
+                                        hasRefreshed403.set(true)
                                         val refreshed = onRefreshStream()
                                         if (refreshed == null) {
-                                            return@withPermit false
+                                            refreshFailed.set(true)
+                                            return@withLock false
                                         }
                                         val refreshedProbe = probeRange(refreshed.audioUrl)
                                         val matchesIdentity =
@@ -293,14 +310,18 @@ class ParallelRangeDownloader(
                                                 refreshedProbe.totalBytes == originalTotalBytes
                                         if (matchesIdentity) {
                                             streamRef.set(refreshed)
+                                            streamVersion.incrementAndGet()
                                             chunkRetries.incrementAndGet()
-                                            attempt++
-                                            continue
+                                            true
                                         } else {
                                             // Stream metadata/size changed -> discard partial temp & restart from 0
                                             restartFromZero.set(true)
-                                            return@withPermit false
+                                            false
                                         }
+                                    }
+                                    if (canRetry) {
+                                        attempt++
+                                        continue
                                     } else {
                                         return@withPermit false
                                     }
@@ -386,7 +407,7 @@ class ParallelRangeDownloader(
 
     private class RangeMismatchException : IOException("Content-Range mismatch")
 
-    private fun fetchChunk(
+    private suspend fun fetchChunk(
         url: String,
         destFile: File,
         rangeStart: Long,
@@ -398,7 +419,7 @@ class ParallelRangeDownloader(
         protocolRef: AtomicReference<String>,
         lastStatus: AtomicInteger,
         onProgress: () -> Unit
-    ): Boolean {
+    ): Boolean = coroutineScope {
         val req = Request.Builder()
             .url(url)
             .header("Accept-Encoding", "identity")
@@ -406,64 +427,87 @@ class ParallelRangeDownloader(
             .get()
             .build()
 
-        client.newCall(req).execute().use { res ->
-            lastStatus.set(res.code)
-            protocolRef.set(res.protocol.toString())
-            if (res.code == 403) throw Http403Exception()
-            if (res.code != 206) throw RangeMismatchException()
-
-            val cr = parseContentRange(res.header("Content-Range"))
-                ?: throw RangeMismatchException()
-            if (cr.start != rangeStart || (cr.total != null && cr.total != expectedTotalBytes)) {
-                throw RangeMismatchException()
+        val call = client.newCall(req)
+        val lastProgressMs = AtomicLong(SystemClock.elapsedRealtime())
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { call.cancel() }
+        }
+        val watchdog = launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(1_000L)
+                if (SystemClock.elapsedRealtime() - lastProgressMs.get() >= AppConfig.DOWNLOAD_STALL_WINDOW_MS) {
+                    runCatching { call.cancel() }
+                    break
+                }
             }
+        }
 
-            val body = res.body ?: return false
-            val buffer = ByteArray(64 * 1024)
-            val byteBuf = ByteBuffer.wrap(buffer)
-            var bytesReadTotal = 0L
-            var windowStart = SystemClock.elapsedRealtime()
-            var windowBytes = 0L
+        try {
+            call.execute().use { res ->
+                lastProgressMs.set(SystemClock.elapsedRealtime())
+                lastStatus.set(res.code)
+                protocolRef.set(res.protocol.toString())
+                if (res.code == 403) throw Http403Exception()
+                if (res.code == 200 || res.code == 416) throw RangeMismatchException()
+                if (res.code != 206) return@use false // 429 / 5xx / transient -> retry just this chunk
 
-            // Independent RandomAccessFile / FileChannel handle per worker (safe concurrent offsets)
-            RandomAccessFile(destFile, "rw").use { raf ->
-                raf.channel.use { channel ->
-                    var writeOffset = rangeStart
-                    body.byteStream().use { input ->
-                        while (bytesReadTotal < expectedLen) {
-                            val toRead = minOf(buffer.size.toLong(), expectedLen - bytesReadTotal).toInt()
-                            val read = input.read(buffer, 0, toRead)
-                            if (read == -1) {
-                                // Early EOF before expectedChunkSize -> retryable chunk failure
-                                return false
-                            }
-                            byteBuf.position(0)
-                            byteBuf.limit(read)
-                            while (byteBuf.hasRemaining()) {
-                                val written = channel.write(byteBuf, writeOffset)
-                                writeOffset += written
-                            }
-                            bytesReadTotal += read
-                            windowBytes += read
-                            chunkProgress.set(chunkIdx, bytesReadTotal)
-                            onProgress()
+                val cr = parseContentRange(res.header("Content-Range"))
+                    ?: throw RangeMismatchException()
+                if (cr.start != rangeStart || (cr.total != null && cr.total != expectedTotalBytes)) {
+                    throw RangeMismatchException()
+                }
 
-                            val now = SystemClock.elapsedRealtime()
-                            val winMs = now - windowStart
-                            if (winMs >= AppConfig.DOWNLOAD_STALL_WINDOW_MS) {
-                                val bps = (windowBytes * 1000L) / winMs
-                                if (bps < AppConfig.DOWNLOAD_STALL_BYTES_PER_SEC) {
-                                    // Stalled socket -> retry chunk
-                                    return false
+                val body = res.body ?: return@use false
+                val buffer = ByteArray(64 * 1024)
+                val byteBuf = ByteBuffer.wrap(buffer)
+                var bytesReadTotal = 0L
+                var windowStart = SystemClock.elapsedRealtime()
+                var windowBytes = 0L
+
+                // Independent RandomAccessFile / FileChannel handle per worker (safe concurrent offsets)
+                RandomAccessFile(destFile, "rw").use { raf ->
+                    raf.channel.use { channel ->
+                        var writeOffset = rangeStart
+                        body.byteStream().use { input ->
+                            while (bytesReadTotal < expectedLen) {
+                                val toRead = minOf(buffer.size.toLong(), expectedLen - bytesReadTotal).toInt()
+                                val read = input.read(buffer, 0, toRead)
+                                if (read == -1) {
+                                    // Early EOF before expectedChunkSize -> retryable chunk failure
+                                    return@use false
                                 }
-                                windowStart = now
-                                windowBytes = 0L
+                                byteBuf.position(0)
+                                byteBuf.limit(read)
+                                while (byteBuf.hasRemaining()) {
+                                    val written = channel.write(byteBuf, writeOffset)
+                                    writeOffset += written
+                                }
+                                bytesReadTotal += read
+                                windowBytes += read
+                                val now = SystemClock.elapsedRealtime()
+                                lastProgressMs.set(now)
+                                chunkProgress.set(chunkIdx, bytesReadTotal)
+                                onProgress()
+
+                                val winMs = now - windowStart
+                                if (winMs >= AppConfig.DOWNLOAD_STALL_WINDOW_MS) {
+                                    val bps = (windowBytes * 1000L) / winMs
+                                    if (bps < AppConfig.DOWNLOAD_STALL_BYTES_PER_SEC) {
+                                        // Stalled socket -> retry chunk
+                                        return@use false
+                                    }
+                                    windowStart = now
+                                    windowBytes = 0L
+                                }
                             }
                         }
                     }
                 }
+                bytesReadTotal == expectedLen
             }
-            return bytesReadTotal == expectedLen
+        } finally {
+            watchdog.cancel()
+            cancelHandle?.dispose()
         }
     }
 

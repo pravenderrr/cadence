@@ -13,20 +13,16 @@ class PlaybackActionBridge {
     private val _isCurrentFavorite = MutableStateFlow(false)
     val isCurrentFavorite: StateFlow<Boolean> = _isCurrentFavorite.asStateFlow()
 
-    @Volatile
-    private var skipNextHandler: (() -> Unit)? = null
+    private data class BridgeHandlers(
+        val onSkipNext: () -> Unit,
+        val onSkipPrevious: () -> Unit,
+        val onToggleFavorite: () -> Unit,
+        val onTaskRemoved: ((positionMs: Long, durationMs: Long, wasPlaying: Boolean) -> Unit)? = null,
+        val onTaskRemovedFlush: (suspend (positionMs: Long, durationMs: Long) -> Unit)? = null
+    )
 
     @Volatile
-    private var skipPreviousHandler: (() -> Unit)? = null
-
-    @Volatile
-    private var toggleFavoriteHandler: (() -> Unit)? = null
-
-    @Volatile
-    private var taskRemovedHandler: ((positionMs: Long, durationMs: Long, wasPlaying: Boolean) -> Unit)? = null
-
-    @Volatile
-    private var taskRemovedFlushSuspend: (suspend (positionMs: Long, durationMs: Long) -> Unit)? = null
+    private var handlers: BridgeHandlers? = null
 
     fun registerHandlers(
         onSkipNext: () -> Unit,
@@ -35,19 +31,17 @@ class PlaybackActionBridge {
         onTaskRemoved: ((positionMs: Long, durationMs: Long, wasPlaying: Boolean) -> Unit)? = null,
         onTaskRemovedFlush: (suspend (positionMs: Long, durationMs: Long) -> Unit)? = null
     ) {
-        skipNextHandler = onSkipNext
-        skipPreviousHandler = onSkipPrevious
-        toggleFavoriteHandler = onToggleFavorite
-        taskRemovedHandler = onTaskRemoved
-        taskRemovedFlushSuspend = onTaskRemovedFlush
+        handlers = BridgeHandlers(
+            onSkipNext = onSkipNext,
+            onSkipPrevious = onSkipPrevious,
+            onToggleFavorite = onToggleFavorite,
+            onTaskRemoved = onTaskRemoved,
+            onTaskRemovedFlush = onTaskRemovedFlush
+        )
     }
 
     fun clearHandlers() {
-        skipNextHandler = null
-        skipPreviousHandler = null
-        toggleFavoriteHandler = null
-        taskRemovedHandler = null
-        taskRemovedFlushSuspend = null
+        handlers = null
     }
 
     fun setCurrentFavorite(isFavorite: Boolean) {
@@ -55,22 +49,22 @@ class PlaybackActionBridge {
     }
 
     fun dispatchSkipNext() {
-        skipNextHandler?.invoke()
+        handlers?.onSkipNext?.invoke()
     }
 
     fun dispatchSkipPrevious() {
-        skipPreviousHandler?.invoke()
+        handlers?.onSkipPrevious?.invoke()
     }
 
     fun dispatchToggleFavorite() {
-        toggleFavoriteHandler?.invoke()
+        handlers?.onToggleFavorite?.invoke()
     }
 
     fun dispatchTaskRemoved(positionMs: Long, durationMs: Long, wasPlaying: Boolean) {
-        taskRemovedHandler?.invoke(positionMs, durationMs, wasPlaying)
+        handlers?.onTaskRemoved?.invoke(positionMs, durationMs, wasPlaying)
     }
 
     suspend fun flushOnTaskRemoved(positionMs: Long, durationMs: Long) {
-        taskRemovedFlushSuspend?.invoke(positionMs, durationMs)
+        handlers?.onTaskRemovedFlush?.invoke(positionMs, durationMs)
     }
 }

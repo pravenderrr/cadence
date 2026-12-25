@@ -235,6 +235,9 @@ interface CadenceDao {
     @Query("SELECT artistKey FROM saved_artists")
     fun observeSavedArtistKeys(): Flow<List<String>>
 
+    @Query("SELECT * FROM saved_artists WHERE artistKey = :artistKey LIMIT 1")
+    suspend fun getSavedArtist(artistKey: String): SavedArtistEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSavedArtist(entity: SavedArtistEntity)
 

@@ -65,7 +65,7 @@ object ArtworkUrlResolver {
                         } else if (googleSizeSuffix.containsMatchIn(url)) {
                             url.replace(googleSizeSuffix, "=w$bw-h$bh-l90-rj")
                         } else {
-                            "$url=w$bw-h$bh-l90-rj"
+                            appendGoogleSizeSuffix(url, "=w$bw-h$bh-l90-rj")
                         }
                     }
                     ArtworkKind.AVATAR -> {
@@ -74,14 +74,14 @@ object ArtworkUrlResolver {
                                 url.replace(googleAvatarSizeToken, "=s$sq-c-k-c0x00ffffff-no-rj")
                             googleSizeSuffix.containsMatchIn(url) ->
                                 url.replace(googleSizeSuffix, "=w$sq-h$sq-l90-rj")
-                            else -> "$url=w$sq-h$sq-l90-rj"
+                            else -> appendGoogleSizeSuffix(url, "=w$sq-h$sq-l90-rj")
                         }
                     }
                     ArtworkKind.SQUARE -> {
                         if (googleSizeSuffix.containsMatchIn(url)) {
                             url.replace(googleSizeSuffix, "=w$sq-h$sq-l90-rj")
                         } else {
-                            "$url=w$sq-h$sq-l90-rj"
+                            appendGoogleSizeSuffix(url, "=w$sq-h$sq-l90-rj")
                         }
                     }
                 }
@@ -119,5 +119,19 @@ object ArtworkUrlResolver {
 
         candidates.add(originalUrl)
         return candidates.filter { it.isNotBlank() }.distinct()
+    }
+
+    private fun appendGoogleSizeSuffix(url: String, suffix: String): String {
+        val queryIdx = url.indexOf('?')
+        val hashIdx = url.indexOf('#')
+        val insertIdx = listOf(queryIdx, hashIdx)
+            .filter { it >= 0 }
+            .minOrNull()
+            ?: -1
+        return if (insertIdx >= 0) {
+            url.substring(0, insertIdx) + suffix + url.substring(insertIdx)
+        } else {
+            url + suffix
+        }
     }
 }

@@ -25,12 +25,15 @@ import android.util.Log
 import com.cadence.music.data.network.OkHttpDownloader
 import com.cadence.music.util.TrackContentFilter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -48,6 +51,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 data class DownloadTrackTelemetry(
     val trackId: String,
@@ -173,6 +177,8 @@ class OfflineDownloadManager(
     private val _messageEvent = MutableStateFlow<String?>(null)
     val messageEvent: StateFlow<String?> = _messageEvent.asStateFlow()
 
+    private val prefsInitialized = CompletableDeferred<Unit>()
+
     @Volatile
     private var latestWifiOnly: Boolean = AppConfig.DEFAULT_WIFI_ONLY_DOWNLOADS
 
@@ -188,8 +194,55 @@ class OfflineDownloadManager(
                 latestWifiOnly = prefs.wifiOnlyDownloads
                 latestDownloadQuality = prefs.downloadQuality
                 latestDownloadTreeUri = prefs.downloadTreeUri
+                if (!prefsInitialized.isCompleted) {
+                    prefsInitialized.complete(Unit)
+                }
             }
         }
+    }
+
+    private fun publishNotificationState(fallbackTitle: String = "") {
+        val count = activeCount.get().coerceAtLeast(0)
+        if (count <= 0) {
+            _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
+            return
+        }
+        val entries = _activeTelemetry.value.values.toList()
+        if (entries.isEmpty()) {
+            val prev = _notificationState.value
+            _notificationState.value = DownloadNotificationSnapshot(
+                activeCount = count,
+                currentTitle = fallbackTitle.ifBlank { prev.currentTitle },
+                progressPercent = 0,
+                isIndeterminate = true
+            )
+            return
+        }
+        val totalDownloaded = entries.sumOf { it.downloadedBytes.coerceAtLeast(0L) }
+        val allHaveTotals = entries.all { it.totalBytes > 0L }
+        val totalSize = if (allHaveTotals) entries.sumOf { it.totalBytes } else -1L
+        val totalSpeed = entries.sumOf { it.speedBytesPerSec.coerceAtLeast(0L) }
+        val progressPct = if (totalSize > 0L) {
+            ((totalDownloaded * 100L) / totalSize).toInt().coerceIn(0, 99)
+        } else {
+            entries.map { it.progressPercent }.average().toInt().coerceIn(0, 99)
+        }
+        val eta = if (totalSize > 0L && totalSpeed > 0L) {
+            (totalSize - totalDownloaded).coerceAtLeast(0L) / totalSpeed
+        } else {
+            -1L
+        }
+        val lead = entries.maxByOrNull { it.progressPercent }
+        _notificationState.value = DownloadNotificationSnapshot(
+            activeCount = count,
+            currentTitle = lead?.title?.ifBlank { fallbackTitle }.orEmpty().ifBlank { fallbackTitle },
+            progressPercent = progressPct,
+            isIndeterminate = totalSize <= 0L && entries.all { it.progressPercent == 0 },
+            speedBytesPerSec = totalSpeed,
+            downloadedBytes = totalDownloaded,
+            totalBytes = totalSize,
+            etaSeconds = eta
+        )
     }
 
     suspend fun pruneUnusedPermissions() {
@@ -210,11 +263,12 @@ class OfflineDownloadManager(
         collectionId: String = "",
         collectionTitle: String = ""
     ) {
-        if (latestWifiOnly && !networkMonitor.isWifiOrUnmetered.value) {
-            _messageEvent.value = "Wi-Fi only downloads is enabled in Settings."
-            return
-        }
         scope.launch {
+            prefsInitialized.await()
+            if (latestWifiOnly && !networkMonitor.isWifiOrUnmetered.value) {
+                _messageEvent.value = "Wi-Fi only downloads is enabled in Settings."
+                return@launch
+            }
             val existing = dao.getDownloadById(track.id)
             if (existing != null && existing.status == DownloadStatus.COMPLETED.name &&
                 LocalAudioStorage.exists(appContext, existing.localAudioPath)
@@ -234,11 +288,12 @@ class OfflineDownloadManager(
         collectionTitle: String
     ) {
         if (tracks.isEmpty()) return
-        if (latestWifiOnly && !networkMonitor.isWifiOrUnmetered.value) {
-            _messageEvent.value = "Wi-Fi only downloads is enabled in Settings."
-            return
-        }
         scope.launch {
+            prefsInitialized.await()
+            if (latestWifiOnly && !networkMonitor.isWifiOrUnmetered.value) {
+                _messageEvent.value = "Wi-Fi only downloads is enabled in Settings."
+                return@launch
+            }
             val uniqueTracks = tracks.distinctBy { it.id }
             val existingById = uniqueTracks.map { it.id }
                 .chunked(500)
@@ -274,10 +329,6 @@ class OfflineDownloadManager(
         collectionId: String,
         collectionTitle: String
     ) {
-        if (activeJobs[track.id]?.isActive == true) return
-        pausedTrackIds.remove(track.id)
-        cancelledTrackIds.remove(track.id)
-
         val entity = DownloadEntity(
             trackId = track.id,
             title = track.title,
@@ -292,20 +343,11 @@ class OfflineDownloadManager(
             collectionTitle = collectionTitle,
             downloadedAt = System.currentTimeMillis()
         )
-        dao.upsertDownload(entity)
 
-        val count = activeCount.incrementAndGet()
-        _notificationState.value = DownloadNotificationSnapshot(
-            activeCount = count,
-            currentTitle = track.title,
-            progressPercent = 0,
-            isIndeterminate = true
-        )
-        startForegroundServiceSafe()
-
-        val job = scope.launch {
+        lateinit var job: Job
+        job = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                performDownload(track, entity)
+                performDownload(track, entity, job)
             } catch (ce: CancellationException) {
                 val isUserCancel = cancelledTrackIds.remove(track.id)
                 pausedTrackIds.remove(track.id)
@@ -324,22 +366,52 @@ class OfflineDownloadManager(
                 }
             } finally {
                 withContext(NonCancellable) {
-                    activeJobs.remove(track.id)
+                    activeJobs.remove(track.id, job)
                     _activeTelemetry.update { it - track.id }
                     val remaining = activeCount.decrementAndGet().coerceAtLeast(0)
                     if (remaining == 0) {
                         _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
                         stopForegroundServiceSafe()
                     } else {
-                        _notificationState.value = _notificationState.value.copy(activeCount = remaining)
+                        publishNotificationState()
                     }
                 }
             }
         }
-        activeJobs[track.id] = job
+
+        // Atomically reserve slot BEFORE Room upsert so concurrent enqueue calls never race.
+        if (activeJobs.putIfAbsent(track.id, job) != null) {
+            job.cancel()
+            return
+        }
+        pausedTrackIds.remove(track.id)
+        cancelledTrackIds.remove(track.id)
+
+        var countIncremented = false
+        try {
+            dao.upsertDownload(entity)
+            activeCount.incrementAndGet()
+            countIncremented = true
+            publishNotificationState(fallbackTitle = track.title)
+            startForegroundServiceSafe()
+            job.start()
+        } catch (t: Throwable) {
+            activeJobs.remove(track.id, job)
+            job.cancel()
+            if (countIncremented) {
+                val remaining = activeCount.decrementAndGet().coerceAtLeast(0)
+                if (remaining == 0) {
+                    _notificationState.value = DownloadNotificationSnapshot(activeCount = 0)
+                    stopForegroundServiceSafe()
+                } else {
+                    publishNotificationState()
+                }
+            }
+            throw t
+        }
     }
 
-    private suspend fun performDownload(track: Track, seed: DownloadEntity) {
+    private suspend fun performDownload(track: Track, seed: DownloadEntity, currentJob: Job) {
         if (latestWifiOnly && !networkMonitor.isWifiOrUnmetered.value) {
             dao.updateDownloadProgress(track.id, DownloadStatus.PAUSED.name, 0)
             _messageEvent.value = "Paused: waiting for Wi-Fi connection."
@@ -374,9 +446,10 @@ class OfflineDownloadManager(
         val rawStageFile = File(stagingDir, "${safeId}_raw.$ext")
         val taggedStageFile = File(stagingDir, "${safeId}_tagged.$ext")
 
-        var lastUiUpdateMs = 0L
-        var lastUiPct = -1
-        var lastDbUpdateMs = 0L
+        val lastUiUpdateMs = AtomicLong(0L)
+        val lastUiPct = AtomicInteger(-1)
+        val lastDbUpdateMs = AtomicLong(0L)
+        val isTerminal = AtomicBoolean(false)
 
         try {
             // 1. Download audio bytes strictly inside cacheDir using parallel byte-range workers.
@@ -385,13 +458,8 @@ class OfflineDownloadManager(
                 if (taggedStageFile.exists()) taggedStageFile.delete()
 
                 dao.updateDownloadProgress(track.id, DownloadStatus.DOWNLOADING.name, 0)
-                lastDbUpdateMs = SystemClock.elapsedRealtime()
-                _notificationState.value = DownloadNotificationSnapshot(
-                    activeCount = activeCount.get().coerceAtLeast(1),
-                    currentTitle = track.title,
-                    progressPercent = 0,
-                    isIndeterminate = true
-                )
+                lastDbUpdateMs.set(SystemClock.elapsedRealtime())
+                publishNotificationState(fallbackTitle = track.title)
 
                 rangeDownloader.download(
                     initialStream = stream,
@@ -405,6 +473,7 @@ class OfflineDownloadManager(
                         ).getOrNull()
                     },
                     onProgress = { progress ->
+                        if (isTerminal.get()) return@download
                         val pct = if (progress.totalBytes > 0L) {
                             ((progress.downloadedBytes * 100L) / progress.totalBytes).toInt().coerceIn(0, 96)
                         } else {
@@ -417,11 +486,13 @@ class OfflineDownloadManager(
                             -1L
                         }
                         val now = SystemClock.elapsedRealtime()
-                        if (now - lastUiUpdateMs >= AppConfig.DOWNLOAD_UI_THROTTLE_MS ||
-                            pct - lastUiPct >= AppConfig.DOWNLOAD_PROGRESS_MIN_STEP
+                        val prevUiMs = lastUiUpdateMs.get()
+                        val prevUiPct = lastUiPct.get()
+                        if ((now - prevUiMs >= AppConfig.DOWNLOAD_UI_THROTTLE_MS ||
+                                pct - prevUiPct >= AppConfig.DOWNLOAD_PROGRESS_MIN_STEP) &&
+                            lastUiUpdateMs.compareAndSet(prevUiMs, now)
                         ) {
-                            lastUiUpdateMs = now
-                            lastUiPct = pct
+                            lastUiPct.set(pct)
                             val telemetry = DownloadTrackTelemetry(
                                 trackId = track.id,
                                 title = track.title,
@@ -432,22 +503,18 @@ class OfflineDownloadManager(
                                 etaSeconds = eta
                             )
                             _activeTelemetry.update { it + (track.id to telemetry) }
-                            _notificationState.value = DownloadNotificationSnapshot(
-                                activeCount = activeCount.get().coerceAtLeast(1),
-                                currentTitle = track.title,
-                                progressPercent = pct,
-                                isIndeterminate = progress.totalBytes <= 0L,
-                                speedBytesPerSec = progress.speedBytesPerSec,
-                                downloadedBytes = progress.downloadedBytes,
-                                totalBytes = progress.totalBytes,
-                                etaSeconds = eta
-                            )
+                            publishNotificationState(fallbackTitle = track.title)
                         }
-                        if (now - lastDbUpdateMs >= AppConfig.DOWNLOAD_DB_THROTTLE_MS) {
-                            lastDbUpdateMs = now
+                        val prevDbMs = lastDbUpdateMs.get()
+                        if (now - prevDbMs >= AppConfig.DOWNLOAD_DB_THROTTLE_MS &&
+                            lastDbUpdateMs.compareAndSet(prevDbMs, now)
+                        ) {
                             scope.launch {
-                                if (track.id !in pausedTrackIds && track.id !in cancelledTrackIds &&
-                                    activeJobs[track.id]?.isActive == true
+                                if (!isTerminal.get() &&
+                                    track.id !in pausedTrackIds &&
+                                    track.id !in cancelledTrackIds &&
+                                    activeJobs[track.id] === currentJob &&
+                                    currentJob.isActive
                                 ) {
                                     runCatching {
                                         dao.updateDownloadProgress(track.id, DownloadStatus.DOWNLOADING.name, pct)
@@ -485,6 +552,7 @@ class OfflineDownloadManager(
             }
 
             if (!transferResult.success) {
+                isTerminal.set(true)
                 if (transferResult.lowStorage) {
                     _messageEvent.value = transferResult.errorMessage ?: "Not enough storage space for offline download."
                 }
@@ -536,6 +604,7 @@ class OfflineDownloadManager(
             )
 
             if (written == null || written.second <= 0L || written.second != expectedFinalSize) {
+                isTerminal.set(true)
                 if (written != null) {
                     LocalAudioStorage.delete(appContext, written.first)
                 }
@@ -544,6 +613,7 @@ class OfflineDownloadManager(
             }
 
             // 5. Mark COMPLETED only after verified final copy; fetch lyrics asynchronously outside semaphore.
+            isTerminal.set(true)
             dao.upsertDownload(
                 seed.copy(
                     artworkUrl = artworkUrl,
@@ -563,6 +633,7 @@ class OfflineDownloadManager(
                 runCatching { lyricsRepository.getLyrics(track) }
             }
         } finally {
+            isTerminal.set(true)
             // NonCancellable per-track cleanup: never touches sibling active downloads.
             withContext(NonCancellable) {
                 runCatching { if (rawStageFile.exists()) rawStageFile.delete() }
@@ -904,6 +975,7 @@ class OfflineDownloadManager(
 
     private fun saveArtworkLocally(safeId: String, url: String): String {
         if (url.isBlank()) return ""
+        val maxArtworkBytes = 10L * 1024L * 1024L
         val artFile = File(artworkDir, "$safeId.jpg")
         val tempFile = File(artworkDir, "$safeId.jpg.tmp")
         return runCatching {
@@ -914,9 +986,29 @@ class OfflineDownloadManager(
                 .build()
             okHttpClient.newCall(req).execute().use { res ->
                 if (!res.isSuccessful) return@use ""
-                val bytes = res.body?.bytes() ?: return@use ""
-                if (bytes.isEmpty()) return@use ""
-                FileOutputStream(tempFile).use { it.write(bytes) }
+                val body = res.body ?: return@use ""
+                if (body.contentLength() > maxArtworkBytes) return@use ""
+                var totalRead = 0L
+                body.byteStream().use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        val buffer = ByteArray(8 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            totalRead += read
+                            if (totalRead > maxArtworkBytes) {
+                                tempFile.delete()
+                                return@use ""
+                            }
+                            output.write(buffer, 0, read)
+                        }
+                        output.flush()
+                    }
+                }
+                if (totalRead <= 0L) {
+                    tempFile.delete()
+                    return@use ""
+                }
                 // Normalize to valid JPEG if server returned WebP/PNG so MP4 covr type 13 & notifications always decode.
                 val normalized = LocalAudioStorage.loadJpegCoverBytes(tempFile.absolutePath, maxDimensionPx = 800, maxBytes = 512 * 1024)
                 if (normalized != null && normalized.isNotEmpty()) {
@@ -1004,21 +1096,25 @@ class OfflineDownloadManager(
     }
 
     fun resumeDownload(trackId: String) {
-        if (latestWifiOnly && !networkMonitor.isWifiOrUnmetered.value) {
-            _messageEvent.value = "Wi-Fi only downloads is enabled in Settings."
-            return
-        }
         pausedTrackIds.remove(trackId)
         cancelledTrackIds.remove(trackId)
-        retryDownload(trackId)
+        scope.launch {
+            prefsInitialized.await()
+            if (latestWifiOnly && !networkMonitor.isWifiOrUnmetered.value) {
+                _messageEvent.value = "Wi-Fi only downloads is enabled in Settings."
+                return@launch
+            }
+            retryDownloadInternal(trackId)
+        }
     }
 
     fun resumeAllPausedDownloads() {
-        if (latestWifiOnly && !networkMonitor.isWifiOrUnmetered.value) {
-            _messageEvent.value = "Wi-Fi only downloads is enabled in Settings."
-            return
-        }
         scope.launch {
+            prefsInitialized.await()
+            if (latestWifiOnly && !networkMonitor.isWifiOrUnmetered.value) {
+                _messageEvent.value = "Wi-Fi only downloads is enabled in Settings."
+                return@launch
+            }
             val paused = dao.getAllDownloads().filter { it.status == DownloadStatus.PAUSED.name }
             paused.forEach { existing ->
                 pausedTrackIds.remove(existing.trackId)
@@ -1035,6 +1131,20 @@ class OfflineDownloadManager(
                 enqueueInternal(track, existing.collectionId, existing.collectionTitle)
             }
         }
+    }
+
+    private suspend fun retryDownloadInternal(trackId: String) {
+        val existing = dao.getDownloadById(trackId) ?: return
+        val track = Track(
+            id = existing.trackId,
+            title = existing.title,
+            artist = existing.artist,
+            artworkUrl = existing.artworkUrl,
+            durationMs = existing.durationMs,
+            streamPageUrl = existing.streamPageUrl,
+            album = existing.album
+        )
+        enqueueInternal(track, existing.collectionId, existing.collectionTitle)
     }
 
     fun retryDownload(trackId: String) {
@@ -1080,9 +1190,11 @@ class OfflineDownloadManager(
     }
 
     fun deleteAllDownloads() {
-        activeJobs.values.forEach { it.cancel() }
+        val jobsToCancel = activeJobs.values.toList()
         activeJobs.clear()
+        jobsToCancel.forEach { it.cancel() }
         scope.launch {
+            jobsToCancel.forEach { job -> runCatching { job.cancelAndJoin() } }
             val all = dao.getAllDownloads()
             all.forEach { deleteFilesFor(it) }
             all.forEach { cleanUpEmptyFolderFor(it) }

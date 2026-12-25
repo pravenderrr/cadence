@@ -9,6 +9,7 @@ import androidx.media3.datasource.cache.CacheWriter
 import coil3.SingletonImageLoader
 import coil3.decode.BlackholeDecoder
 import coil3.request.CachePolicy
+import coil3.request.Disposable
 import coil3.request.ImageRequest
 import com.cadence.music.config.AppConfig
 import com.cadence.music.data.local.CadenceDao
@@ -32,6 +33,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Smart background queue preloader that keeps the next [AppConfig.PRELOAD_AHEAD_COUNT] (5)
@@ -57,6 +59,7 @@ class QueuePreloader(
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val semaphore = Semaphore(AppConfig.PRELOAD_CONCURRENCY)
+    private val activeDisposables = ConcurrentHashMap.newKeySet<Disposable>()
 
     @Volatile
     private var activeJob: Job? = null
@@ -66,6 +69,17 @@ class QueuePreloader(
 
     @Volatile
     private var lastCompletedSignature: String = ""
+
+    @Volatile
+    private var latestQualityKey: String = ""
+
+    init {
+        scope.launch {
+            preferencesManager.preferences.collect { prefs ->
+                latestQualityKey = "${prefs.streamingQuality.preferOpus}#${prefs.streamingQuality.maxBitrateKbps}"
+            }
+        }
+    }
 
     fun preloadNext(queue: List<Track>, currentIndex: Int) {
         if (queue.isEmpty() || currentIndex < 0) {
@@ -82,15 +96,23 @@ class QueuePreloader(
         }
 
         val queueKey = upcoming.joinToString("|") { it.id }
-        if (queueKey == lastSignature && (activeJob?.isActive == true)) {
+        val signatureWithQuality = "$queueKey#$latestQualityKey"
+        if (latestQualityKey.isNotEmpty() &&
+            signatureWithQuality == lastSignature &&
+            (activeJob?.isActive == true)
+        ) {
             return
         }
-        lastSignature = queueKey
+        lastSignature = signatureWithQuality
 
         activeJob?.cancel()
+        disposeActiveImageRequests()
         activeJob = scope.launch {
             val quality = preferencesManager.preferences.first().streamingQuality
-            val fullSignature = "$queueKey#${quality.preferOpus}#${quality.maxBitrateKbps}"
+            val qualityKey = "${quality.preferOpus}#${quality.maxBitrateKbps}"
+            latestQualityKey = qualityKey
+            val fullSignature = "$queueKey#$qualityKey"
+            lastSignature = fullSignature
             if (fullSignature == lastCompletedSignature) {
                 return@launch
             }
@@ -126,7 +148,13 @@ class QueuePreloader(
                     ?.takeIf { it.isNotBlank() && File(it).exists() }
                     ?: ArtworkUrlHelper.upgradeToHighRes(track.artworkUrl)
             )
-            runCatching { lyricsRepository.getLyrics(track) }
+            try {
+                lyricsRepository.getLyrics(track)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Best-effort lyrics preload.
+            }
 
             if (hasLocalFile) return
 
@@ -141,11 +169,12 @@ class QueuePreloader(
                 warmArtwork(ArtworkUrlHelper.upgradeToHighRes(extracted.artworkUrl))
             }
 
-            if (streamCacheProvider.isPrefixCached(track.id)) return
+            val cacheKey = StreamCacheKey.byteCacheKey(track.id, preferOpus, maxBitrateKbps)
+            if (streamCacheProvider.isPrefixCached(cacheKey)) return
 
             val dataSpec = DataSpec.Builder()
                 .setUri(Uri.parse(extracted.audioUrl))
-                .setKey(track.id)
+                .setKey(cacheKey)
                 .setPosition(0L)
                 .setLength(AppConfig.PRELOAD_SEGMENT_BYTES)
                 .build()
@@ -165,7 +194,11 @@ class QueuePreloader(
                 }
             }
             try {
-                runCatching { writer.cache() }
+                writer.cache()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Best-effort byte-prefix preload.
             } finally {
                 handle?.dispose()
                 runCatching { dataSource.close() }
@@ -180,14 +213,30 @@ class QueuePreloader(
     private fun warmArtwork(urlOrPath: String) {
         if (urlOrPath.isBlank()) return
         runCatching {
+            var disposableRef: Disposable? = null
             val request = ImageRequest.Builder(appContext)
                 .data(if (urlOrPath.startsWith("/")) File(urlOrPath) else urlOrPath)
                 .memoryCachePolicy(CachePolicy.DISABLED)
                 .diskCachePolicy(CachePolicy.ENABLED)
                 .decoderFactory(BlackholeDecoder.Factory())
+                .listener(
+                    onCancel = { disposableRef?.let { activeDisposables.remove(it) } },
+                    onError = { _, _ -> disposableRef?.let { activeDisposables.remove(it) } },
+                    onSuccess = { _, _ -> disposableRef?.let { activeDisposables.remove(it) } }
+                )
                 .build()
-            SingletonImageLoader.get(appContext).enqueue(request)
+            val disposable = SingletonImageLoader.get(appContext).enqueue(request)
+            disposableRef = disposable
+            if (!disposable.isDisposed) {
+                activeDisposables.add(disposable)
+            }
         }
+    }
+
+    private fun disposeActiveImageRequests() {
+        val snapshot = activeDisposables.toList()
+        activeDisposables.clear()
+        snapshot.forEach { runCatching { it.dispose() } }
     }
 
     fun cancelAll() {
@@ -195,6 +244,7 @@ class QueuePreloader(
         lastCompletedSignature = ""
         activeJob?.cancel()
         activeJob = null
+        disposeActiveImageRequests()
     }
 
     fun release() {

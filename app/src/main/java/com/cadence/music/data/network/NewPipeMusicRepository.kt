@@ -17,6 +17,7 @@ import com.cadence.music.util.ArtworkKind
 import com.cadence.music.util.ArtworkUrlResolver
 import com.cadence.music.util.MusicContentFilter
 import com.cadence.music.util.TrackContentFilter
+import com.cadence.music.util.suspendRunCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -151,8 +152,7 @@ class NewPipeMusicRepository(
     // Bounded LRU of continuation Page tokens across Home & New rotated seeds (max 40 seeds).
     private val discoveryPageCache = LruPageCache<Page>(maxEntries = 40)
     private val discoverySemaphore = Semaphore(2)
-    @Volatile
-    private var lastKioskUrl: String = ""
+    private val lastKioskUrls = ConcurrentHashMap<String, String>()
     private val videoIdPattern = Pattern.compile("(?:v=|youtu\\.be/|shorts/)([A-Za-z0-9_-]{11})")
     @Volatile
     var contentSourceMode: ContentSourceMode = ContentSourceMode.fromKey(AppConfig.DEFAULT_CONTENT_SOURCE_KEY)
@@ -192,7 +192,7 @@ class NewPipeMusicRepository(
         mixCache.clear()
         mixCursors.clear()
         discoveryPageCache.clear()
-        lastKioskUrl = ""
+        lastKioskUrls.clear()
     }
 
     fun clearAllCaches() {
@@ -200,12 +200,12 @@ class NewPipeMusicRepository(
         mixCache.clear()
         mixCursors.clear()
         discoveryPageCache.clear()
-        lastKioskUrl = ""
+        lastKioskUrls.clear()
     }
 
     suspend fun getSuggestions(query: String): List<String> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
-        runCatching {
+        suspendRunCatching {
             service.suggestionExtractor.suggestionList(query.trim()).take(8)
         }.getOrDefault(emptyList())
     }
@@ -214,11 +214,11 @@ class NewPipeMusicRepository(
         query: String,
         mode: ContentSourceMode = contentSourceMode
     ): Result<List<Track>> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             val cleanQuery = query.trim()
-            if (cleanQuery.isEmpty()) return@runCatching emptyList()
+            if (cleanQuery.isEmpty()) return@suspendRunCatching emptyList()
 
-            val musicResults = runCatching {
+            val musicResults = suspendRunCatching {
                 val qh = service.searchQHFactory.fromQuery(
                     cleanQuery,
                     listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS),
@@ -272,7 +272,7 @@ class NewPipeMusicRepository(
         withContext(Dispatchers.IO) {
             val cleanQuery = MusicContentFilter.buildCleanAudioQuery(seedTrack.title, seedTrack.artist)
             if (cleanQuery.isBlank()) return@withContext emptyList()
-            runCatching {
+            suspendRunCatching {
                 val qh = service.searchQHFactory.fromQuery(
                     cleanQuery,
                     listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS),
@@ -306,161 +306,182 @@ class NewPipeMusicRepository(
         query: String,
         mode: ContentSourceMode = contentSourceMode
     ): Result<SearchResultsState> = withContext(Dispatchers.IO) {
-        runCatching {
+        suspendRunCatching {
             val cleanQuery = query.trim()
             searchCursors.clear()
-            if (cleanQuery.isEmpty()) return@runCatching SearchResultsState()
+            if (cleanQuery.isEmpty()) return@suspendRunCatching SearchResultsState()
 
-            val songRes = runCatching {
-                val qh = service.searchQHFactory.fromQuery(
-                    cleanQuery,
-                    listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS),
-                    ""
-                )
-                val info = SearchInfo.getInfo(service, qh)
-                val items = info.relatedItems
-                    .filterIsInstance<StreamInfoItem>()
-                    .filter {
-                        MusicContentFilter.isAllowedStreamItem(
-                            item = it,
-                            mode = mode,
-                            fromMusicSongsEndpoint = true
+            val (songs, videos, albums, artists, playlists) = coroutineScope {
+                val songsDeferred = async {
+                    val songRes = suspendRunCatching {
+                        val qh = service.searchQHFactory.fromQuery(
+                            cleanQuery,
+                            listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS),
+                            ""
                         )
-                    }
-                    .map { it.toTrack() }
-                    .distinctBy { it.id }
-                if (items.isNotEmpty()) {
-                    searchCursors[SearchFilter.SONGS] = SearchCursor(
-                        query = cleanQuery,
-                        effectiveQuery = cleanQuery,
-                        contentFilter = listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS),
-                        nextPage = info.nextPage
-                    )
-                }
-                items
-            }.getOrDefault(emptyList())
-
-            val songs = if (songRes.isNotEmpty() || mode == ContentSourceMode.OFFICIAL_MUSIC_ONLY) {
-                songRes
-            } else {
-                runCatching {
-                    val fallbackQ = "$cleanQuery official audio"
-                    val qh = service.searchQHFactory.fromQuery(
-                        fallbackQ,
-                        listOf(YoutubeSearchQueryHandlerFactory.VIDEOS),
-                        ""
-                    )
-                    val info = SearchInfo.getInfo(service, qh)
-                    val items = info.relatedItems
-                        .filterIsInstance<StreamInfoItem>()
-                        .filter {
-                            TrackContentFilter.evaluateStreamItem(
-                                item = it,
-                                mode = mode,
-                                fromMusicSongsEndpoint = false
-                            ).allowed
-                        }
-                        .map { it.toTrack() }
-                        .distinctBy { it.id }
-                    if (items.isNotEmpty()) {
-                        searchCursors[SearchFilter.SONGS] = SearchCursor(
-                            query = cleanQuery,
-                            effectiveQuery = fallbackQ,
-                            contentFilter = listOf(YoutubeSearchQueryHandlerFactory.VIDEOS),
-                            nextPage = info.nextPage
-                        )
-                    }
-                    items
-                }.getOrDefault(emptyList())
-            }
-
-            // Strictly skip music video queries when Official Music Only is active
-            val videos = if (mode == ContentSourceMode.MUSIC_AND_VIDEOS) {
-                runCatching {
-                    val qh = service.searchQHFactory.fromQuery(
-                        cleanQuery,
-                        listOf(YoutubeSearchQueryHandlerFactory.MUSIC_VIDEOS),
-                        ""
-                    )
-                    val info = SearchInfo.getInfo(service, qh)
-                    val items = info.relatedItems
-                        .filterIsInstance<StreamInfoItem>()
-                        .filter {
-                            MusicContentFilter.isAllowedStreamItem(
-                                item = it,
-                                mode = ContentSourceMode.MUSIC_AND_VIDEOS
+                        val info = SearchInfo.getInfo(service, qh)
+                        val items = info.relatedItems
+                            .filterIsInstance<StreamInfoItem>()
+                            .filter {
+                                MusicContentFilter.isAllowedStreamItem(
+                                    item = it,
+                                    mode = mode,
+                                    fromMusicSongsEndpoint = true
+                                )
+                            }
+                            .map { it.toTrack() }
+                            .distinctBy { it.id }
+                        if (items.isNotEmpty()) {
+                            searchCursors[SearchFilter.SONGS] = SearchCursor(
+                                query = cleanQuery,
+                                effectiveQuery = cleanQuery,
+                                contentFilter = listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS),
+                                nextPage = info.nextPage
                             )
                         }
-                        .map { it.toTrack() }
-                        .distinctBy { it.id }
-                    if (items.isNotEmpty()) {
-                        searchCursors[SearchFilter.VIDEOS] = SearchCursor(
+                        items
+                    }.getOrDefault(emptyList())
+
+                    if (songRes.isNotEmpty() || mode == ContentSourceMode.OFFICIAL_MUSIC_ONLY) {
+                        songRes
+                    } else {
+                        suspendRunCatching {
+                            val fallbackQ = "$cleanQuery official audio"
+                            val qh = service.searchQHFactory.fromQuery(
+                                fallbackQ,
+                                listOf(YoutubeSearchQueryHandlerFactory.VIDEOS),
+                                ""
+                            )
+                            val info = SearchInfo.getInfo(service, qh)
+                            val items = info.relatedItems
+                                .filterIsInstance<StreamInfoItem>()
+                                .filter {
+                                    TrackContentFilter.evaluateStreamItem(
+                                        item = it,
+                                        mode = mode,
+                                        fromMusicSongsEndpoint = false
+                                    ).allowed
+                                }
+                                .map { it.toTrack() }
+                                .distinctBy { it.id }
+                            if (items.isNotEmpty()) {
+                                searchCursors[SearchFilter.SONGS] = SearchCursor(
+                                    query = cleanQuery,
+                                    effectiveQuery = fallbackQ,
+                                    contentFilter = listOf(YoutubeSearchQueryHandlerFactory.VIDEOS),
+                                    nextPage = info.nextPage
+                                )
+                            }
+                            items
+                        }.getOrDefault(emptyList())
+                    }
+                }
+
+                // Strictly skip music video queries when Official Music Only is active
+                val videosDeferred = async {
+                    if (mode == ContentSourceMode.MUSIC_AND_VIDEOS) {
+                        suspendRunCatching {
+                            val qh = service.searchQHFactory.fromQuery(
+                                cleanQuery,
+                                listOf(YoutubeSearchQueryHandlerFactory.MUSIC_VIDEOS),
+                                ""
+                            )
+                            val info = SearchInfo.getInfo(service, qh)
+                            val items = info.relatedItems
+                                .filterIsInstance<StreamInfoItem>()
+                                .filter {
+                                    MusicContentFilter.isAllowedStreamItem(
+                                        item = it,
+                                        mode = ContentSourceMode.MUSIC_AND_VIDEOS
+                                    )
+                                }
+                                .map { it.toTrack() }
+                                .distinctBy { it.id }
+                            if (items.isNotEmpty()) {
+                                searchCursors[SearchFilter.VIDEOS] = SearchCursor(
+                                    query = cleanQuery,
+                                    effectiveQuery = cleanQuery,
+                                    contentFilter = listOf(YoutubeSearchQueryHandlerFactory.MUSIC_VIDEOS),
+                                    nextPage = info.nextPage
+                                )
+                            }
+                            items
+                        }.getOrDefault(emptyList())
+                    } else emptyList()
+                }
+
+                val albumsDeferred = async {
+                    suspendRunCatching {
+                        val qh = service.searchQHFactory.fromQuery(
+                            cleanQuery,
+                            listOf(YoutubeSearchQueryHandlerFactory.MUSIC_ALBUMS),
+                            ""
+                        )
+                        val info = SearchInfo.getInfo(service, qh)
+                        searchCursors[SearchFilter.ALBUMS] = SearchCursor(
                             query = cleanQuery,
                             effectiveQuery = cleanQuery,
-                            contentFilter = listOf(YoutubeSearchQueryHandlerFactory.MUSIC_VIDEOS),
+                            contentFilter = listOf(YoutubeSearchQueryHandlerFactory.MUSIC_ALBUMS),
                             nextPage = info.nextPage
                         )
-                    }
-                    items
-                }.getOrDefault(emptyList())
-            } else emptyList()
+                        info.relatedItems
+                            .filterIsInstance<PlaylistInfoItem>()
+                            .map { it.toPlaylistSummary("Album") }
+                            .distinctBy { it.url }
+                    }.getOrDefault(emptyList())
+                }
 
-            val albums = runCatching {
-                val qh = service.searchQHFactory.fromQuery(
-                    cleanQuery,
-                    listOf(YoutubeSearchQueryHandlerFactory.MUSIC_ALBUMS),
-                    ""
-                )
-                val info = SearchInfo.getInfo(service, qh)
-                searchCursors[SearchFilter.ALBUMS] = SearchCursor(
-                    query = cleanQuery,
-                    effectiveQuery = cleanQuery,
-                    contentFilter = listOf(YoutubeSearchQueryHandlerFactory.MUSIC_ALBUMS),
-                    nextPage = info.nextPage
-                )
-                info.relatedItems
-                    .filterIsInstance<PlaylistInfoItem>()
-                    .map { it.toPlaylistSummary("Album") }
-                    .distinctBy { it.url }
-            }.getOrDefault(emptyList())
+                val artistsDeferred = async {
+                    suspendRunCatching {
+                        val qh = service.searchQHFactory.fromQuery(
+                            cleanQuery,
+                            listOf(YoutubeSearchQueryHandlerFactory.MUSIC_ARTISTS),
+                            ""
+                        )
+                        val info = SearchInfo.getInfo(service, qh)
+                        searchCursors[SearchFilter.ARTISTS] = SearchCursor(
+                            query = cleanQuery,
+                            effectiveQuery = cleanQuery,
+                            contentFilter = listOf(YoutubeSearchQueryHandlerFactory.MUSIC_ARTISTS),
+                            nextPage = info.nextPage
+                        )
+                        info.relatedItems
+                            .filterIsInstance<ChannelInfoItem>()
+                            .map { it.toArtistSummary() }
+                            .distinctBy { it.channelUrl.ifBlank { it.name } }
+                    }.getOrDefault(emptyList())
+                }
 
-            val artists = runCatching {
-                val qh = service.searchQHFactory.fromQuery(
-                    cleanQuery,
-                    listOf(YoutubeSearchQueryHandlerFactory.MUSIC_ARTISTS),
-                    ""
-                )
-                val info = SearchInfo.getInfo(service, qh)
-                searchCursors[SearchFilter.ARTISTS] = SearchCursor(
-                    query = cleanQuery,
-                    effectiveQuery = cleanQuery,
-                    contentFilter = listOf(YoutubeSearchQueryHandlerFactory.MUSIC_ARTISTS),
-                    nextPage = info.nextPage
-                )
-                info.relatedItems
-                    .filterIsInstance<ChannelInfoItem>()
-                    .map { it.toArtistSummary() }
-                    .distinctBy { it.channelUrl.ifBlank { it.name } }
-            }.getOrDefault(emptyList())
+                val playlistsDeferred = async {
+                    suspendRunCatching {
+                        val qh = service.searchQHFactory.fromQuery(
+                            cleanQuery,
+                            listOf(YoutubeSearchQueryHandlerFactory.MUSIC_PLAYLISTS),
+                            ""
+                        )
+                        val info = SearchInfo.getInfo(service, qh)
+                        searchCursors[SearchFilter.PLAYLISTS] = SearchCursor(
+                            query = cleanQuery,
+                            effectiveQuery = cleanQuery,
+                            contentFilter = listOf(YoutubeSearchQueryHandlerFactory.MUSIC_PLAYLISTS),
+                            nextPage = info.nextPage
+                        )
+                        info.relatedItems
+                            .filterIsInstance<PlaylistInfoItem>()
+                            .map { it.toPlaylistSummary("Playlist") }
+                            .distinctBy { it.url }
+                    }.getOrDefault(emptyList())
+                }
 
-            val playlists = runCatching {
-                val qh = service.searchQHFactory.fromQuery(
-                    cleanQuery,
-                    listOf(YoutubeSearchQueryHandlerFactory.MUSIC_PLAYLISTS),
-                    ""
+                awaitAll(songsDeferred, videosDeferred, albumsDeferred, artistsDeferred, playlistsDeferred)
+                SearchResultsTuple(
+                    songs = songsDeferred.await(),
+                    videos = videosDeferred.await(),
+                    albums = albumsDeferred.await(),
+                    artists = artistsDeferred.await(),
+                    playlists = playlistsDeferred.await()
                 )
-                val info = SearchInfo.getInfo(service, qh)
-                searchCursors[SearchFilter.PLAYLISTS] = SearchCursor(
-                    query = cleanQuery,
-                    effectiveQuery = cleanQuery,
-                    contentFilter = listOf(YoutubeSearchQueryHandlerFactory.MUSIC_PLAYLISTS),
-                    nextPage = info.nextPage
-                )
-                info.relatedItems
-                    .filterIsInstance<PlaylistInfoItem>()
-                    .map { it.toPlaylistSummary("Playlist") }
-                    .distinctBy { it.url }
-            }.getOrDefault(emptyList())
+            }
 
             if (songs.isEmpty() && videos.isEmpty() && albums.isEmpty() && artists.isEmpty() && playlists.isEmpty()) {
                 val fallbackFilter = if (mode == ContentSourceMode.OFFICIAL_MUSIC_ONLY) {
@@ -477,7 +498,7 @@ class NewPipeMusicRepository(
                     nextPage = info.nextPage
                 )
                 val items = info.relatedItems
-                return@runCatching SearchResultsState(
+                return@suspendRunCatching SearchResultsState(
                     songs = items.filterIsInstance<StreamInfoItem>()
                         .filter {
                             MusicContentFilter.isAllowedStreamItem(
@@ -506,6 +527,14 @@ class NewPipeMusicRepository(
             )
         }
     }
+
+    private data class SearchResultsTuple(
+        val songs: List<Track>,
+        val videos: List<Track>,
+        val albums: List<PlaylistSummary>,
+        val artists: List<ArtistSummary>,
+        val playlists: List<PlaylistSummary>
+    )
 
     /**
      * Loads the next continuation page from NewPipeExtractor for the active search filter.
@@ -594,7 +623,7 @@ class NewPipeMusicRepository(
             }
         }
 
-        runCatching {
+        suspendRunCatching {
             val info = StreamInfo.getInfo(service, track.youtubeUrl)
             val chosen = selectBestAudioStream(
                 streams = info.audioStreams,
@@ -645,7 +674,7 @@ class NewPipeMusicRepository(
         track: Track,
         mode: ContentSourceMode = contentSourceMode
     ): List<Track> = withContext(Dispatchers.IO) {
-        val fresh = runCatching {
+        val fresh = suspendRunCatching {
             val info = StreamInfo.getInfo(service, track.youtubeUrl)
             info.relatedItems
                 .filterIsInstance<StreamInfoItem>()
@@ -700,14 +729,14 @@ class NewPipeMusicRepository(
             }
         }
 
-        runCatching {
+        suspendRunCatching {
             if (videoId != null) {
                 val mixAttempts = listOf(
                     "rdamvm" to "https://www.youtube.com/watch?v=$videoId&list=RDAMVM$videoId",
                     "rd" to "https://www.youtube.com/watch?v=$videoId&list=RD$videoId"
                 )
                 for ((sourceTag, mixUrl) in mixAttempts) {
-                    val info = runCatching { PlaylistInfo.getInfo(service, mixUrl) }.getOrNull()
+                    val info = suspendRunCatching { PlaylistInfo.getInfo(service, mixUrl) }.getOrNull()
                     val rawItems = info?.relatedItems
                         ?.filterIsInstance<StreamInfoItem>()
                         .orEmpty()
@@ -741,7 +770,7 @@ class NewPipeMusicRepository(
                             source = sourceTag
                         )
                         mixCache[videoId] = result
-                        return@runCatching result
+                        return@suspendRunCatching result
                     }
                 }
             }
@@ -767,13 +796,13 @@ class NewPipeMusicRepository(
      */
     suspend fun fetchMoreRadioMix(seedTrackId: String): Result<RadioMixResult> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            suspendRunCatching {
                 val cursor = mixCursors[seedTrackId]
-                    ?: return@runCatching RadioMixResult(seedTrackId, "", emptyList(), hasMore = false)
+                    ?: return@suspendRunCatching RadioMixResult(seedTrackId, "", emptyList(), hasMore = false)
                 val page = cursor.nextPage
                 if (!Page.isValid(page)) {
                     mixCursors.remove(seedTrackId)
-                    return@runCatching RadioMixResult(seedTrackId, cursor.playlistUrl, emptyList(), hasMore = false)
+                    return@suspendRunCatching RadioMixResult(seedTrackId, cursor.playlistUrl, emptyList(), hasMore = false)
                 }
                 val more = try {
                     PlaylistInfo.getMoreItems(service, cursor.playlistUrl, page)
@@ -824,10 +853,10 @@ class NewPipeMusicRepository(
         forceRefresh: Boolean = false
     ): Result<DiscoveryFetchResult> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            suspendRunCatching {
                 val seeds = seedTracks.distinctBy { it.id }.take(3)
                 if (seeds.isEmpty()) {
-                    return@runCatching DiscoveryFetchResult(emptyList(), emptyList(), false, 0)
+                    return@suspendRunCatching DiscoveryFetchResult(emptyList(), emptyList(), false, 0)
                 }
 
                 val seedIds = seeds.map { it.id }.toSet()
@@ -902,7 +931,7 @@ class NewPipeMusicRepository(
 
     suspend fun fetchPlaylistTracks(summary: PlaylistSummary): Result<List<Track>> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            suspendRunCatching {
                 val info = PlaylistInfo.getInfo(service, summary.url)
                 info.relatedItems
                     .filterIsInstance<StreamInfoItem>()
@@ -914,9 +943,9 @@ class NewPipeMusicRepository(
 
     suspend fun fetchArtistDetail(artist: ArtistSummary): Result<ArtistDetailState> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            suspendRunCatching {
                 val songs = if (artist.channelUrl.isNotBlank()) {
-                    runCatching {
+                    suspendRunCatching {
                         val channel = ChannelInfo.getInfo(service, artist.channelUrl)
                         val fromTabs = channel.tabs.firstOrNull()?.let { tab ->
                             val tabExtractor = service.getChannelTabExtractor(tab)
@@ -938,7 +967,7 @@ class NewPipeMusicRepository(
                             } else artist.subscriberText
                         )
 
-                        return@runCatching ArtistDetailState(
+                        return@suspendRunCatching ArtistDetailState(
                             artist = resolvedArtist,
                             topTracks = fromTabs.ifEmpty {
                                 searchSongs("${artist.name} songs").getOrDefault(emptyList())
@@ -1047,7 +1076,7 @@ class NewPipeMusicRepository(
         artistSeeds: List<String> = emptyList()
     ): Result<DiscoveryFetchResult> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            suspendRunCatching {
                 val basePack = when (countryCode.uppercase(Locale.US)) {
                     "IN" -> listOf(
                         "latest hindi songs official audio",
@@ -1118,10 +1147,12 @@ class NewPipeMusicRepository(
                     }.awaitAll()
                 }
 
+                val uploadDatesMs = HashMap<String, Long>()
                 for (res in results) {
                     if (res.usedContinuationPage) usedContinuation = true
                     rawFetched += res.rawFetched
                     seedsUsed.addAll(res.seedsUsed)
+                    uploadDatesMs.putAll(res.uploadDatesMs)
                     collected.addAll(res.tracks)
                 }
 
@@ -1137,6 +1168,7 @@ class NewPipeMusicRepository(
                     seedsUsed = seedsUsed,
                     usedContinuationPage = usedContinuation,
                     rawFetched = rawFetched,
+                    uploadDatesMs = uploadDatesMs,
                     fromMusicSongsEndpoint = true
                 )
             }
@@ -1159,7 +1191,7 @@ class NewPipeMusicRepository(
         artistSeeds: List<String> = emptyList()
     ): Result<NewFeedFetchResult> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            suspendRunCatching {
                 val cal = Calendar.getInstance()
                 val year = cal.get(Calendar.YEAR)
                 val monthName = cal.getDisplayName(Calendar.MONTH, Calendar.LONG, Locale.US).orEmpty()
@@ -1244,10 +1276,11 @@ class NewPipeMusicRepository(
                 val kioskCacheKey = "new_kiosk:${mode.name}:${countryCode.uppercase(Locale.US)}"
                 var kioskItems: List<Track> = emptyList()
                 val cachedKioskPage = if (forceRefresh) discoveryPageCache.get(kioskCacheKey) else null
-                if (forceRefresh && lastKioskUrl.isNotBlank() && Page.isValid(cachedKioskPage)) {
+                val cachedKioskUrl = lastKioskUrls[kioskCacheKey].orEmpty()
+                if (forceRefresh && cachedKioskUrl.isNotBlank() && Page.isValid(cachedKioskPage)) {
                     kioskItems = withTimeoutOrNull(10_000L) {
                         try {
-                            val more = KioskInfo.getMoreItems(service, lastKioskUrl, cachedKioskPage)
+                            val more = KioskInfo.getMoreItems(service, cachedKioskUrl, cachedKioskPage)
                             val next = more.nextPage
                             if (Page.isValid(next)) {
                                 discoveryPageCache.put(kioskCacheKey, next!!)
@@ -1284,7 +1317,7 @@ class NewPipeMusicRepository(
                         try {
                             val defaultKiosk = service.kioskList.defaultKioskExtractor
                             defaultKiosk.fetchPage()
-                            lastKioskUrl = defaultKiosk.url
+                            lastKioskUrls[kioskCacheKey] = defaultKiosk.url
                             val page = defaultKiosk.initialPage
                             if (Page.isValid(page.nextPage)) {
                                 discoveryPageCache.put(kioskCacheKey, page.nextPage!!)
@@ -1417,7 +1450,14 @@ class NewPipeMusicRepository(
         val pool = progressive.ifEmpty { streams.filter { it.content.isNotBlank() } }
         if (pool.isEmpty()) return null
 
-        val capped = pool.filter { it.averageBitrate in 1..maxBitrateKbps }.ifEmpty { pool }
+        val capped = pool.filter { it.averageBitrate in 1..maxBitrateKbps }.ifEmpty {
+            val minPositive = pool.filter { it.averageBitrate > 0 }.minOfOrNull { it.averageBitrate }
+            if (minPositive != null) {
+                pool.filter { it.averageBitrate == minPositive }
+            } else {
+                pool
+            }
+        }
 
         val opusFormats = setOf(MediaFormat.OPUS, MediaFormat.WEBMA_OPUS)
         val aacFormats = setOf(MediaFormat.M4A)

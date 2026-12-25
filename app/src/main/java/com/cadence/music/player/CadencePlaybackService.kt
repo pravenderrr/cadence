@@ -36,7 +36,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -61,6 +60,7 @@ class CadencePlaybackService : MediaSessionService() {
     private var activeEnhancerGainMb: Int = 0
     private var normalizationEnabled: Boolean = AppConfig.DEFAULT_VOLUME_NORMALIZATION
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val shutdownFlushScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val isReleased = AtomicBoolean(false)
     @Volatile
     private var isShuttingDownForTaskRemoval = false
@@ -130,18 +130,22 @@ class CadencePlaybackService : MediaSessionService() {
             override fun hasPreviousMediaItem(): Boolean = true
 
             override fun seekToNext() {
+                if (isShuttingDownForTaskRemoval || isReleased.get()) return
                 appContainer.playbackActionBridge.dispatchSkipNext()
             }
 
             override fun seekToNextMediaItem() {
+                if (isShuttingDownForTaskRemoval || isReleased.get()) return
                 appContainer.playbackActionBridge.dispatchSkipNext()
             }
 
             override fun seekToPrevious() {
+                if (isShuttingDownForTaskRemoval || isReleased.get()) return
                 appContainer.playbackActionBridge.dispatchSkipPrevious()
             }
 
             override fun seekToPreviousMediaItem() {
+                if (isShuttingDownForTaskRemoval || isReleased.get()) return
                 appContainer.playbackActionBridge.dispatchSkipPrevious()
             }
         }
@@ -177,7 +181,9 @@ class CadencePlaybackService : MediaSessionService() {
                 args: Bundle
             ): ListenableFuture<SessionResult> {
                 if (customCommand.customAction == AppConfig.ACTION_TOGGLE_FAVORITE) {
-                    appContainer.playbackActionBridge.dispatchToggleFavorite()
+                    if (!isShuttingDownForTaskRemoval && !isReleased.get()) {
+                        appContainer.playbackActionBridge.dispatchToggleFavorite()
+                    }
                     return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                 }
                 return super.onCustomCommand(session, controller, customCommand, args)
@@ -266,6 +272,10 @@ class CadencePlaybackService : MediaSessionService() {
                 activeEnhancerGainMb = targetGainMb
             } else {
                 loudnessEnhancer?.release()
+                loudnessEnhancer = null
+                activeEnhancerSessionId = C.AUDIO_SESSION_ID_UNSET
+                activeEnhancerEnabled = false
+                activeEnhancerGainMb = 0
                 loudnessEnhancer = LoudnessEnhancer(audioSessionId).apply {
                     setTargetGain(targetGainMb)
                     enabled = true
@@ -303,9 +313,9 @@ class CadencePlaybackService : MediaSessionService() {
         audioSessionListener = null
         appContainer.playbackActionBridge.dispatchTaskRemoved(capturedPosMs, capturedDurMs, wasPlaying)
 
-        // 3. Short bounded flush so final listening session + resume snapshot persist before process kill.
-        runCatching {
-            runBlocking {
+        // 3. Non-blocking bounded async flush on IO so main thread never blocks/ANRs during task removal.
+        shutdownFlushScope.launch {
+            runCatching {
                 withTimeoutOrNull(400L) {
                     appContainer.playbackActionBridge.flushOnTaskRemoved(capturedPosMs, capturedDurMs)
                 }
