@@ -116,7 +116,7 @@ keytool -genkeypair -keystore debug.keystore -storepass android -alias androidde
 
 **macOS / Linux (Bash):**
 ```bash
-# Run all JVM & Robolectric unit tests (56 tests across 16 suites)
+# Run all JVM & Robolectric unit tests (58 tests across 16 suites)
 ./gradlew :app:testDebugUnitTest
 
 # Build debug APK -> app/build/outputs/apk/debug/app-debug.apk
@@ -131,7 +131,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 **Windows (PowerShell):**
 ```powershell
-# Run all JVM & Robolectric unit tests (56 tests across 16 suites)
+# Run all JVM & Robolectric unit tests (58 tests across 16 suites)
 .\gradlew.bat :app:testDebugUnitTest
 
 # Build debug APK -> app\build\outputs\apk\debug\app-debug.apk

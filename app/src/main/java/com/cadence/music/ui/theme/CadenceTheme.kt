@@ -274,7 +274,11 @@ fun CadenceTheme(
         )
     }
 
-    val onAccent = pickOnAccentColor(resolvedTargetAccent)
+    val onAccent = if (accentThemeMode == com.cadence.music.data.model.AccentThemeMode.CRIMSON) {
+        Color.White
+    } else {
+        pickOnAccentColor(resolvedTargetAccent)
+    }
     val colorScheme = baseScheme.copy(
         primary = resolvedTargetAccent,
         onPrimary = onAccent

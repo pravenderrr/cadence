@@ -88,4 +88,28 @@ class PlaylistBulkOrganizeTest {
         assertEquals(ids, chunks.flatten())
         assertTrue(PlaylistBulkOrganize.chunkTrackIds(emptyList()).isEmpty())
     }
+
+    @Test
+    fun shouldDeleteSourceOnMoveGuardsAgainstVanishedTargets() {
+        assertFalse(PlaylistBulkOrganize.shouldDeleteSourceOnMove(validTargetsFound = 0))
+        assertFalse(PlaylistBulkOrganize.shouldDeleteSourceOnMove(validTargetsFound = -1))
+        assertTrue(PlaylistBulkOrganize.shouldDeleteSourceOnMove(validTargetsFound = 1))
+        assertTrue(PlaylistBulkOrganize.shouldDeleteSourceOnMove(validTargetsFound = 3))
+    }
+
+    @Test
+    fun formatSingleTargetCopyMessageUsesInsertedCount() {
+        assertEquals(
+            "Selected songs are already in that playlist",
+            PlaylistBulkOrganize.formatSingleTargetCopyMessage(insertedCount = 0, targetName = "Road Trip")
+        )
+        assertEquals(
+            "Added 1 song to Road Trip",
+            PlaylistBulkOrganize.formatSingleTargetCopyMessage(insertedCount = 1, targetName = "Road Trip")
+        )
+        assertEquals(
+            "Added 2 songs to Road Trip",
+            PlaylistBulkOrganize.formatSingleTargetCopyMessage(insertedCount = 2, targetName = "Road Trip")
+        )
+    }
 }

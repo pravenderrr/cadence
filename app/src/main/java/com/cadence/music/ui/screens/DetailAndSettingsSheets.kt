@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
@@ -91,6 +92,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -468,7 +470,13 @@ fun PlaylistDetailScreen(
     var showFilterBar by rememberSaveable(state.summary.id) { mutableStateOf(false) }
     var filterQuery by rememberSaveable(state.summary.id) { mutableStateOf("") }
     var isSelectionMode by rememberSaveable(state.summary.id) { mutableStateOf(false) }
-    var selectedTrackIds by remember(state.summary.id) { mutableStateOf(emptySet<String>()) }
+    var selectedTrackIds by rememberSaveable(
+        state.summary.id,
+        stateSaver = listSaver(
+            save = { it.toList() },
+            restore = { it.toSet() }
+        )
+    ) { mutableStateOf(emptySet<String>()) }
     var showBulkAddSheet by rememberSaveable(state.summary.id) { mutableStateOf(false) }
 
     val activeSort = remember(state.summary.sortOrder) {
@@ -1640,12 +1648,18 @@ fun PlaylistDetailScreen(
     }
 
     // Floating Bulk Action Bar
+    val imeBottomPadding = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
+    val effectiveBulkBarBottomPadding = if (imeBottomPadding + 8.dp > bottomOverlayPadding) {
+        imeBottomPadding + 8.dp
+    } else {
+        bottomOverlayPadding
+    }
     androidx.compose.animation.AnimatedVisibility(
         visible = isSelectionMode,
         modifier = Modifier
             .align(Alignment.BottomCenter)
             .padding(horizontal = 16.dp)
-            .padding(bottom = bottomOverlayPadding),
+            .padding(bottom = effectiveBulkBarBottomPadding),
         enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.slideInVertically { it },
         exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.slideOutVertically { it }
     ) {

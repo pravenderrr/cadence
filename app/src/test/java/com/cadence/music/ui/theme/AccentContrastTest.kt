@@ -64,8 +64,8 @@ class AccentContrastTest {
 
     @Test
     fun pickOnAccentColorSelectsHigherContrastForegroundForMidToneAccents() {
-        // Dark Crimson (#FF2D55) has contrast ~3.9-4.0 vs white and higher contrast vs #111113.
-        val midTone = Color(0xFFFF2D55)
+        // Mid-tone dynamic teal (#009688) has contrast ~3.7 vs white and higher (~5.1) vs #111113.
+        val midTone = Color(0xFF009688)
         val whiteContrast = contrastRatio(Color.White, midTone)
         val darkInk = Color(0xFF111113)
         val darkContrast = contrastRatio(darkInk, midTone)

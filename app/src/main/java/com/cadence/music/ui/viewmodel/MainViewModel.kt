@@ -2433,6 +2433,8 @@ class MainViewModel(
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val now = System.currentTimeMillis()
             var totalInserted = 0
+            var validTargetsFound = 0
+            val insertedIdsByTarget = LinkedHashMap<Long, List<String>>()
             val touchedTargetNames = mutableListOf<String>()
             var removedSourceRefs: List<PlaylistTrackCrossRef> = emptyList()
             val validSourceId = removeFromSourcePlaylistId?.takeIf { it > 0L }
@@ -2440,6 +2442,7 @@ class MainViewModel(
             database.withTransaction {
                 for (targetId in cleanTargets) {
                     val targetPlaylist = dao.getPlaylistById(targetId) ?: continue
+                    validTargetsFound++
                     val existingRefs = dao.getPlaylistTrackRefs(targetId)
                     val newRefs = PlaylistBulkOrganize.buildNewTrackRefs(
                         playlistId = targetId,
@@ -2449,6 +2452,7 @@ class MainViewModel(
                     )
                     if (newRefs.isNotEmpty()) {
                         dao.addTracksToPlaylist(newRefs)
+                        insertedIdsByTarget[targetId] = newRefs.map { it.trackId }
                         if (targetPlaylist.coverUrl.isBlank()) {
                             val firstArt = newRefs.firstOrNull { it.artworkUrl.isNotBlank() }?.artworkUrl.orEmpty()
                             if (firstArt.isNotBlank()) {
@@ -2464,7 +2468,11 @@ class MainViewModel(
                     }
                 }
 
-                if (validSourceId != null && dao.getPlaylistById(validSourceId) != null) {
+                if (
+                    validSourceId != null &&
+                    PlaylistBulkOrganize.shouldDeleteSourceOnMove(validTargetsFound) &&
+                    dao.getPlaylistById(validSourceId) != null
+                ) {
                     val sourceIdsToRemove = orderedTracks.map { it.id }.toSet()
                     val existingSourceRefs = dao.getPlaylistTrackRefs(validSourceId)
                     removedSourceRefs = existingSourceRefs.filter { it.trackId in sourceIdsToRemove }
@@ -2475,6 +2483,11 @@ class MainViewModel(
                         dao.touchPlaylistUpdatedAt(validSourceId, now)
                     }
                 }
+            }
+
+            if (validTargetsFound == 0) {
+                showToast("Selected playlist no longer exists")
+                return@launch
             }
 
             cleanTargets.forEach { targetId ->
@@ -2500,7 +2513,8 @@ class MainViewModel(
                 postUndoSnackbar(
                     message = msg,
                     playlistId = validSourceId,
-                    removedRefs = removedSourceRefs
+                    removedRefs = removedSourceRefs,
+                    insertedIdsByTarget = insertedIdsByTarget
                 )
             } else if (totalInserted == 0) {
                 val alreadyMsg = if (cleanTargets.size == 1) {
@@ -2510,9 +2524,8 @@ class MainViewModel(
                 }
                 showToast(alreadyMsg)
             } else {
-                val countLabel = if (orderedTracks.size == 1) "1 song" else "${orderedTracks.size} songs"
                 val msg = if (cleanTargets.size == 1) {
-                    "Added $countLabel to $targetLabel"
+                    PlaylistBulkOrganize.formatSingleTargetCopyMessage(totalInserted, targetLabel)
                 } else {
                     "Added to ${touchedTargetNames.size} playlists"
                 }
@@ -2536,6 +2549,7 @@ class MainViewModel(
             val validSourceId = removeFromSourcePlaylistId?.takeIf { it > 0L }
             var removedSourceRefs: List<PlaylistTrackCrossRef> = emptyList()
             var createdPlaylistId = 0L
+            var createdTrackIds: List<String> = emptyList()
 
             database.withTransaction {
                 val coverUrl = orderedTracks.firstOrNull { it.artworkUrl.isNotBlank() }?.artworkUrl.orEmpty()
@@ -2557,9 +2571,14 @@ class MainViewModel(
                 if (newRefs.isNotEmpty()) {
                     dao.addTracksToPlaylist(newRefs)
                     dao.touchPlaylistUpdatedAt(createdPlaylistId, now)
+                    createdTrackIds = newRefs.map { it.trackId }
                 }
 
-                if (validSourceId != null && dao.getPlaylistById(validSourceId) != null) {
+                if (
+                    validSourceId != null &&
+                    createdPlaylistId > 0L &&
+                    dao.getPlaylistById(validSourceId) != null
+                ) {
                     val sourceIdsToRemove = orderedTracks.map { it.id }.toSet()
                     val existingSourceRefs = dao.getPlaylistTrackRefs(validSourceId)
                     removedSourceRefs = existingSourceRefs.filter { it.trackId in sourceIdsToRemove }
@@ -2578,10 +2597,17 @@ class MainViewModel(
 
             val countLabel = if (orderedTracks.size == 1) "1 song" else "${orderedTracks.size} songs"
             if (validSourceId != null && removedSourceRefs.isNotEmpty()) {
+                val insertedMap = if (createdPlaylistId > 0L && createdTrackIds.isNotEmpty()) {
+                    mapOf(createdPlaylistId to createdTrackIds)
+                } else {
+                    emptyMap()
+                }
                 postUndoSnackbar(
                     message = "Moved $countLabel to $cleanName",
                     playlistId = validSourceId,
-                    removedRefs = removedSourceRefs
+                    removedRefs = removedSourceRefs,
+                    insertedIdsByTarget = insertedMap,
+                    createdPlaylistIdToDelete = createdPlaylistId.takeIf { it > 0L }
                 )
             } else {
                 showToast("Added $countLabel to $cleanName")
@@ -2623,7 +2649,9 @@ class MainViewModel(
     private fun postUndoSnackbar(
         message: String,
         playlistId: Long,
-        removedRefs: List<PlaylistTrackCrossRef>
+        removedRefs: List<PlaylistTrackCrossRef>,
+        insertedIdsByTarget: Map<Long, List<String>> = emptyMap(),
+        createdPlaylistIdToDelete: Long? = null
     ) {
         val eventId = snackbarEventSeq.incrementAndGet()
         _snackbarEvent.value = SnackbarActionEvent(
@@ -2632,20 +2660,52 @@ class MainViewModel(
             actionLabel = "Undo",
             onAction = {
                 viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                    val restored = runCatching {
-                        var didRestore = false
+                    val undoResult = runCatching {
+                        val undoNow = System.currentTimeMillis()
+                        var didRestoreSource = false
+                        val rolledBackTargetIds = mutableListOf<Long>()
+                        var deletedCreatedPlaylist = false
                         database.withTransaction {
                             if (dao.getPlaylistById(playlistId) != null) {
                                 dao.addTracksToPlaylist(removedRefs)
-                                dao.touchPlaylistUpdatedAt(playlistId)
-                                didRestore = true
+                                dao.touchPlaylistUpdatedAt(playlistId, undoNow)
+                                didRestoreSource = true
+                            }
+                            if (createdPlaylistIdToDelete != null) {
+                                if (dao.getPlaylistById(createdPlaylistIdToDelete) != null) {
+                                    dao.deletePlaylist(createdPlaylistIdToDelete)
+                                    deletedCreatedPlaylist = true
+                                }
+                            } else {
+                                insertedIdsByTarget.forEach { (targetId, addedIds) ->
+                                    if (addedIds.isNotEmpty() && dao.getPlaylistById(targetId) != null) {
+                                        PlaylistBulkOrganize.chunkTrackIds(addedIds).forEach { chunk ->
+                                            dao.removeTracksFromPlaylist(targetId, chunk)
+                                        }
+                                        dao.touchPlaylistUpdatedAt(targetId, undoNow)
+                                        rolledBackTargetIds.add(targetId)
+                                    }
+                                }
                             }
                         }
-                        didRestore
-                    }.getOrDefault(false)
-                    if (restored) {
-                        val restoredRefs = dao.getPlaylistTrackRefs(playlistId)
-                        updateOpenPlaylistFromRefs(playlistId, restoredRefs)
+                        Triple(didRestoreSource, rolledBackTargetIds, deletedCreatedPlaylist)
+                    }.getOrNull()
+
+                    if (undoResult != null) {
+                        val (didRestoreSource, rolledBackTargetIds, deletedCreatedPlaylist) = undoResult
+                        val openPlaylistId = _playlistDetail.value?.summary?.localPlaylistId
+                        if (didRestoreSource && openPlaylistId == playlistId) {
+                            updateOpenPlaylistFromRefs(playlistId, dao.getPlaylistTrackRefs(playlistId))
+                        }
+                        if (deletedCreatedPlaylist && createdPlaylistIdToDelete != null && openPlaylistId == createdPlaylistIdToDelete) {
+                            closePlaylist()
+                        } else {
+                            rolledBackTargetIds.forEach { targetId ->
+                                if (_playlistDetail.value?.summary?.localPlaylistId == targetId) {
+                                    updateOpenPlaylistFromRefs(targetId, dao.getPlaylistTrackRefs(targetId))
+                                }
+                            }
+                        }
                     }
                 }
             }

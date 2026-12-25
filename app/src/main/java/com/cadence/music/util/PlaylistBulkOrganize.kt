@@ -78,4 +78,20 @@ object PlaylistBulkOrganize {
         if (trackIds.isEmpty()) return emptyList()
         return trackIds.filter { it.isNotBlank() }.distinct().chunked(safeSize)
     }
+
+    /**
+     * Source playlist tracks may only be deleted during a move when at least one
+     * destination playlist was confirmed to exist inside the same transaction.
+     */
+    fun shouldDeleteSourceOnMove(validTargetsFound: Int): Boolean = validTargetsFound > 0
+
+    /**
+     * Formats the user-visible toast message when copying selected tracks into a single
+     * destination playlist, accurately reflecting only newly inserted tracks.
+     */
+    fun formatSingleTargetCopyMessage(insertedCount: Int, targetName: String): String {
+        if (insertedCount <= 0) return "Selected songs are already in that playlist"
+        val countLabel = if (insertedCount == 1) "1 song" else "$insertedCount songs"
+        return "Added $countLabel to $targetName"
+    }
 }
