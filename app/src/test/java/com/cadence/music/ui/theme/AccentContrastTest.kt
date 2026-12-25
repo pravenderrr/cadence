@@ -61,4 +61,25 @@ class AccentContrastTest {
             )
         }
     }
+
+    @Test
+    fun pickOnAccentColorSelectsHigherContrastForegroundForMidToneAccents() {
+        // Dark Crimson (#FF2D55) has contrast ~3.9-4.0 vs white and higher contrast vs #111113.
+        val midTone = Color(0xFFFF2D55)
+        val whiteContrast = contrastRatio(Color.White, midTone)
+        val darkInk = Color(0xFF111113)
+        val darkContrast = contrastRatio(darkInk, midTone)
+        assertTrue("Expected mid-tone contrast vs white in 3.2..4.49, was $whiteContrast", whiteContrast in 3.2..4.49)
+        assertTrue("Expected #111113 to beat white contrast on $midTone", darkContrast > whiteContrast)
+        assertTrue("Expected #111113 chosen for $midTone", pickOnAccentColor(midTone) == darkInk)
+
+        // Deep indigo passes >= 4.5 with white.
+        val deepIndigo = Color(0xFF1A237E)
+        assertTrue("Expected white contrast >= 4.5 on $deepIndigo", contrastRatio(Color.White, deepIndigo) >= 4.5)
+        assertTrue("Expected white chosen for $deepIndigo", pickOnAccentColor(deepIndigo) == Color.White)
+
+        // Bright yellow should select dark ink.
+        val brightYellow = Color(0xFFFFEA00)
+        assertTrue("Expected #111113 chosen for $brightYellow", pickOnAccentColor(brightYellow) == darkInk)
+    }
 }

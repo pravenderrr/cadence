@@ -1,6 +1,8 @@
 # Cadence
 
-Native Android music streaming and offline playback app built with Kotlin, Jetpack Compose, Material 3, Media3, and NewPipeExtractor. Designed with an Apple Music-inspired dark OLED aesthetic, dynamic artwork palettes, steady 60/120Hz motion, and zero clutter.
+Native Android music streaming and offline playback app built with Kotlin, Jetpack Compose, Material 3, Media3, and NewPipeExtractor. Designed with an Apple Music-inspired OLED dark & crisp light aesthetic, dynamic artwork palettes, steady 60/120Hz motion, and zero clutter.
+
+For deep subsystem internals, entity schemas, DataStore keys, ASCII data-flow diagrams, and AI Studio build constraints, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
 ---
 
@@ -8,104 +10,184 @@ Native Android music streaming and offline playback app built with Kotlin, Jetpa
 
 ### Playback & Streaming
 - **Live Streaming via NewPipeExtractor (`v0.27.1`)** — Opus streaming by default (`MAX_OPUS`) with configurable streaming quality (`MAX / OPUS`, `HIGH / AAC`, `DATA SAVER`) and automatic HTTP 403/410 stream re-extraction.
-- **Media3 ExoPlayer & Background Service (`1.6.1`)** — Full lock-screen and notification controls (Play/Pause, Previous, Next, Favorite), offline-first scheme-aware DataSource routing (`content://`, `file://`, and `http`/`https` LRU stream cache), and Binder-safe embedded notification artwork. Normal backgrounding (Home, app switching, screen lock, rotation) keeps playing seamlessly; swiping Cadence from Recents runs an idempotent `onTaskRemoved()` teardown that flushes the listening session and a DataStore resume snapshot, stops/clears `ExoPlayer`, removes the notification immediately, and restores the last song **paused at its saved position** on reopen (re-extracting expired stream URLs on Play).
-- **5-Track Preloading & Race-Safe Algorithmic Radio** — Tapping any individual song in **Search**, **Home**, or **New** immediately starts that track alone in `GENERAL_FEED`, cancels any in-flight radio job with a monotonic `radioSessionToken` guard, clears stale Up Next items (showing a subtle loading state in Up Next), fetches NewPipe `relatedItems` on `Dispatchers.IO`, filters via `MusicContentFilter`, ranks the top 12–15 tracks with `RecommendationEngine`, and preloads the next 5 songs. Shelf **Play All** buttons continue playing full shelves in order.
-- **Strict Scoped Playback** — Playing an Album or Playlist stays strictly within that collection (`Album Only` / `Playlist Only` indicator in Up Next; Autoplay is disabled while scoped).
-- **Content Source Control** — Switch between **Official Music Only** *(default)* and **Music & Videos** under **Settings → Playback & Content**:
-  - *Official Music Only* uses `music_songs`, `music_albums`, `music_artists`, and `music_playlists` endpoints, filters out music videos/teasers/trailers/interviews/podcasts/long clips (> 10 min in Autoplay/Radio), and silently falls back to `music_songs` studio audio queries when Autoplay encounters video-style items.
-  - *Music & Videos* enables video browsing with a dedicated **Videos** chip alongside Songs, Albums, Artists, and Playlists in Search.
-  - Changing the setting immediately invalidates cached discovery/mix feeds and refreshes Home, New, Radio, and any active Search query.
+- **Media3 ExoPlayer & Background Service (`1.6.1`)** — Full lock-screen and notification controls (Play/Pause, Previous, Next, Favorite), offline-first scheme-aware DataSource routing (`content://`, `file://`, and `http`/`https` LRU stream cache), and Binder-safe embedded notification artwork. Normal backgrounding keeps playing seamlessly; swiping Cadence from Recents runs an idempotent, `shutdownLock`-synchronized `onTaskRemoved()` teardown that flushes the listening session and a DataStore resume snapshot, stops/clears `ExoPlayer`, removes the notification immediately, and restores the last song **paused at its saved position** on reopen.
+- **5-Track Preloading & Race-Safe Algorithmic Radio** — Tapping any individual song in **Search**, **Home**, or **New** immediately starts that track in `GENERAL_FEED`, cancels any in-flight radio job with a monotonic `radioSessionToken` guard, clears stale Up Next items, fetches NewPipe `relatedItems` on `Dispatchers.IO`, filters via `MusicContentFilter`, ranks the top tracks with `RecommendationEngine`, and preloads the next 5 songs. Shelf **Play All** buttons play full shelves in order.
+- **Strict Scoped Playback** — Playing an Album or Playlist stays strictly within that collection (`Album Only` / `Playlist Only` indicator in Up Next; Autoplay disabled while scoped).
+- **Content Source Control** — Switch between **Official Music Only** *(default)* and **Music & Videos** under **Settings → Playback & Content**. Changes immediately invalidate cached discovery/mix feeds and refresh Home, New, Radio, and any active Search query.
 - **Audio Controls** — Optional Crossfade (`0s / 2s / 4s / 6s`, off by default), Volume Normalization (`LoudnessEnhancer`, off by default), Skip Silence, Sleep Timer (countdown or End of Track), and system audio output picker.
 
-### Now Playing, Lyrics & Queue
-- **Full-Screen Now Playing Sheet** — Dynamic Palette-extracted gradient mesh with low-res (`128×128`) background-only blurred artwork, drag-down-to-dismiss gesture, and a balanced 5-button transport row:
-  `[Shuffle]  [Previous]  [Play / Pause]  [Next]  [Repeat]`
-  Active Shuffle and Repeat (All / One) states highlight with Apple Music Crimson tinted pills and icons.
-- **Synced Lyrics (LRCLIB)** — Keyless timestamped and plain lyrics with viewport-centered auto-scroll, leading-edge scale focus, tap-to-seek, and local Room caching.
-- **Unified Up Next Queue** — Single continuous session queue (no separate tabs) displaying dimmed previously played tracks, a Crimson-highlighted currently playing track with animated `LiveEqualizerBars`, and full-brightness reorderable upcoming items (clamped to upcoming tracks) paired with the Autoplay / `Playlist Only` / `Album Only` scope chip and smart auto-scroll that yields to manual browsing.
-- **Isolated Draw-Phase Scrubber (`PlaybackScrubber`)** — High-frequency playback position ticks live in a dedicated `playbackProgress: StateFlow<PlaybackProgress>` separate from the main `PlaybackUiState`, collected strictly inside `PlaybackScrubber`, the synced Lyrics view, and the `MiniPlayer` progress rail. Uses an explicit `isScrubbing` lock during taps/drags, clamps seek targets strictly `500 ms` shy of track end using single-argument `seekTo(clampedMs)` (preventing premature `STATE_ENDED` random-shuffle skips), separates timestamps safely above the Shuffle touch target (tapping time labels toggles remaining/total display), recovers seek-triggered stream errors on the **same** track at the requested position, and gates frame interpolation strictly on playing/ready/not-scrubbing/resumed state.
-- **Floating Mini-Player** — Low-res blurred album-art backdrop beneath a crisp translucent scrim, isolated draw-phase progress rail, and swipe-up-to-expand gesture.
+### Now Playing, Lyrics, Queue & Overlays
+- **Full-Screen Now Playing Sheet** — Dynamic Palette-extracted gradient mesh with low-res (`128×128`) background-only blurred artwork, density-scaled drag-down-to-dismiss gesture (reset cleanly on re-entry/disposal), and a balanced 5-button transport row (`[Shuffle] [Previous] [Play/Pause] [Next] [Repeat]`) with compact **`6.dp` above / `12.dp` below** spacing centered between the seek bar and volume slider.
+- **Overlay Touch-Through Protection & Root Snackbar Layering** — Active overlays guard background taps with non-semantic `pointerInput(Unit) { detectTapGestures {} }` blockers plus `ExitInputBlocker` on exiting transitions so taps never bleed through while scrolling, pull-to-refresh, scrubber drags, and swipe-to-dismiss remain smooth. The global `SnackbarHost` sits at the root above `NowPlayingSheet` with dynamic bottom padding so Undo snackbars are always visible.
+- **Synced Lyrics (LRCLIB)** — Keyless timestamped and plain lyrics with viewport-centered auto-scroll (using `interactionSource.collectIsDraggedAsState()` so programmatic scrolling never triggers the 4s manual pause loop), RTL-aware leading-edge scale focus, tap-to-seek, and local Room caching.
+- **Unified Up Next Queue** — Single continuous session queue displaying dimmed previously played tracks, a highlighted currently playing track with animated `LiveEqualizerBars`, and drag-reorderable upcoming items using live `boundsInRoot` drag-handle hit-testing.
+- **Isolated Draw-Phase Scrubber (`PlaybackScrubber`)** — High-frequency position ticks live in a dedicated `playbackProgress: StateFlow<PlaybackProgress>` separate from `PlaybackUiState`, collected strictly inside `PlaybackScrubber`, synced Lyrics, and the `MiniPlayer` progress rail. Uses an explicit `isScrubbing` lock, clamps seek targets strictly `500 ms` shy of track end, keeps `showRemainingTime` hoisted outside `key(trackId)`, and expands timer touch targets to `48.dp`.
+- **Floating Mini-Player** — Low-res blurred album-art backdrop beneath a translucent scrim, isolated draw-phase progress rail, and swipe-up-to-expand gesture.
 
-### Discovery, Search & Library
-- **Home, New, Radio & Search** — Clean single-line Apple Music-style headers (`Top Picks`, `Recently Played`, `Quick Picks`, `Listen Again`, `Forgotten Favorites`, `Mixes`, `Stations`, `Latest Songs`, `Moods & Genres`, `Top Charts`) with zero repetitive eyebrow/subtitle filler lines.
-- **Strict Home Video Filtering (`TrackContentFilter`)** — One centralized classifier reused across Home fetching, `RD<id>`/`RDAMVM<id>` radio mixes, recommendation ranking, history hydration, and stale cache reads. Uses optional InnerTube `musicVideoType` checks (`ATV` vs `OMV`/`UGC`), `MUSIC_SONGS` search enforcement (never falling back to `VIDEOS`), word-safe lookaround regex (`(?<!\w)` / `(?!\w)`) for markers like `(MV)`, `[MV]`, and `M/V` without harming clean audio titles, explicit thumbnail aspect-ratio checks (`>= 1.4f` only when dimensions exist), a one-time DataStore-gated `candidate_pool` prune, and at most 1 `MUSIC_SONGS` retry before hiding sparse/empty Home rails. Previously played videos stay intact in History and recommendation stats.
-- **Root-Only Tab Reselect & Preserved Scroll** — `Home`, `New`, and `Search` hoist their `LazyListState` at the root host so switching tabs preserves scroll position. Re-tapping `Home` or `New` pops nested overlays first (without scrolling) and, when already at root, smoothly scrolls to the top using a consumed one-shot reselect event so re-entering a tab never replays a stale tick.
-- **Search Pagination, Tab Reset & Frosted ↑ Button** — Smooth auto-loading continuation pagination on scroll via NewPipe `SearchInfo.getMoreItems`, conditional **Videos** tab in Music & Videos mode, re-tapping the Search tab clears query/results/focus and scrolls to top, and a floating frosted-glass **Scroll to Top (↑)** button appears monotonically across Search browse and result lists (`maxOf(chromeBottomPadding, imeBottomPadding) + 14.dp`) without clearing queries or filters.
-- **Library & Grid ↔ List Toggle** — Liked Songs, deduplicated History (atomic `upsertLatestHistory` keeping strictly the single latest entry per song with zero schema changes and startup duplicate cleanup while preserving full `TrackStatsEntity`/`ArtistAffinityEntity` recommendation counts, plus selective **Clear History**), Saved Artists & Albums, Custom Local Playlists (with pin, rename, wall theme, sort & reorder), **Downloads** (with live speed, MB progress, and ETA on active rows), and a top-right **Settings** gear button. Playlists, Albums, Artists, and Downloaded Collections default to a **2-column Grid view** with a persistent top-right **Grid ↔ List** toggle (`CollectionViewMode` in DataStore) and smooth `AnimatedContent` transitions.
-- **Single First-Song Playlist Covers & High-Res Artwork** — Replaces all 2×2 playlist collages with `SinglePlaylistCover` (explicit cover or first song's artwork, local file preferred offline). `ArtworkUrlResolver` + `CadenceArtworkImage` pick the largest NewPipe image, upgrade Google/YouTube CDN URLs (`1080×1080` squares/avatars, `1440×600` banners with `fcrop64=` safe-area preservation), and automatically advance through Coil `onError` fallbacks (`hq720.jpg` → `sddefault.jpg` → original). Artist detail headers show the wide channel banner with a crisp portrait fallback.
-- **Tab Pop-to-Root** — Tapping any bottom tab (including Radio) cleanly pops nested overlays back to that tab's root view.
+### YouTube / YouTube Music Share-Sheet & Deep-Link Importer
+- **Share Sheet & Scoped Deep Links** — Supports `ACTION_SEND` (`text/plain`) and scoped `ACTION_VIEW` intent filters in `AndroidManifest.xml`:
+  - Short links: `youtu.be` restricted with `android:pathPattern="/..*"` so bare `https://youtu.be/` does not match as a video link while `https://youtu.be/<id>` does.
+  - Full links: `music.youtube.com`, `www.youtube.com`, `youtube.com`, and `m.youtube.com` restricted to explicit prefixes (`/watch`, `/shorts/`, `/live/`, `/embed/`, `/playlist`, `/channel/`, `/@`, `/c/`, `/user/`).
+- **Strict Parsing (`YouTubeLinkParser`)** — Handles `/watch/`, `/live/`, `/embed/`, `/shorts/`, `youtu.be`, playlists, and channel handles; strips trailing punctuation and smart quotes (`:`, `”`, `’`, `>`); URL-decodes query parameters (keeping the first non-blank value per key); and rejects non-YouTube hosts without throwing.
+- **Compact Action Sheet (`SharedTrackActionSheet`)** — Opening a shared track opens a compact modal sheet (`Loading` → `Ready`) with Play Now, Play Next, and Add to Queue/Playlist actions, avoiding surprise playback hijack. Shared playlists use deterministic `shared_<playlistId>` IDs across `MainViewModel` and `NewPipeMusicRepository`.
+- **Duplicate-Intent Handling** — `onNewIntent` passes `allowDuplicate = true` (vs `false` on `onCreate`), and `dismissSharedLinkSheet()` resets `lastHandledIntentSignature` so re-opening the same link after dismissing works reliably.
+
+### Discovery, Search, Library & Playlist Tools
+- **Time-of-Day "Continue & Mood" Chips on Home** — Contextual chips (`Continue Listening` when a current track exists, plus `Morning Mix`, `Afternoon Mix`, `Evening Mix`, or `Late Night Mix` driven by `TimeOfDayBucket`). Ranks local listening history while excluding disliked tracks (`excludedIds`), and refreshes the active bucket automatically when the app resumes via `rememberIsAppResumed()`.
+- **In-Playlist Search Filter & One-Tap Remove Duplicates (`PlaylistCleaner`)** — Local playlists include an inline search filter and a one-tap duplicate cleaner that detects both exact track-ID duplicates and normalized title/artist re-uploads (stripping ` - Topic` and noisy tags like `(Official Audio)` or `(Remastered 2021)`). `computeKeptTrackIds` + `computeSafeDuplicateIdsToRemove` ensure the first occurrence is never deleted even on exact-ID matches, and deletions show a root `SnackbarHost` Undo action backed by a safe existence-checked `withTransaction` restore.
+- **Home, New, Radio & Search** — Single-line headers with strict Home video filtering (`TrackContentFilter`), root-hoisted `LazyListState` tabs for preserved scroll, root-only tab reselect scroll-to-top, Search continuation pagination, conditional **Videos** chip in Music & Videos mode, and a floating frosted-glass **Scroll to Top (↑)** button.
+- **Library & Grid ↔ List Toggle** — Liked Songs, atomic deduplicated History (`upsertLatestHistory`), Saved Artists & Albums, Custom Local Playlists (pin, rename, wall theme, sort & reorder), **Downloads** (with live speed, MB progress, and ETA), and **Settings**. Remote non-album playlists show a clear full-width **Save Copy to Library** action instead of **Save Album**.
+- **Single First-Song Covers & High-Res Artwork** — `SinglePlaylistCover` + `ArtworkUrlResolver` upgrade square/avatar CDN URLs to `1080×1080` and banners to `1440×600`, with Coil `onError` fallbacks.
+
+### Dynamic Accent Theme Selector
+- **Three Accent Modes (`AccentThemeMode`)** under **Settings → Appearance**:
+  - **Crimson** *(default)* — Classic Cadence accent (`#FF2D55` dark / `#FA243C` light).
+  - **Material You** — Follows Android 12+ (`API 31+`) dynamic system palette; remains visible as disabled with an `Android 12+` note on Android 11 and older.
+  - **Track Adaptive** — Extracts an accent seed from the currently playing artwork via `PaletteCache`.
+- **WCAG AA Contrast & Zero Animation Storms** — `CadenceTheme` snaps accent updates directly (no root-level `animateColorAsState` recomposition storms), clamps `accentText` to `>= 4.5:1` via `clampAccentForContrast`, and picks whichever of `#FFFFFF` or `#111113` yields `>= 4.5:1` (or the higher contrast ratio) via `pickOnAccentColor` across **all** modes including Crimson. Filled accent chips, buttons, and checkboxes consume `MaterialTheme.colorScheme.onPrimary` instead of hardcoded white.
 
 ### Offline Downloads & Storage
-- **Audio-Tuned Parallel Byte-Range Download Engine** — Dedicated download `OkHttpClient` (larger connection pool/dispatcher, `Accept-Encoding: identity`, isolated from ExoPlayer streaming) powering `ParallelRangeDownloader` (`1 MB` HTTP `206` byte-range chunks, up to `4` workers per track and `8` global chunk slots, `Content-Range` + short-read verification, stall detection, transient retries, and identity-checked `403` URL re-extraction before resuming). Pipelined URL extraction and out-of-semaphore artwork/lyrics fetches run with `3` concurrent tracks, `~2×` pre-allocation storage checks, pre-copy local MP4 tagging, `256 KB` sequential final copies with exact byte-size verification, throttled UI/Room progress, finite-timeout `WakeLock` + API-appropriate `WifiLock`, API 35+ foreground service `onTimeout`, Recents-swipe pausing (`DownloadStatus.PAUSED`, zero schema change, honest `progress = 0` with staging cleanup, cold-start-only orphan sweep, and per-row/bulk **Resume** controls), and live speed (`MB/s` / `KB/s`), downloaded/total MB, and ETA in both notifications and the Downloads list.
-- **Default M4A/AAC Downloads** — Downloads default to `HIGH / AAC` (`.m4a`) with visible file extensions on both app-private storage and custom SAF folders, independent of Opus streaming quality.
-- **Custom Download Location (SAF)** — Pick any folder via `OpenDocumentTree` with persistable read/write permissions. Existing downloads keep playing from their saved URIs/paths after changing or resetting folders; old URI permissions are retained until no `DownloadEntity` rows reference them.
-- **Playlist & Album Subfolders** — Singles save in the root folder; playlist and album tracks save into sanitized named subfolders, with automatic empty-subfolder cleanup on deletion.
-- **Pure-Kotlin MP4 Metadata Tagging & Artwork Caching** — Embeds ISO-compliant `meta` FullBox (`hdlr` + `ilst`: title, artist, album, and JPEG `covr` type `13`) into progressive and fragmented YouTube DASH `.m4a` files inside local `cacheDir` staging before final copy, with a strict `runCatching` fallback. Caches local JPEGs at `filesDir/offline_artwork/` and supplies downscaled (`<= 256 KB`) `MediaMetadata.setArtworkData` bytes for Android 13+ offline notifications.
-- **Organize Existing Downloads** — One-tap non-destructive migration in Settings with live progress bar that moves older downloads into the current folder/subfolder structure and backfills missing local artwork and MP4 tags when online.
+- **Audio-Tuned Parallel Byte-Range Engine** — Isolated download `OkHttpClient` (larger connection pool/dispatcher, `Accept-Encoding: identity`, static `CONSENT`/`SOCS` cookies attached strictly on YouTube hosts) powering `ParallelRangeDownloader` (`1 MB` HTTP `206` byte-range chunks, up to `4` workers/track and `8` global chunk slots, `3` concurrent tracks, `Content-Range` + short-read checks, stall detection, transient retries, and identity-checked `403` URL re-extraction).
+- **Default M4A/AAC Downloads & SAF Subfolders** — Defaults to `HIGH / AAC` (`.m4a`) with custom `OpenDocumentTree` folder selection, named playlist/album subfolders, empty-subfolder cleanup, and safe permission retention.
+- **Pure-Kotlin MP4 Metadata Tagging & Artwork Caching** — `Mp4MetadataWriter` writes ISO-compliant `meta` FullBox (`hdlr` + `ilst`: title, artist, album, and JPEG `covr` type `13`) for progressive and fragmented YouTube DASH `.m4a` files inside `cacheDir` staging before sequential `256 KB` final copies.
+- **Lifecycle-Safe Foreground Service** — `CadenceDownloadService` runs as `dataSync` with finite 25-minute `WakeLock` + `WifiLock`, API 35+ `onTimeout` handling, Recents-swipe pausing (`DownloadStatus.PAUSED`), cold-start orphan sweep, and live speed/ETA notifications.
 
 ### Motion & Performance (60/120Hz)
-- **Zero Frame-by-Frame Recomposition** — Press-scale (`applePressScale`), favorite bursts, artwork play/pause scaling, `PlaybackScrubber` progress/buffered track & thumb, drag-to-dismiss, and sticky header fades use `Animatable` / isolated `StateFlow` / state lambdas read strictly in `graphicsLayer { }`, `offset { }`, or `Canvas { }`.
-- **Descender-Safe Typography & Card Layout** — All `CadenceTypography` styles enforce `PlatformTextStyle(includeFontPadding = true)` with generous `lineHeight` (`>= fontSize + 4.sp`). Collection cards keep rounded clipping strictly on artwork containers, wrap height naturally with `maxLines = 2` titles and bottom breathing room, and list rows enforce `heightIn(min = 64.dp)`.
-- **Cached GPU Rendering** — Backdrop `RenderEffect` blur is applied strictly to dedicated `128×128` background artwork layers (never foreground chrome text/icons). The breathing mesh gradient, artwork glow, and shimmer placeholders use `drawWithCache` to avoid per-frame `Brush` allocations.
-- **Lifecycle-Aware Animations** — Infinite transitions (mesh drift, live equalizer bars, shimmer) and `PlaybackScrubber` frame interpolation pause automatically when closed, paused, buffering, extracting, dragging, or backgrounded.
+- Draw-phase-only `Animatable` / state-lambda reads (`graphicsLayer { }`, `offset { }`, `Canvas { }`), `drawWithCache` cached gradients/shimmers, `128×128` background-only `RenderEffect` blur, descender-safe `PlatformTextStyle(includeFontPadding = true)`, lifecycle-paused infinite animations, bounded LRU stream/lyrics/palette caches, and narrowed ProGuard keeps.
 
 ---
 
-## Tech Stack
+## Tech Stack & Versions
 
-| Layer | Technology |
-| --- | --- |
-| Language & UI | Kotlin `2.4.21`, Jetpack Compose (BOM `2026.06.01`), Material 3 |
-| Build & SDK | AGP `9.1.1`, KSP `2.3.14`, `minSdk 24`, `compileSdk / targetSdk 37`, Java 17 + Core Library Desugaring |
-| Streaming & Playback | `NewPipeExtractor v0.27.1`, Media3 (`exoplayer`, `session`, `datasource-okhttp`) `1.6.1` |
-| Networking & Imaging | OkHttp `4.10.0`, Coil 3 (`3.1.0`), AndroidX Palette (`1.0.0`) |
-| Persistence & Storage | Room `2.7.0` (schema v5), DataStore Preferences `1.1.7`, DocumentFile `1.0.1` |
-| Lyrics | LRCLIB (`https://lrclib.net/api/get`, keyless) |
+All versions verified directly from `gradle/libs.versions.toml`, `app/build.gradle.kts`, and `settings.gradle.kts`:
 
----
-
-## Project Structure (Key Modules)
-
-- `com.cadence.music.config.AppConfig` — Tunable limits, cache caps, quality presets, and content-filtering keyword lists.
-- `com.cadence.music.data.local` — Room database (`CadenceDao`), entities, and `PreferencesManager` (DataStore).
-- `com.cadence.music.data.network` — `NewPipeMusicRepository`, `OkHttpDownloader`, and `LyricsRepository`.
-- `com.cadence.music.data.download` — `OfflineDownloadManager` (staging, SAF/app subfolders, tagging, migration).
-- `com.cadence.music.data.recommender` — Behavioral `RecommendationEngine` (recency decay, completion rate, cooldown).
-- `com.cadence.music.player` — `CadencePlaybackService`, `PlayerController` (with isolated `playbackProgress: StateFlow<PlaybackProgress>`), `QueuePreloader`, `PlaybackActionBridge`.
-- `com.cadence.music.util` — `ArtworkUrlResolver`, `ArtworkUrlHelper`, `MusicContentFilter`, `Mp4MetadataWriter`, `LocalAudioStorage`, `AudioFormatHelper`, `PaletteCache`, `NetworkMonitor`.
-- `com.cadence.music.ui` — Theme & `MotionTokens`, reusable components (`CadenceArtworkImage`, `SinglePlaylistCover`, `PlaybackScrubber`, `MiniPlayer`, `NowPlayingSheet`, `LyricsOverlay`, `QueueOverlay`), screens (`HomeScreen`, `NewScreen`, `RadioScreen`, `LibraryScreen`, `SearchScreen`, `DetailAndSettingsSheets`), and `MainViewModel`.
-- `com.example.MainActivity` — Edge-to-edge host, translucent bottom bar, tab switching, and overlay routing.
+| Layer | Technology | Version |
+| --- | --- | --- |
+| Language & Compiler | Kotlin (`plugin.compose`) | `2.4.21` |
+| Build System & SDK | AGP / KSP / `minSdk` / `compileSdk` / `targetSdk` | `9.1.1` / `2.3.14` / `24` / `37` / `37` |
+| JVM Compatibility | Java `17` + Core Library Desugaring (`desugar_jdk_libs_nio`) | `17` / `2.1.5` |
+| UI Framework | Jetpack Compose BOM + Material 3 | `2026.06.01` |
+| Streaming Extractor | `NewPipeExtractor` (via JitPack `https://jitpack.io`) | `v0.27.1` |
+| Playback & Session | Media3 (`exoplayer`, `session`, `datasource-okhttp`) | `1.6.1` |
+| Networking | OkHttp | `4.10.0` |
+| Imaging & Palette | Coil 3 (`coil-compose`, `coil-network-okhttp`) / AndroidX Palette | `3.1.0` / `1.0.0` |
+| Database & Preferences | Room (schema **v5**) / DataStore Preferences | `2.7.0` / `1.1.7` |
+| Storage Access | AndroidX DocumentFile | `1.0.1` |
+| Env / Secrets Plugin | `secrets-gradle-plugin` (reads `.env`, fallback `.env.example`) | `2.0.1` |
+| Synced Lyrics Backend | LRCLIB (`https://lrclib.net/api/get`, keyless) | — |
+| Testing | JUnit 4 / Coroutines Test / Robolectric | `4.13.2` / `1.10.2` / `4.16.1` |
 
 ---
 
-### Reliability & Performance Hardening
-- **Bounded Caches & Host-Scoped Cookies** — Quality-scoped LRU stream cache (`StreamCacheKey`), bounded mix/cursor caches, bounded LRU lyrics memory cache with HTTP `404`/blank negative caching (never caching `429`, `5xx`, or offline errors) cleared cleanly via Settings, and cookie injection scoped strictly to YouTube/GoogleVideo hosts with `CONSENT`/`SOCS` preservation.
-- **Race-Safe Lifecycle & Startup** — Async bounded cold-start restore of `contentSourceMode` and tab refresh states before initial Home/New loads, cancellation-safe search pagination cursors, atomic `ActiveNetworkTracker` handoff handling, repeat-boost gating on prior non-skip plays, and `Locale.ROOT` formatting for time/count labels.
-- **Memory, Battery & Recomposition** — Progress ticker parks while paused (with immediate syncs on pause, seek, and opening Now Playing), `LoudnessEnhancer` state caching, lazy scheme-aware `DataSource` with off-main-thread `SimpleCache` warmup, disk-only queue artwork preloading (`BlackholeDecoder`), safe owned-only `Bitmap.recycle()` in `PaletteCache`, batched `getDownloadsByIds` lookups, leaf-scoped high-frequency UI collectors, and narrowed ProGuard keeps.
+## Build & Reconstruct from Scratch
 
----
+### 1. Prerequisites
+- **JDK 17** (Eclipse Temurin or JetBrains Runtime) — compiles Java 17 bytecode. *(GitHub Actions uses Temurin JDK 21 to run Gradle while targeting Java 17.)*
+- **Android SDK Platform 37** + **Build-Tools** (via Android Studio or `sdkmanager`). Set `ANDROID_HOME` (or `ANDROID_SDK_ROOT`) in your shell environment.
+- **Git**
 
-## APK Download
-
-Download the latest built APK directly from the repository's **[GitHub Releases](../../releases/latest)** page.
-
-Every push to `main` automatically runs `.github/workflows/android-ci.yml` to execute unit tests, build the debug APK, and update the `latest` release under **GitHub Releases**. You can also publish a versioned release by:
-- Pushing a version tag: `git tag v1.0.0 && git push origin v1.0.0`, **or**
-- Opening **Actions** → **Android CI & Release** → **Run workflow**.
-
----
-
-## Building & Testing
-
-Open the project in Android Studio or run from the command line:
+### 2. Clone & Environment Setup
+No API keys are required for streaming, lyrics, or downloads. The `secrets-gradle-plugin` reads `.env` and automatically falls back to `.env.example`, so fresh clones build without creating any secrets file.
 
 ```bash
-# Build debug APK
-./gradlew :app:assembleDebug
-
-# Run JVM & Robolectric unit tests (24 tests)
-./gradlew :app:testDebugUnitTest
+git clone <repository-url>
+cd Cadence
 ```
 
-> **Note:** No API keys are required for core streaming or lyrics playback. Release signing configs are managed via environment variables (`KEYSTORE_PATH`, `STORE_PASSWORD`, `KEY_PASSWORD`).
+### 3. Debug Keystore Setup (Required for Fresh Clones)
+`app/build.gradle.kts` configures the `debugConfig` signing config to read **`${rootDir}/debug.keystore`** (`storePassword = "android"`, `keyAlias = "androiddebugkey"`, `keyPassword = "android"`). Generate it once at the repository root before running `:app:assembleDebug`:
 
+**macOS / Linux (Bash):**
+```bash
+keytool -genkeypair -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" -noprompt
+```
+
+**Windows (PowerShell):**
+```powershell
+keytool -genkeypair -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" -noprompt
+```
+
+> **Note:** On macOS/Linux, ensure the Gradle wrapper is executable once: `chmod +x gradlew`.
+
+### 4. Build, Test & Sideload Commands
+
+**macOS / Linux (Bash):**
+```bash
+# Run all JVM & Robolectric unit tests (55 tests across 16 suites)
+./gradlew :app:testDebugUnitTest
+
+# Build debug APK -> app/build/outputs/apk/debug/app-debug.apk
+./gradlew :app:assembleDebug
+
+# Verify unsigned release R8 minification (no release keystore needed)
+env -u KEYSTORE_PATH -u STORE_PASSWORD -u KEY_PASSWORD ./gradlew :app:minifyReleaseWithR8
+
+# Install / update debug APK via ADB
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+**Windows (PowerShell):**
+```powershell
+# Run all JVM & Robolectric unit tests (55 tests across 16 suites)
+.\gradlew.bat :app:testDebugUnitTest
+
+# Build debug APK -> app\build\outputs\apk\debug\app-debug.apk
+.\gradlew.bat :app:assembleDebug
+
+# Verify unsigned release R8 minification
+.\gradlew.bat :app:minifyReleaseWithR8
+
+# Install / update debug APK via ADB
+adb install -r app\build\outputs\apk\debug\app-debug.apk
+```
+
+### 5. Release Signing
+The `release` signing config in `app/build.gradle.kts` reads:
+- `KEYSTORE_PATH` — path to your release keystore (defaults to `${rootDir}/my-upload-key.jks`)
+- `STORE_PASSWORD` — keystore password
+- `KEY_PASSWORD` — key password
+- `keyAlias` — fixed as `"upload"`
+
+```bash
+KEYSTORE_PATH=/path/to/my-upload-key.jks STORE_PASSWORD=... KEY_PASSWORD=... ./gradlew :app:assembleRelease
+```
+
+### 6. CI/CD Pipeline
+`.github/workflows/android-ci.yml` defines three jobs:
+1. **`build-and-test`** (`permissions: contents: read`) — Checks out code, sets up Temurin JDK 21 & Gradle, generates `debug.keystore` if missing, runs `./gradlew :app:testDebugUnitTest :app:assembleDebug`, renames the APK to `Cadence-<tag>-debug.apk`, and uploads it as an artifact.
+2. **`r8-check`** (`permissions: contents: read`) — Blocking check running `./gradlew :app:minifyReleaseWithR8 --stacktrace` without a release keystore.
+3. **`release`** (`needs: [build-and-test, r8-check]`, `if: github.event_name != 'pull_request'`, isolated `permissions: contents: write`) — Downloads the artifact and publishes it to GitHub Releases.
+
+Download prebuilt APKs from **[GitHub Releases](../../releases/latest)**, push a `v*` tag (`git tag v1.0.0 && git push origin v1.0.0`), or trigger **Actions → Android CI & Release → Run workflow**.
+
+---
+
+## Module & Directory Map
+
+See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for full architecture diagrams, Room v5 entity tables, DataStore keys, pipeline details, and build constraints.
+
+```text
+app/src/main/java/
+├── com/example/MainActivity.kt              # Edge-to-edge host, tabs, overlays, share/deep-link entry, root SnackbarHost
+└── com/cadence/music/
+    ├── CadenceApp.kt                        # Manual DI graph (AppContainer) + Coil 3 SingletonImageLoader
+    ├── config/AppConfig.kt                  # Tunable limits, cache caps, quality presets, filtering keywords
+    ├── data/
+    │   ├── model/MusicModels.kt             # Domain models & persisted enums (AccentThemeMode, ContentSourceMode, etc.)
+    │   ├── local/                           # CadenceDatabase (v5), CadenceEntities, CadenceDao, PreferencesManager (DataStore)
+    │   ├── network/                         # NewPipeMusicRepository, OkHttpDownloader, LyricsRepository
+    │   ├── download/                        # OfflineDownloadManager, ParallelRangeDownloader
+    │   └── recommender/                     # RecommendationEngine (incl. TimeOfDayBucket mix), DiscoveryRefreshHelper
+    ├── player/                              # CadencePlaybackService, CadenceDownloadService, PlayerController,
+    │                                        #   QueuePreloader, StreamCacheProvider, StreamCacheKey, PlaybackActionBridge
+    ├── ui/
+    │   ├── theme/                           # CadenceTheme (WCAG AA contrast clamping), MotionTokens
+    │   ├── viewmodel/MainViewModel.kt       # App-wide UI state, Room transactions, deep-link & playlist handlers
+    │   ├── components/                      # NowPlayingSheet, LyricsOverlay, QueueOverlay, PlaybackScrubber,
+    │   │                                    #   MiniPlayer, QueueDragReorderState, CadenceComponents
+    │   └── screens/                         # HomeScreen, NewScreen, RadioScreen, LibraryScreen, SearchScreen,
+    │                                        #   DetailAndSettingsSheets
+    └── util/                                # YouTubeLinkParser, PlaylistCleaner, Mp4MetadataWriter, LocalAudioStorage,
+                                             #   ArtworkUrlResolver, ArtworkUrlHelper, AudioFormatHelper,
+                                             #   MusicContentFilter, TrackContentFilter, PaletteCache, NetworkMonitor
+```

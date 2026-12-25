@@ -182,6 +182,18 @@ internal fun contrastRatio(fg: Color, bg: Color): Double {
     return (lighter + 0.05) / (darker + 0.05)
 }
 
+internal fun pickOnAccentColor(accent: Color): Color {
+    val darkInk = Color(0xFF111113)
+    val whiteContrast = contrastRatio(Color.White, accent)
+    val darkContrast = contrastRatio(darkInk, accent)
+    return when {
+        whiteContrast >= 4.5 && whiteContrast >= darkContrast -> Color.White
+        darkContrast >= 4.5 && darkContrast >= whiteContrast -> darkInk
+        whiteContrast >= darkContrast -> Color.White
+        else -> darkInk
+    }
+}
+
 /**
  * Shifts [candidate] lightness toward white (on dark surfaces) or black (on light surfaces)
  * until its contrast ratio is >= [minContrast] against BOTH [canvas] and [elevatedSurface].
@@ -262,7 +274,7 @@ fun CadenceTheme(
         )
     }
 
-    val onAccent = if (contrastRatio(Color.White, resolvedTargetAccent) >= 3.2) Color.White else Color(0xFF111113)
+    val onAccent = pickOnAccentColor(resolvedTargetAccent)
     val colorScheme = baseScheme.copy(
         primary = resolvedTargetAccent,
         onPrimary = onAccent

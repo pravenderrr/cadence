@@ -154,7 +154,6 @@ class OfflineDownloadManager(
     private val cancelledTrackIds = ConcurrentHashMap.newKeySet<String>()
     private val orphanSweepDone = AtomicBoolean(false)
     private val activeCount = AtomicInteger(0)
-    private val notificationGeneration = AtomicLong(0L)
 
     private val audioDir: File by lazy {
         File(appContext.filesDir, AppConfig.OFFLINE_DOWNLOADS_DIR_NAME).apply { mkdirs() }
@@ -394,7 +393,6 @@ class OfflineDownloadManager(
             activeCount.incrementAndGet()
             countIncremented = true
             publishNotificationState(fallbackTitle = track.title)
-            notificationGeneration.incrementAndGet()
             startForegroundServiceSafe()
             job.start()
         } catch (t: Throwable) {
